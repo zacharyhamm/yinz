@@ -503,6 +503,30 @@ impl Restart {
         restart
     }
 
+    /// A headless window of a session here or behind a tunnel. `configure` prepares the session, and
+    /// everyone but its first terminal reaches it over the line that this returns.
+    #[cfg(target_os = "linux")]
+    pub(super) fn start_recorded(
+        remote: bool,
+        configure: impl FnOnce(&Fixture),
+    ) -> (Self, super::session_line::SessionLine) {
+        let mut restart = Self::staged(
+            "headless",
+            ReleaseChannel::Prerelease,
+            Stage::Release(&shim_binary()),
+            configure,
+            |_| {},
+        );
+        if remote {
+            restart.remote = Some(StubHost::new(&restart.fixture.command(), "127.0.0.1"));
+        }
+        let hidden = restart.fixture.root.socket_dir().join("recorded");
+        let socket = restart.fixture.socket();
+        let line = super::session_line::SessionLine::before(&socket, &hidden);
+        restart.attach_source("", 0);
+        (restart, line)
+    }
+
     /// Start on a `surface` for an update on `channel`, with `configure` adjusting the fixture
     /// before the session starts and `environment` every shim process's command.
     pub(super) fn start_on(

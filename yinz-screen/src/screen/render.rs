@@ -142,10 +142,12 @@ impl Screen {
     }
 
     /// Whether this client has to be told something that makes no output dirty: an
-    /// acknowledgement of its input, its tabs and shortcuts, or that it is in Locked mode.
+    /// acknowledgement of its input, its tabs and shortcuts, that it is in Locked mode, or which
+    /// keys its app may have.
     fn owes_report(&self, client: ClientId, state: &NativeRenderState) -> bool {
         state.owes_input_ack()
             || state.owes_locked(self.is_locked(client))
+            || state.owes_app_keys(&self.app_keys_report(client, state))
             || self.navigation_frame(client, state) != state.navigation
     }
 
@@ -1189,11 +1191,11 @@ impl Screen {
         &mut self,
         intercepts: &HashMap<ClientId, crate::plugins::PluginId>,
     ) {
-        let clients = intercepts.keys().copied().collect();
-        if self.core.navigation_intercepts != clients {
-            self.core.navigation_intercepts = clients;
+        if self.core.navigation_intercepts != *intercepts {
+            self.core.navigation_intercepts = intercepts.clone();
             if self.core.native_render_clients.values().any(|state| {
                 state.agreement.features & yinz_types::render_negotiation::NAVIGATION != 0
+                    || state.takes_app_keys()
             }) {
                 self.request_render_pass();
             }
@@ -1229,7 +1231,7 @@ impl Screen {
             return None;
         }
         let dialog = self.dialog_holds_focus(client);
-        let shortcuts = if dialog || self.core.navigation_intercepts.contains(&client) {
+        let shortcuts = if dialog || self.core.navigation_intercepts.contains_key(&client) {
             Default::default()
         } else {
             state.shortcuts.clone()
@@ -1445,8 +1447,11 @@ impl Screen {
         for client in clients {
             self.set_native_geometry(output, *client);
             let locked = self.is_locked(*client);
+            let state = self.core.native_render_clients.get(client);
+            let app_keys = state.map(|state| self.app_keys_report(*client, state));
             if let Some(state) = self.core.native_render_clients.get_mut(client) {
                 state.set_locked(locked);
+                state.set_app_keys(app_keys.unwrap_or_default());
             }
         }
         let presentations = self

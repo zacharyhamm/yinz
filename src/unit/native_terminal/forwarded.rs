@@ -1223,7 +1223,7 @@ fn forwarded_window_round_trips_input_host_replies_resize_and_effects() {
     );
     // A remote session can have panes for the apps of this computer.
     let apps = if cfg!(target_os = "linux") {
-        caps::PANE_HEADERS | caps::APP_PANES | caps::LOCKED_MODE
+        caps::PANE_HEADERS | caps::APP_PANES | caps::LOCKED_MODE | caps::APP_KEYS
     } else {
         0
     };

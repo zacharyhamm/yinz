@@ -2984,6 +2984,40 @@ fn handled_input_is_counted_after_everything_it_sent_the_screen() {
     );
 }
 
+/// A request of an app's window keeps its place behind the input before it, and is no input.
+#[test]
+fn requests_about_the_keys_of_an_app_reach_the_screen_in_order() {
+    use yinz_types::structured_render::AppKeysRequest;
+    let messages = vec![
+        typed("a", b"a"),
+        ClientToServerMsg::AppKeys {
+            number: 1,
+            request: AppKeysRequest::Settle,
+        },
+        ClientToServerMsg::Text("b".into()),
+        typed("Ctrl g", b"\x07"),
+        ClientToServerMsg::AppKeys {
+            number: 2,
+            request: AppKeysRequest::Interrupt,
+        },
+    ];
+    let (names, counts, _) = route_inputs(|session, _| {
+        default_keys(session, InputMode::Locked);
+        vec![(CLIENT_1, messages)]
+    });
+    assert_eq!(counts, [1, 2, 3].map(|count| (CLIENT_1, count)));
+    let steps = ["WriteCharacter", "TextFromClient", "ChangeMode", "AppKeys"];
+    let order: Vec<_> = names.iter().filter(|name| steps.contains(name)).collect();
+    let expected = [
+        "WriteCharacter",
+        "AppKeys",
+        "TextFromClient",
+        "ChangeMode",
+        "AppKeys",
+    ];
+    assert_eq!(order, expected.iter().collect::<Vec<_>>(), "{names:?}");
+}
+
 #[test]
 fn handled_input_counts_what_the_server_consumes_or_refuses() {
     // The locked-mode prefix stores Ctrl+g and turns the next g into an action.

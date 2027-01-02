@@ -74,7 +74,17 @@ fn requests_arrive_as_they_were_sent() {
             modifiers: held([false, false, true, false]),
         }),
         Request::Input(Input::Leave),
-    ] {
+        Request::Key(BareKey::Char('a'), held([false; 4])),
+        Request::Key(
+            BareKey::Char('\u{10ffff}'),
+            held([true, false, true, false]),
+        ),
+        Request::Key(BareKey::F(0), held([false; 4])),
+        Request::Key(BareKey::F(255), held([false, true, false, true])),
+    ]
+    .into_iter()
+    .chain(NAMED_KEYS.map(|key| Request::Key(key, held([false, true, false, false]))))
+    {
         request.send(&window).unwrap();
         let packet = receive(&app).unwrap().unwrap();
         assert_eq!(Request::read(&packet).unwrap(), request);
@@ -90,34 +100,50 @@ fn a_greeting_is_understood_by_every_version() {
     let later = Greeting {
         version: 7,
         takes_pointer: false,
+        takes_keys: false,
     };
     greet(&app, later).unwrap();
     greet(&app, Greeting::OWN).unwrap();
-    // An app from before the pointer, and a later version that says more.
+    // An app from before the pointer, one from before the keys, and a later version that says
+    // more.
     send(&app, b"yinz-app\x01\0\0\0", None).unwrap();
-    send(&app, b"yinz-app\x08\0\0\0\x03\0\0\0and more", None).unwrap();
+    send(&app, b"yinz-app\x01\0\0\0\x01\0\0\0", None).unwrap();
+    send(&app, b"yinz-app\x08\0\0\0\x07\0\0\0and more", None).unwrap();
     send(&app, b"yinz-ap", None).unwrap();
     Request::Hide.send(&app).unwrap();
-    let greetings: Vec<_> = (0..6)
+    let greetings: Vec<_> = (0..7)
         .map(|_| receive(&window).unwrap().unwrap().greeting())
         .collect();
-    let greeting = |version, takes_pointer| {
+    let greeting = |version, takes_pointer, takes_keys| {
         Some(Greeting {
             version,
             takes_pointer,
+            takes_keys,
         })
     };
     assert_eq!(
         greetings,
         [
-            greeting(7, false),
-            greeting(VERSION, true),
-            greeting(1, false),
-            greeting(8, true),
+            greeting(7, false, false),
+            greeting(VERSION, true, true),
+            greeting(1, false, false),
+            greeting(1, true, false),
+            greeting(8, true, true),
             None,
             None
         ]
     );
+}
+
+/// Another window of Yinz could send anything.
+#[test]
+fn a_key_that_does_not_exist_is_an_error() {
+    let (window, app) = pair();
+    for number in [0xd800, FIRST_NAMED_KEY + 20 + 256, u32::MAX] {
+        send(&window, &message(11, [number, 0, 0]), None).unwrap();
+        let packet = receive(&app).unwrap().unwrap();
+        assert!(Request::read(&packet).is_err(), "{number:x}");
+    }
 }
 
 /// The start of a greeting is all that a window from before the pointer reads.
@@ -187,7 +213,7 @@ fn what_no_version_sends_is_refused() {
     for bytes in [
         message(1, [0, 48, 0]).as_slice(),
         &message(1, [64, 0, 0]),
-        &message(11, [1, 1, 1]),
+        &message(12, [1, 1, 1]),
         b"\x02",
     ] {
         send(&window, bytes, None).unwrap();

@@ -5,6 +5,7 @@
 //! `yinz open` runs in panes (#1393). `detached_app_ends_with_a_real_desktop_*` start one in a process
 //! of its own and end the desktop (#1664). `app_pane_is_drawn_*` show such an app in its pane (#1665).
 //! `app_clipboard.rs` has the clipboard that apps share (#1402).
+//! `app_pane_gets_the_keys_of_a_real_keyboard` types in one (#1666).
 //!
 //! S1 is the source update (#259), on a rootful Xwayland. The window's installation starts
 //! unprepared ([`Stage::Source`]): the coordinator streams it the stripped, marked real `yinz`
@@ -725,8 +726,9 @@ fn app_pane_is_drawn(mut case: Case) {
     let pane = app.shown_in(fixture, SESSION);
     let shown = pane.goes_on(&window, pane.picture(&window, None, |_| true));
     let first = case.whole_app("the app", |screen| screen.size() == shown.size);
-    // What the user types goes nowhere. It makes this the client that the commands below move.
-    keyboard.press(&case.desktop, &["-k", "a"]);
+    // A key of Yinz makes this the client that the commands below move. The session does not hear of
+    // those that the app gets.
+    keyboard.press(&case.desktop, &["-M", "ctrl", "-k", "g"]);
     case.covers_with_a_float(first);
     case.splits_and_leaves_the_tab(first);
     app.assert_runs();
@@ -748,6 +750,60 @@ fn app_pane_is_drawn_in_a_local_session() {
 #[ignore = "needs headless sway, grim and wtype"]
 fn app_pane_is_drawn_in_a_remote_session() {
     app_pane_is_drawn(Case::remote("app-pane-remote"));
+}
+
+/// The desktop's keys reach the app through the window, and those of Yinz do not.
+#[test]
+#[ignore = "needs headless sway and wtype"]
+fn app_pane_gets_the_keys_of_a_real_keyboard() {
+    use super::detached_apps::DetachedApp;
+    let mut case = Case::start(
+        "app-pane-keys",
+        Backend::Wayland,
+        Stage::Release(&shim_binary()),
+    );
+    let keyboard = Keyboard::plug_in(&case.desktop);
+    let ended = case.restart.spawn("ended", Command::new("/usr/bin/true"));
+    let mut window = std::mem::replace(&mut case.restart.source, ended);
+    let fixture = &case.restart.fixture;
+    let app = DetachedApp::open_part(fixture, &mut window, "keys");
+    let shown = app.shown_in(fixture, SESSION);
+    shown.is_ready_for_keys(&window);
+    // The session is in Locked mode.
+    for keys in [
+        &["Hi ", "-k", "eacute"][..],
+        &["-M", "ctrl", "-k", "Left", "-m", "ctrl", "-k", "F5"],
+        &["-M", "ctrl", "-k", "g", "-m", "ctrl", "-k", "g"],
+        &["-M", "alt", "-k", "n", "-m", "alt"],
+    ] {
+        keyboard.press(&case.desktop, keys);
+    }
+    let expected = [
+        "Shift+H",
+        "i",
+        "space",
+        "eacute",
+        "Ctrl+Left",
+        "F5",
+        "Ctrl+g",
+        "Alt+n",
+    ];
+    shown.got(&expected);
+    // Unlock, open a pane, lock again and type, without a pause.
+    let file = fixture.root.path().join("typed");
+    let line = format!("echo for the shell > {}", file.display());
+    let prefix = ["-M", "ctrl", "-k", "g", "-m", "ctrl"];
+    let open = ["-M", "alt", "-k", "n", "-m", "alt"];
+    let typed = [&line, "-k", "Return"];
+    keyboard.press(
+        &case.desktop,
+        &[&prefix[..], &open, &prefix, &typed].concat(),
+    );
+    super::pane_apps::until("the shell to get its line", || {
+        let typed = fs::read_to_string(&file).ok()?;
+        (typed == "for the shell\n").then_some(())
+    });
+    shown.got(&expected);
 }
 
 /// Another session in the same window never shows the app, and an update brings it back.

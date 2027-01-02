@@ -62,6 +62,14 @@ mod native_switch;
 mod detached_apps;
 
 #[cfg(target_os = "linux")]
+#[path = "detached_app_keys.rs"]
+mod detached_app_keys;
+
+#[cfg(target_os = "linux")]
+#[path = "session_line.rs"]
+mod session_line;
+
+#[cfg(target_os = "linux")]
 #[path = "pane_apps.rs"]
 mod pane_apps;
 

@@ -207,6 +207,7 @@ impl App {
                 MouseScrollDelta::LineDelta(x, y) => (-f64::from(x), -f64::from(y), Unit::Lines),
                 MouseScrollDelta::PixelDelta(by) => (-by.x, -by.y, Unit::Pixels),
             };
+            let connection = over.connection;
             let wheel = Input::Wheel {
                 x,
                 y,
@@ -214,7 +215,7 @@ impl App {
                 ended: phase == TouchPhase::Ended,
                 modifiers: self.app_modifiers(),
             };
-            self.pane_apps.point(over.connection, wheel);
+            self.point_app(connection, wheel);
         }
         Route::Taken
     }
@@ -232,7 +233,7 @@ impl App {
             .over
             .take_if(|over| Some(over.connection) != connection)
         {
-            self.pane_apps.point(over.connection, Input::Leave);
+            self.point_app(over.connection, Input::Leave);
             // The app that had the press cannot get its end any more.
             for (_, side) in &mut self.app_pointer.presses {
                 if *side == Side::App {
@@ -260,7 +261,7 @@ impl App {
                 y: at.1,
                 modifiers,
             };
-            self.pane_apps.point(connection, motion);
+            self.point_app(connection, motion);
         }
         if comes {
             self.tell_session_pointer_left()?;
@@ -352,17 +353,54 @@ impl App {
         self.app_pointer.shown = number;
     }
 
-    fn send_app_button(&self, button: MouseButton, pressed: bool) {
+    fn send_app_button(&mut self, button: MouseButton, pressed: bool) {
         if let Some(over) = &self.app_pointer.over
             && let Some(button) = button_code(button, self.x11)
         {
+            let connection = over.connection;
             let input = Input::Button {
                 button,
                 pressed,
                 modifiers: self.app_modifiers(),
             };
-            self.pane_apps.point(over.connection, input);
+            self.point_app(connection, input);
         }
+    }
+
+    /// Give the app what the pointer did while earlier input waited. The focus can have left the
+    /// app meanwhile. Then a click only brings it back, like any click on an app without it.
+    pub(super) fn point_in_turn(
+        &mut self,
+        connection: u64,
+        input: Input,
+        pointer: (f64, f64),
+    ) -> Result<()> {
+        if !matches!(input, Input::Button { pressed: true, .. }) {
+            self.give_pointer(connection, input);
+            return Ok(());
+        }
+        let hit = self
+            .apps_below_pointer()
+            .find(|(_, app)| app.latest.connection == connection)
+            .map(|(at, app)| Hit {
+                connection,
+                at,
+                terminal: self.pane_source(app.pane).map(|(_, terminal)| terminal),
+                focused: self.app_is_focused(&app),
+                beside: false,
+            });
+        if hit.as_ref().is_some_and(|hit| hit.focused) {
+            self.give_pointer(connection, input);
+            return Ok(());
+        }
+        self.refuse_press(connection, &input);
+        let Some(hit) = hit else {
+            return Ok(());
+        };
+        let now = std::mem::replace(&mut self.pointer, pointer);
+        let clicked = self.click_unfocused_app(&hit);
+        self.pointer = now;
+        clicked
     }
 
     /// The first click on an app gives its pane the focus. It does nothing else, in the app or in

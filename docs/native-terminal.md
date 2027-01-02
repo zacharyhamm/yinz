@@ -234,8 +234,18 @@ a session says starts an app or shows one of another session.
   window's [app pane feature](#app-panes). If it is older, no app starts there.
 - **Picture and pointer.** They follow the rules of
   [`yinz open`](#graphical-apps-in-a-pane), in local and in remote sessions.
-  The app gets no keys yet, as nothing in its pane reads them. In Locked mode
-  that includes the window's shortcuts, which the window leaves to it too.
+- **Keys.** The app gets the same keys as one of `yinz open`, but directly from
+  the window. The session gets only those that Yinz takes, so its host never
+  learns what you type in the app. While panes are synced, the other panes do
+  not get it either.
+- **Fast typing.** After a key or a click that can change the mode or the focus,
+  the window holds what you type until the session has handled it. It then goes,
+  in order, to the pane that you typed it for. If the connection is lost
+  or the window switches to another session first, it is dropped.
+- **Older versions.** The session's server and the app must both have the
+  [app keys feature](#app-keys). If one is older, the app gets no keys. The
+  session gets all of them and discards what it does not use. An app that
+  started before an update stays without keys until you start it again.
 - **Return.** A window that comes back after a session switch, a lost
   connection or an update gets the same pane. It opens no second one, nor a
   new one for an app whose pane was closed meanwhile.
@@ -280,9 +290,9 @@ a session says starts an app or shows one of another session.
 - **Desktop.** The app is also asked to close when the desktop of the window
   that started it ends, as at a logout.
 - **Clipboard.** The app shares [the clipboard](#clipboard-of-a-graphical-app)
-  of that desktop while a window shows it with the focus. As it gets no keys
-  and its menus do not open yet, it can copy and paste only with buttons in its
-  window. Under X11 it has only a clipboard of its own.
+  of that desktop while a window shows it with the focus, and copies and pastes
+  with the same keys. Without [keys](#the-pane), as in an older session, only the
+  buttons in its window do. Under X11 it has only a clipboard of its own.
 
 This has some limits.
 
@@ -298,6 +308,8 @@ This has some limits.
   session's host has no such apps.
 - If a session gets a new name while no window shows it, its apps stay with
   the old one.
+- A command from another terminal acts on the client that typed last. What you
+  type in an app does not count for that.
 - If the detached process is killed, so is the app's first process. Any others
   that the app started only lose their display.
 
@@ -832,6 +844,7 @@ profiles requires a fresh attachment.
 | Pane headers | List the panes with a subtitle or pane tabs. Windows draw no app in them. |
 | App panes | Open, find and close the panes of apps that run on the viewer's computer. |
 | Locked mode | Report when the client enters or leaves Locked mode, in which an app gets the window's shortcuts. |
+| App keys | Report which keys Yinz takes, so that the window can give the others to an app on its own computer. |
 | Display cutout and cutout rows | Reserve columns on one or more rows around a camera notch. |
 | Pane grids | Measured cells for individual panes. Enables compact bars, text scales, pane titles and tall tabs. |
 | Input ACKs and echo reports | Track handled input and report predictive echo state. |
@@ -910,6 +923,50 @@ frame without the record leaves the mode as it was. A client that gets no
 frames for a while hears only the last mode. Each client has its own mode, also
 in a mirrored session. Without the feature the window takes the mode as not
 locked.
+
+### App keys
+
+The same windows offer `APP_KEYS` (bit 33554432), which needs `APP_PANES`. With
+it the server says in record 21 which keys Yinz takes from a client that has an
+app's pane in the session, also while another pane has the focus. The window
+gives every other key to its app and does not tell the session about it. The
+server finds the keys with the same rules as for a key that it gets.
+
+Record 21 is JSON of at most 64 KiB. The first frame after the client gets such
+a pane has one, and so does the next frame after each change, even if nothing
+else is new. A frame without the record changes nothing.
+
+| Field | Meaning |
+| --- | --- |
+| `handled` | The number of the last request that is done. The record accounts for all input before it. |
+| `quoted` | The number of the last Quote that was in time, or 0. |
+| `unsettled` | The focus has just come to an app. Another record with its keys follows at once. |
+| `same_keys` | The keys are those of the last record. |
+| `keys` | The keys that Yinz takes, see below. Without them, the session gets all keys. |
+| `focus` | The ID of the app whose pane has the focus. |
+| `plugin` | A plugin has the focus, and can move it after any key. |
+| `menu` | A context menu is open. It is `Waiting` for its rows or `Ready`. |
+| `hover` | A pane gets the focus when the pointer comes to it. |
+
+In `keys`, `moving` lists the keys that can change the mode or the focus, and
+`steady` those that change neither. `others` says what happens to any other key:
+it goes to the `Pane`, Yinz takes it as `Text` for a name or a search, or `Yinz`
+takes it for something else. `text` says whether Yinz takes text that is not
+typed as a key, such as from an input method. `pair` says that a `Ctrl+g` in
+Locked mode waits for its `g`.
+
+Client tag 61 has one of three requests. Each has the next number, from 1. The
+server handles it after everything that the client sent before, waits up to a
+second for plugins that got some of that, and then reports the number.
+
+| Request | Effect |
+| --- | --- |
+| Settle | None. The window sends it after input that can change the mode or the focus, and holds later keys until the number is reported. |
+| Quote | The user typed the `g` after `Ctrl+g`. If it was in time, the app gets one `Ctrl+g`. If not, the window treats it as any other key. |
+| Interrupt | The user typed another key, which the request does not name. It ends the `Ctrl+g`, or closes the context menu. |
+
+[Input ACKs](#frame-features-and-image-media) do not replace this, as they come
+only 250 ms after the newest input and do not count clicks.
 
 ### Scaled panes
 

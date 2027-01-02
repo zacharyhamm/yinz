@@ -72,6 +72,7 @@ use std::{
     time::{Duration, Instant},
 };
 use typing::Typing;
+use yinz_key_codec::keys::KeyWithModifier;
 
 /// The size of the output, and the size that the app is asked to take until a pane shows it.
 const OUTPUT_SIZE: (i32, i32) = (1280, 720);
@@ -445,6 +446,12 @@ impl Display {
             (Heard::Request(Request::Close), _) => self.close_for_window(),
             (Heard::Request(Request::Input(input)), Some(_)) => {
                 self.point(connection.number, input);
+            },
+            (Heard::Request(Request::Key(bare_key, modifiers)), Some(_)) => {
+                self.type_key(KeyWithModifier {
+                    bare_key,
+                    key_modifiers: modifiers.into(),
+                });
             },
             (Heard::Nothing | Heard::Request(_), _) => {},
         }

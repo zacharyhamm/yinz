@@ -3980,7 +3980,7 @@ impl ThemeHue {
 pub struct ClientToServerMsg {
     #[prost(bytes="vec", optional, tag="46")]
     pub attachment_generation: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(oneof="client_to_server_msg::Message", tags="52, 53, 54, 55, 56, 57, 58, 59, 60, 51, 49, 48, 47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 50, 25, 27, 29, 30, 31")]
+    #[prost(oneof="client_to_server_msg::Message", tags="52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 51, 49, 48, 47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 50, 25, 27, 29, 30, 31")]
     pub message: ::core::option::Option<client_to_server_msg::Message>,
 }
 /// Nested message and enum types in `ClientToServerMsg`.
@@ -4012,6 +4012,9 @@ pub mod client_to_server_msg {
         /// Sent only to a server that selects the app pane feature.
         #[prost(message, tag="60")]
         AppPane(super::AppPaneMsg),
+        /// Sent only to a server that selects the app keys feature.
+        #[prost(message, tag="61")]
+        AppKeys(super::AppKeysMsg),
         #[prost(bool, tag="51")]
         QuerySessionRun(bool),
         #[prost(message, tag="49")]
@@ -4124,6 +4127,29 @@ pub mod app_pane_msg {
         Find(super::AppPaneFindMsg),
         #[prost(string, tag="3")]
         Close(::prost::alloc::string::String),
+    }
+}
+/// Each request has a number that the server reports once everything before it is done. None of
+/// them names a key that the window gave to an app.
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AppKeysMsg {
+    #[prost(oneof="app_keys_msg::Request", tags="1, 2, 3")]
+    pub request: ::core::option::Option<app_keys_msg::Request>,
+}
+/// Nested message and enum types in `AppKeysMsg`.
+pub mod app_keys_msg {
+    #[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Request {
+        #[prost(uint64, tag="1")]
+        Settle(u64),
+        /// The g that follows Ctrl+g in Locked mode.
+        #[prost(uint64, tag="2")]
+        Quote(u64),
+        /// Any other key ends the Ctrl+g, and closes a context menu.
+        #[prost(uint64, tag="3")]
+        Interrupt(u64),
     }
 }
 #[allow(clippy::derive_partial_eq_without_eq)]

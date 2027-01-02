@@ -1,6 +1,6 @@
 //! Real processes, each with a real app. This test binary is both of them.
 use super::*;
-use crate::{Apps, Event, View};
+use crate::{apps::OwnApp, Apps, Event, View};
 use smithay::reexports::rustix::process::{kill_process, test_kill_process, Pid, RawPid, Signal};
 use std::{
     cell::RefCell,
@@ -106,6 +106,15 @@ fn runs(process: Pid) -> bool {
     test_kill_process(process).is_ok()
 }
 
+/// The window of an app's session hears this when the app answers.
+fn found(app: &AppId) -> Event {
+    Event::Found(OwnApp {
+        id: app.clone(),
+        program: "env".to_owned(),
+        takes_keys: true,
+    })
+}
+
 impl Started {
     fn ends(&self) {
         wait("the app and its process to end", || {
@@ -162,7 +171,12 @@ impl Computer {
             .apps
             .launch(launcher, "/usr/bin/env".into(), args)
             .unwrap();
-        let (id, program) = window.started(start).unwrap();
+        let OwnApp {
+            id,
+            program,
+            takes_keys,
+        } = window.started(start).unwrap();
+        assert!(takes_keys);
         assert_eq!(program, "env");
         let written = wait("the app's pid", || std::fs::read_to_string(&pids).ok());
         std::fs::remove_file(&pids).unwrap();
@@ -223,7 +237,7 @@ impl Window {
     }
 
     fn finds(&self, started: &Started) {
-        self.hears(&Event::Found(started.id.clone(), "env".to_owned()));
+        self.hears(&found(&started.id));
     }
 
     fn settles(&self, started: &Started) {
@@ -234,7 +248,7 @@ impl Window {
         self.hears(&Event::Ended(started.id.clone()));
     }
 
-    fn started(&self, start: u64) -> Result<(AppId, String), String> {
+    fn started(&self, start: u64) -> Result<OwnApp, String> {
         self.event("the app's start", |event| match event {
             Event::Started { start: of, result } if *of == start => Some(result.clone()),
             _ => None,
@@ -414,7 +428,7 @@ fn an_app_belongs_to_one_session_and_follows_its_name() {
         window.apps.close(&own.id);
         window.loses(&own);
         assert!(window.apps.news().all(|news| news.pane != app.id.as_str()));
-        assert!(!window.has_heard(&Event::Found(app.id.clone(), "env".to_owned())));
+        assert!(!window.has_heard(&found(&app.id)));
     }
     assert!(runs(app.app));
 

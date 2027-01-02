@@ -133,6 +133,10 @@ pub enum ServerInstruction {
         permanent: bool,
     },
     ResolveLockedEscape(ClientId, uuid::Uuid),
+    /// The screen and the plugins are done with everything that this client sent before its request
+    /// with this number. Goes back to the screen, behind what the screen asked for meanwhile, such
+    /// as another mode.
+    AppKeysHandled(ClientId, u64),
     ChangeModeForAllClients(InputMode),
     Reconfigure {
         client_id: ClientId,

@@ -1634,6 +1634,66 @@ fn a_report_of_locked_mode_lasts_until_the_next_one_or_attachment() {
 }
 
 #[test]
+fn a_report_of_the_keys_for_apps_lasts_until_the_next_one_or_attachment() {
+    use yinz_types::structured_render::{AppKeys, KeySet};
+    let report = |handled, same_keys, keys| AppKeys {
+        handled,
+        same_keys,
+        keys,
+        ..AppKeys::default()
+    };
+    let frame = |seq, full, report: Option<&AppKeys>| {
+        let mut frame = FrameBuilder::new(8, 2, seq);
+        frame.set_full_repaint(full);
+        if let Some(report) = report {
+            frame.push_app_keys(report);
+        }
+        frame.finish()
+    };
+    let keys = Some(KeySet {
+        text: true,
+        ..KeySet::default()
+    });
+    let first = report(1, false, keys.clone());
+    let defaults = caps::Agreement::default();
+    let mut state = TerminalState::new(2, 8);
+    state.negotiate(defaults.clone(), None);
+    assert!(
+        matches!(state.apply_frame(&frame(1, true, Some(&first))), Err(FrameError::Protocol(1, reason)) if reason.contains("unnegotiated report of the keys"))
+    );
+    state.apply_frame(&frame(1, true, None)).unwrap();
+    assert_eq!(state.app_keys(), None, "an older server");
+
+    let agreement = caps::Agreement {
+        features: defaults.features | caps::APP_PANES | caps::APP_KEYS,
+        ..defaults
+    };
+    state.negotiate(agreement.clone(), None);
+    for (seq, full, said, known) in [
+        (1, true, Some(first.clone()), first.clone()),
+        (2, false, None, first.clone()),
+        (3, true, None, first),
+        (
+            4,
+            false,
+            Some(report(2, true, None)),
+            report(2, false, keys),
+        ),
+        (
+            5,
+            false,
+            Some(report(3, false, None)),
+            report(3, false, None),
+        ),
+    ] {
+        state.apply_frame(&frame(seq, full, said.as_ref())).unwrap();
+        assert_eq!(state.app_keys(), Some(&known), "frame {seq}");
+    }
+    state.negotiate(agreement, None);
+    assert_eq!(state.app_keys(), None, "a new attachment");
+}
+
+#[test]
 fn pane_headers_belong_to_their_frame_and_need_an_agreement() {
     use yinz_types::structured_render::{GeometryRecord, PaneRect};
     let frame = |seq, headers: &[u16]| {

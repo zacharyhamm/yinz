@@ -923,6 +923,15 @@ fn test_client_messages() {
     for request in app_pane_requests() {
         test_client_roundtrip!(ClientToServerMsg::AppPane(request));
     }
+    for request in [
+        yinz_types::structured_render::AppKeysRequest::Settle,
+        yinz_types::structured_render::AppKeysRequest::Quote,
+        yinz_types::structured_render::AppKeysRequest::Interrupt,
+    ] {
+        for number in [1, u64::MAX] {
+            test_client_roundtrip!(ClientToServerMsg::AppKeys { number, request });
+        }
+    }
     test_client_roundtrip!(ClientToServerMsg::TopRowCutout {
         columns: Some(yinz_types::data::CutoutColumns {
             start: 0,
@@ -8301,6 +8310,19 @@ fn app_pane_requests_that_are_malformed_are_rejected() {
         panic!("expected a request");
     };
     assert_eq!(app.program(), "ed[31mitor");
+}
+
+/// A newer window can ask for something else.
+#[test]
+fn an_unknown_request_about_the_keys_of_an_app_is_rejected() {
+    use crate::client_server_contract::client_server_contract::{
+        client_to_server_msg::Message, AppKeysMsg, ClientToServerMsg as ProtoClientToServerMsg,
+    };
+    let unknown = ProtoClientToServerMsg {
+        message: Some(Message::AppKeys(AppKeysMsg { request: None })),
+        ..Default::default()
+    };
+    assert!(ClientToServerMsg::try_from(unknown).is_err());
 }
 
 /// A client that does not know that a session can end reads an ordinary exit.

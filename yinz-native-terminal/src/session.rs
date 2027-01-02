@@ -910,7 +910,10 @@ impl Handshake {
                 if cfg!(target_os = "linux")
                     && matches!(self, Self::GraphicalOpening { .. } | Self::CaptureOpening { .. })
                 {
-                    offer.features |= caps::PANE_HEADERS | caps::APP_PANES | caps::LOCKED_MODE;
+                    offer.features |= caps::PANE_HEADERS
+                        | caps::APP_PANES
+                        | caps::LOCKED_MODE
+                        | caps::APP_KEYS;
                 }
                 let mut tx = sender
                     .lock()

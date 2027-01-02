@@ -45,6 +45,24 @@ pub(super) struct AppPaneController {
 }
 
 impl AppPaneController {
+    /// Whether an app of this client has a pane, or can have one before the client says which apps
+    /// it runs.
+    pub(super) fn may_show_app_of(&self, client: ClientId) -> bool {
+        match self.questions.get(&client) {
+            Some(question) => question
+                .apps
+                .iter()
+                .any(|app| self.places.contains_key(app)),
+            None => !self.places.is_empty(),
+        }
+    }
+
+    /// Whether this client asked about the app.
+    pub(super) fn is_known_to(&self, app: AppPaneId, client: ClientId) -> bool {
+        let question = self.questions.get(&client);
+        question.is_some_and(|question| question.apps.contains(&app))
+    }
+
     /// The answer to `question`. An app whose pane is still on its way is left out, so that it
     /// does not look like one without a pane.
     fn answer(&self, question: &Question) -> AppTerminals {

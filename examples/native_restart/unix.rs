@@ -169,10 +169,9 @@ fn detached_app(event: &fx::AppEvent) -> serde_json::Value {
             result: Err(error), ..
         } => return serde_json::json!({ "event": "app-failed", "error": error }),
         fx::AppEvent::Started {
-            result: Ok((app, _)),
-            ..
-        } => ("app-started", app),
-        fx::AppEvent::Found(app, _) => ("app-found", app),
+            result: Ok(app), ..
+        } => ("app-started", &app.id),
+        fx::AppEvent::Found(app) => ("app-found", &app.id),
         fx::AppEvent::Settled(app) => ("app-settled", app),
         fx::AppEvent::Ended(app) => ("app-ended", app),
     };

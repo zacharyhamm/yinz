@@ -1017,3 +1017,58 @@ fn manifest_reset_only_sends_changed_keymaps_during_background_reload() {
     );
     assert!(session.pending_mouse_updates.is_empty());
 }
+
+/// The window of an app says that the user typed the `g`, or something else that the session does
+/// not get.
+#[test]
+fn the_window_of_an_app_ends_the_pair_without_naming_a_key() {
+    use yinz_types::structured_render::AppKeysRequest::{Interrupt, Quote, Settle};
+    let late = Duration::ZERO;
+    for (request, timeout, quoted, waits, mode) in [
+        (Settle, DEFAULT_TIMEOUT, false, true, InputMode::Locked),
+        (
+            Quote,
+            Duration::from_secs(60),
+            true,
+            false,
+            InputMode::Locked,
+        ),
+        (Quote, late, false, false, InputMode::Normal),
+        (Interrupt, DEFAULT_TIMEOUT, false, false, InputMode::Normal),
+        (Interrupt, late, false, false, InputMode::Normal),
+    ] {
+        let mut session = session();
+        let (plugin_tx, plugin_rx) = channels::unbounded();
+        session.senders.to_plugin = Some(SenderWithContext::new(plugin_tx));
+        session
+            .locked_escapes
+            .insert(CLIENT_1, LockedEscape::new(Instant::now(), timeout));
+        let data = Arc::new(RwLock::new(Some(session)));
+        let step = app_keys_step(5, request, &data, CLIENT_1).unwrap();
+        assert!(
+            matches!(
+                step,
+                AppKeysStep::Asked { number: 5, request: asked, quoted: said }
+                    if asked == request && said == quoted
+            ),
+            "{request:?}: {step:?}"
+        );
+        let guard = data.read().unwrap();
+        let session = guard.as_ref().unwrap();
+        assert_eq!(session.locked_escapes.contains_key(&CLIENT_1), waits);
+        assert_eq!(session.current_input_modes[&CLIENT_1], mode, "{request:?}");
+        if mode == InputMode::Normal {
+            assert_unlock_reported_to_plugins(&plugin_rx);
+        }
+        assert!(plugin_rx.try_recv().is_err());
+    }
+    // Without a pair they change nothing.
+    for request in [Settle, Quote, Interrupt] {
+        let data = Arc::new(RwLock::new(Some(session())));
+        let step = app_keys_step(1, request, &data, CLIENT_1).unwrap();
+        assert!(matches!(step, AppKeysStep::Asked { quoted: false, .. }));
+        let guard = data.read().unwrap();
+        let modes = &guard.as_ref().unwrap().current_input_modes;
+        assert_eq!(modes[&CLIENT_1], InputMode::Locked);
+    }
+}

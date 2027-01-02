@@ -84,6 +84,8 @@ mod blur;
 use blur::BlurState;
 
 #[cfg(target_os = "linux")]
+mod app_keys;
+#[cfg(target_os = "linux")]
 mod app_pointer;
 #[cfg(target_os = "linux")]
 mod detached_apps;
@@ -406,6 +408,8 @@ struct App {
     app_pointer: app_pointer::AppPointer,
     #[cfg(target_os = "linux")]
     detached_apps: detached_apps::DetachedApps,
+    #[cfg(target_os = "linux")]
+    app_keys: app_keys::AppKeysHold,
     picker: Option<picker::Picker>,
     /// How this window reaches SSH hosts, as its launcher handed it over. `None` for an
     /// embedder's window and for one that only shows an error.
@@ -2934,6 +2938,8 @@ impl App {
             app_pointer: Default::default(),
             #[cfg(target_os = "linux")]
             detached_apps: Default::default(),
+            #[cfg(target_os = "linux")]
+            app_keys: Default::default(),
             picker: None,
             hooks: None,
             picker_worker: None,
@@ -4916,8 +4922,8 @@ impl App {
             .then(|| self.pointer_offset(pointer, origin, (row, col)))
             .flatten();
         if kind == MouseEventType::Motion && !edge_drag && self.last_mouse == Some(reported) {
-            // Behind a pending paste it could only crowd out input that matters.
-            if self.pixel_motion != WantedMotion::Pixels || self.paste_worker.pending() {
+            // Behind other input that waits it could only crowd out input that matters.
+            if self.pixel_motion != WantedMotion::Pixels || self.input_waits() {
                 return Ok(false);
             }
             let Some(offset) = offset else {
@@ -5460,6 +5466,8 @@ impl App {
         if !had_frame {
             self.initialize_local_bookmark();
         }
+        #[cfg(target_os = "linux")]
+        self.follow_app_keys()?;
         Ok(())
     }
 
@@ -6975,6 +6983,22 @@ impl App {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        if self.pane_ready() && !keyboard::is_modifier(press) && self.attends_to_apps() {
+            return self.type_press(press, repeat, now, physical);
+        }
+        self.press_in_turn(press, repeat, physical, Some(now))
+    }
+
+    /// Handle a key once all input before it is done. `composes` is when it was pressed, if it can
+    /// still be a part of composed text.
+    fn press_in_turn(
+        &mut self,
+        press: &keyboard::Press,
+        repeat: bool,
+        physical: Option<PhysicalKey>,
+        composes: Option<Instant>,
+    ) -> Result<()> {
         let pane_ready = self.pane_ready();
         // An app gets the window's shortcuts in Locked mode. Only keys that compose text stay here.
         let for_app = self.app_gets_shortcuts();
@@ -6988,7 +7012,10 @@ impl App {
             }
             return Ok(());
         }
-        if pane_ready && self.compose_key(press, now)? {
+        if pane_ready
+            && let Some(now) = composes
+            && self.compose_key(press, now)?
+        {
             return Ok(());
         }
         if !for_app && pane_ready && self.text_size_key(press)? {
@@ -7024,15 +7051,38 @@ impl App {
         if !pane_ready {
             return Ok(());
         }
-        if escape {
+        if press.logical == Key::Named(NamedKey::Escape) {
             self.clear_selection();
         }
-        if let Some(message) = keyboard::key_message(press) {
-            self.clear_selection();
-            self.pacer.schedule();
-            self.send_input(message)?;
+        self.send_press(press)
+    }
+
+    /// Send what this key types, in its turn.
+    fn send_press(&mut self, press: &keyboard::Press) -> Result<()> {
+        let Some(message) = keyboard::key_message(press) else {
+            return Ok(());
+        };
+        self.clear_selection();
+        self.pacer.schedule();
+        #[cfg(target_os = "linux")]
+        if self.gives_app_keys() {
+            return self.send_typed(press, message);
         }
-        Ok(())
+        self.send_input(message)
+    }
+
+    /// Type a key that is no shortcut of the window, whatever it is.
+    fn type_key(&mut self, press: keyboard::Press) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.attends_to_apps() {
+            return self.type_in_turn(paste::WaitingPress {
+                press,
+                repeat: false,
+                physical: None,
+                shortcut: false,
+            });
+        }
+        self.send_press(&press)
     }
 
     /// Whether the window leaves its own shortcuts to an app. While the palette is open the client
@@ -7047,12 +7097,7 @@ impl App {
     }
 
     fn type_text(&mut self, text: String) -> Result<()> {
-        if let Some(message) = keyboard::typed_text_message(text) {
-            self.clear_selection();
-            self.pacer.schedule();
-            self.send_input(message)?;
-        }
-        Ok(())
+        self.type_key(keyboard::typed_text(&text))
     }
     fn composition_changed(&mut self, now: Instant) {
         self.observe_cursor_trail(now, self.shown_preedit().as_ref());
@@ -7087,19 +7132,11 @@ impl App {
             self.composition.resolve();
             self.composition_changed(now);
             match keyboard::resolve_pending_accent(press) {
-                keyboard::Resolution::Key => {
-                    if let Some(message) = keyboard::key_message(press) {
-                        self.clear_selection();
-                        self.send_input(message)?;
-                    }
-                },
+                keyboard::Resolution::Key => self.type_key(press.clone())?,
                 keyboard::Resolution::Type(text) => self.type_text(text)?,
                 keyboard::Resolution::TypeThenKey(text) => {
                     self.type_text(text)?;
-                    if let Some(message) = keyboard::key_message(press) {
-                        self.clear_selection();
-                        self.send_input(message)?;
-                    }
+                    self.type_key(press.clone())?;
                 },
                 keyboard::Resolution::Nothing => {},
             }
@@ -7150,7 +7187,7 @@ impl App {
         if !self.pane_ready() || self.record_activity(Instant::now(), true) {
             return Ok(());
         }
-        if self.paste_worker.pending() {
+        if self.input_waits() {
             self.paste_worker.hold_paste(self.connection_id, target);
             return Ok(());
         }
@@ -7173,13 +7210,6 @@ impl App {
                 Ok(())
             },
         }
-    }
-    fn send_paste(&mut self, chars: String, selection: u64) -> Result<()> {
-        if self.paste_worker.selection == selection {
-            self.clear_selection();
-        }
-        self.pacer.schedule();
-        self.write_tab_input(ClientToServerMsg::Paste(chars))
     }
     #[cfg(any(test, feature = "attachment-test-support"))]
     fn get_clipboard(&self) -> Option<String> {

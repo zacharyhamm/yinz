@@ -7,6 +7,7 @@ use super::{
 use crate::{Input, Modifiers};
 use smithay::reexports::rustix::io::ioctl_fionread;
 use std::os::unix::net::UnixStream;
+use yinz_key_codec::keys::KeyWithModifier;
 
 /// An app, a window that shows it, and the end of its terminal where keys come from.
 pub(super) struct Typist {
@@ -195,6 +196,37 @@ fn keys_arrive_with_their_names_and_modifiers() {
     typist.types("\x1b[1;");
     typist.types("5C");
     typist.gets(&["Ctrl+Right"]);
+}
+
+/// The window of an app that runs outside any pane sends the keys itself.
+#[test]
+fn keys_from_the_window_are_typed_like_those_from_the_terminal() {
+    alone!();
+    let mut typist = Typist::focused();
+    for name in [
+        "a",
+        "Shift A",
+        "漢",
+        "Ctrl c",
+        "Alt Enter",
+        "Left",
+        "F5",
+        "Super Tab",
+    ] {
+        let key: KeyWithModifier = name.parse().unwrap();
+        let modifiers = Modifiers::from(&key.key_modifiers);
+        typist.window.ask(Request::Key(key.bare_key, modifiers));
+    }
+    typist.gets(&[
+        "a",
+        "Shift+A",
+        "U6F22",
+        "Ctrl+c",
+        "Alt+Return",
+        "Left",
+        "F5",
+        "Super+Tab",
+    ]);
 }
 
 #[test]

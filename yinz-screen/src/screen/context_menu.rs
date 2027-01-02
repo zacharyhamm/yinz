@@ -36,6 +36,7 @@ use yinz_types::keys::KeyWithModifier;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::Viewport;
 use yinz_types::position::Position;
+use yinz_types::structured_render::MenuKeys;
 use {
     yinz_types::data::ContextMenuContext, yinz_types::data::ContextMenuItem,
     yinz_types::data::Event,
@@ -333,17 +334,11 @@ impl Screen {
         let Some(key) = key else {
             return false;
         };
-        if !self.menus.context_menus.contains_key(&client_id) {
+        // The window of an app decides by the same rule which keys it leaves to the menu.
+        let menu = self.menus.keys_of_context_menu(client_id);
+        if !menu.is_some_and(|menu| menu.takes(key)) {
             return false;
         }
-        // A menu still waiting on its plugin shows nothing, so it has no selection to move and no
-        // item to run - but Esc must still dismiss it, or a slow hook leaves the user stuck.
-        let has_items = self
-            .menus
-            .context_menus
-            .get(&client_id)
-            .map(|menu| !menu.items.visible().is_empty())
-            .unwrap_or(false);
 
         match key.bare_key {
             BareKey::Esc => {
@@ -351,9 +346,7 @@ impl Screen {
                 self.render().non_fatal();
                 true
             },
-            BareKey::Down | BareKey::Up | BareKey::Char('j') | BareKey::Char('k')
-                if has_items && key.key_modifiers.is_empty() =>
-            {
+            BareKey::Down | BareKey::Up | BareKey::Char('j') | BareKey::Char('k') => {
                 let forward = matches!(key.bare_key, BareKey::Down | BareKey::Char('j'));
                 let layout = self
                     .client_surface(client_id)
@@ -367,7 +360,7 @@ impl Screen {
                 self.render().non_fatal();
                 true
             },
-            BareKey::Enter if has_items && key.key_modifiers.is_empty() => {
+            BareKey::Enter => {
                 let selected = self
                     .menus
                     .context_menus
@@ -778,6 +771,17 @@ impl Screen {
 impl crate::screen::ContextMenuController {
     pub(crate) fn context_menu_is_open(&self, client_id: ClientId) -> bool {
         self.context_menus.contains_key(&client_id)
+    }
+    /// What the client's menu does with keys, or `None` if it has none open.
+    pub(crate) fn keys_of_context_menu(&self, client_id: ClientId) -> Option<MenuKeys> {
+        let menu = self.context_menus.get(&client_id)?;
+        // A menu still waiting on its plugin shows nothing, so it has no selection to move and no
+        // item to run - but Esc must still dismiss it, or a slow hook leaves the user stuck.
+        Some(if menu.items.visible().is_empty() {
+            MenuKeys::Waiting
+        } else {
+            MenuKeys::Ready
+        })
     }
     /// This client's menu geometry for `viewport`, or `None` if it has no menu or the menu has
     /// nothing to show yet.

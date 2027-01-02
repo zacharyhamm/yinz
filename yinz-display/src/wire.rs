@@ -29,6 +29,7 @@ use std::{
         unix::fs::FileExt,
     },
 };
+use yinz_key_codec::keys::BareKey;
 
 /// The version of the messages after the greeting. An app keeps its version when Yinz is
 /// updated, so a window that stops speaking this one leaves running apps behind.
@@ -38,11 +39,14 @@ use std::{
 ///
 /// Pointer input came later still, and an older app would end the connection over it. So an app
 /// says in its greeting that it takes the pointer, which older windows do not read. The cursor
-/// goes only to a window that has sent pointer input.
+/// goes only to a window that has sent pointer input. Keys came after the pointer, and the greeting
+/// says in the same way whether the app takes them.
 pub(crate) const VERSION: u32 = 1;
 const GREETING: [u8; 8] = *b"yinz-app";
 /// The app takes pointer input. This is a bit of the number after the version.
 const TAKES_POINTER: u32 = 1;
+/// The app takes keys.
+const TAKES_KEYS: u32 = 2;
 /// What the system needs to pass one file.
 const FILE_SPACE: usize = smithay::reexports::rustix::cmsg_space!(ScmRights(1));
 /// The names in a record are those of files and SSH hosts, which are short.
@@ -99,6 +103,33 @@ const ICONS: [CursorIcon; 36] = [
     CursorIcon::AllResize,
 ];
 
+/// The number of the first key below. No character has one this large.
+const FIRST_NAMED_KEY: u32 = 0x11_0000;
+/// The keys that type no character, and then the function keys. A key is sent as its place here,
+/// so the list stays as it is.
+const NAMED_KEYS: [BareKey; 20] = [
+    BareKey::PageDown,
+    BareKey::PageUp,
+    BareKey::Left,
+    BareKey::Down,
+    BareKey::Up,
+    BareKey::Right,
+    BareKey::Home,
+    BareKey::End,
+    BareKey::Backspace,
+    BareKey::Delete,
+    BareKey::Insert,
+    BareKey::Tab,
+    BareKey::Esc,
+    BareKey::Enter,
+    BareKey::CapsLock,
+    BareKey::ScrollLock,
+    BareKey::NumLock,
+    BareKey::PrintScreen,
+    BareKey::Pause,
+    BareKey::Menu,
+];
+
 /// The space that a pane has for its app.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct View {
@@ -127,6 +158,8 @@ pub(crate) enum Request {
     Close,
     /// What the pointer does. Only for an app that takes it.
     Input(Input),
+    /// The user typed this whole key for the app. Only for an app that takes keys.
+    Key(BareKey, Modifiers),
 }
 
 /// From the app to the window.
@@ -146,6 +179,7 @@ pub(crate) enum Update {
 pub(crate) struct Greeting {
     pub(crate) version: u32,
     pub(crate) takes_pointer: bool,
+    pub(crate) takes_keys: bool,
 }
 
 impl Greeting {
@@ -153,6 +187,7 @@ impl Greeting {
     pub(crate) const OWN: Self = Self {
         version: VERSION,
         takes_pointer: true,
+        takes_keys: true,
     };
 }
 
@@ -257,11 +292,14 @@ fn message(kind: u8, numbers: [u32; 3]) -> [u8; MESSAGE] {
 
 /// Tell a new connection which version the app speaks, and what else it can do.
 pub(crate) fn greet(socket: impl AsFd, greeting: Greeting) -> Result<(), Errno> {
-    let features = if greeting.takes_pointer {
-        TAKES_POINTER
-    } else {
-        0
-    };
+    let features = [
+        (greeting.takes_pointer, TAKES_POINTER),
+        (greeting.takes_keys, TAKES_KEYS),
+    ];
+    let features = features
+        .into_iter()
+        .filter(|(takes, _)| *takes)
+        .fold(0, |all, (_, feature)| all | feature);
     let numbers = [greeting.version, features].map(u32::to_le_bytes);
     send(
         socket,
@@ -294,6 +332,7 @@ impl Packet {
         Some(Greeting {
             version: u32::from_le_bytes(*version),
             takes_pointer: features & TAKES_POINTER != 0,
+            takes_keys: features & TAKES_KEYS != 0,
         })
     }
 
@@ -342,6 +381,33 @@ impl Modifiers {
             logo: held(3),
         }
     }
+}
+
+/// A key as a number. A character is its own.
+fn key_number(key: BareKey) -> u32 {
+    let named = |at| FIRST_NAMED_KEY + at as u32;
+    match key {
+        BareKey::Char(character) => character.into(),
+        BareKey::F(number) => named(NAMED_KEYS.len() + usize::from(number)),
+        // Every other key is in the list.
+        key => named(
+            NAMED_KEYS
+                .iter()
+                .position(|named| *named == key)
+                .unwrap_or(0),
+        ),
+    }
+}
+
+fn key_of(number: u32) -> Option<BareKey> {
+    let Some(at) = number.checked_sub(FIRST_NAMED_KEY) else {
+        return char::from_u32(number).map(BareKey::Char);
+    };
+    let at = at as usize;
+    NAMED_KEYS
+        .get(at)
+        .copied()
+        .or_else(|| u8::try_from(at - NAMED_KEYS.len()).ok().map(BareKey::F))
 }
 
 /// A distance in parts of a unit. One that no screen has is cut off.
@@ -397,6 +463,7 @@ impl Request {
             Self::Opened => message(5, [0; 3]),
             Self::Close => message(6, [0; 3]),
             Self::Input(input) => input_message(input),
+            Self::Key(key, modifiers) => message(11, [key_number(key), modifiers.bits(), 0]),
         };
         send(socket, &message, None)
     }
@@ -440,6 +507,10 @@ impl Request {
                 })
             },
             (10, _) => Self::Input(Input::Leave),
+            (11, [key, modifiers, _]) => Self::Key(
+                key_of(key).with_context(|| format!("unknown key {key}"))?,
+                Modifiers::of_bits(modifiers),
+            ),
             (kind, _) => bail!("unknown request {kind}"),
         })
     }

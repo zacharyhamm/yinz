@@ -346,6 +346,7 @@ impl ScreenInstruction {
             // Reports and input from one attachment.
             I::NativeRenderRequest(client, _)
             | I::NavigationShortcuts(client, _)
+            | I::AppKeys(client, _)
             | I::SetStructuredRenderSupport {
                 client_id: client, ..
             }

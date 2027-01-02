@@ -508,3 +508,27 @@ fn app_pane_answers_need_an_explicit_offer_and_a_willing_writer() {
     offer.features &= !GEOMETRY;
     assert_eq!(offer.select(None).unwrap().features & APP_PANES, 0);
 }
+
+#[test]
+fn the_keys_for_an_app_need_its_pane() {
+    let both = APP_PANES | APP_KEYS;
+    let mut offer = Offer::reader(None);
+    assert_eq!(offer.features & both, 0);
+    offer.features |= both;
+    let agreement = offer.select(None).unwrap();
+    assert_eq!(agreement.features & both, both);
+    assert!(offer.accepts(&agreement, None));
+    // An older server leaves them out, and its apps get no keys.
+    let older = offer
+        .intersect(&[4], READABLE & !APP_KEYS, None, true)
+        .unwrap();
+    assert_eq!(older.features & both, APP_PANES);
+    assert!(offer.accepts(&older, None));
+    let old_frames = offer.intersect(&[3], READABLE, None, true).unwrap();
+    assert_eq!(old_frames.features & both, 0);
+    // They need neither the shortcuts nor the input ACKs of a remote window.
+    offer.features = GEOMETRY | APP_KEYS;
+    assert_eq!(offer.select(None).unwrap().features, GEOMETRY);
+    offer.features = GEOMETRY | both;
+    assert_eq!(offer.select(None).unwrap().features, GEOMETRY | both);
+}

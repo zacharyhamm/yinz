@@ -8,6 +8,7 @@ use crate::{
 };
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use yinz_key_codec::keys::{BareKey, KeyWithModifier};
 use yinz_test_support::default_timeout;
 
 const PANE: &str = "abcdef012345";
@@ -360,6 +361,97 @@ fn an_app_from_before_the_pointer_is_shown_and_hears_nothing_of_it() {
     window.apps.point(news.connection, Input::Leave);
     window.apps.presented(news.connection);
     assert_eq!(app.request(), Request::Presented);
+}
+
+fn typed(text: &str) -> Vec<KeyWithModifier> {
+    text.chars()
+        .map(|character| KeyWithModifier::new(BareKey::Char(character)))
+        .collect()
+}
+
+fn key(character: char) -> Request {
+    Request::Key(BareKey::Char(character), Modifiers::default())
+}
+
+/// An app that Yinz started before it could send keys would end the connection over one.
+#[test]
+fn an_app_from_before_the_keys_gets_only_the_pointer() {
+    let window = Window::new();
+    let listener = window.app(PANE);
+    window.show(&[(PANE, VIEW)]);
+    let app = App::accept(&listener);
+    let old = Greeting {
+        takes_keys: false,
+        ..Greeting::OWN
+    };
+    greet(&app.0, old).unwrap();
+    assert_eq!(app.request(), Request::Show(VIEW));
+    window.apps.type_key(PANE, &typed("a")[0]);
+    window.apps.type_key(OTHER, &typed("a")[0]);
+    window.show(&[]);
+    assert_eq!(app.request(), Request::Hide);
+}
+
+/// The user types, clicks and resizes the pane while the app does not read, and then leaves.
+#[test]
+fn an_app_that_does_not_read_gets_every_key_later_and_in_order() {
+    let window = Window::new();
+    let listener = window.app(PANE);
+    window.show(&[(PANE, VIEW)]);
+    let app = App::greeted(&listener);
+    assert_eq!(app.request(), Request::Show(VIEW));
+    Outbox::default()
+        .send(&app.0, Some(&Picture::new(1, 1, vec![7])))
+        .unwrap();
+    let connection = window.news().connection;
+    let wider = View { width: 65, ..VIEW };
+    let mut expected = Vec::new();
+    for count in 0..5_000_u32 {
+        let letter = char::from(b'a' + (count % 26) as u8);
+        window.apps.type_key(PANE, &typed(&letter.to_string())[0]);
+        expected.push(key(letter));
+        if count % 100 == 0 {
+            window.apps.point(connection, button(true));
+            window.apps.point(connection, button(false));
+            expected.extend([true, false].map(|pressed| Request::Input(button(pressed))));
+        }
+        if count == 4_990 {
+            window.show(&[(PANE, wider)]);
+            expected.push(Request::Show(wider));
+        }
+    }
+    let left = View {
+        focused: false,
+        ..wider
+    };
+    window.show(&[(PANE, left)]);
+    expected.push(Request::Show(left));
+    window.settle(&[(PANE, left)]);
+    let requests: Vec<_> = expected.iter().map(|_| app.request()).collect();
+    assert!(requests == expected);
+
+    // Once the app keeps up, nothing waits.
+    window.show(&[(PANE, VIEW)]);
+    assert_eq!(app.request(), Request::Show(VIEW));
+}
+
+/// The window can lose the focus while a key waits for the session. The app would not take it
+/// then.
+#[test]
+fn a_key_for_a_pane_that_has_lost_the_focus_brings_it_back_for_a_moment() {
+    let window = Window::new();
+    let listener = window.app(PANE);
+    let left = View {
+        focused: false,
+        ..VIEW
+    };
+    window.show(&[(PANE, left)]);
+    let app = App::greeted(&listener);
+    assert_eq!(app.request(), Request::Show(left));
+    window.apps.type_key(PANE, &typed("a")[0]);
+    for expected in [Request::Show(VIEW), key('a'), Request::Show(left)] {
+        assert_eq!(app.request(), expected);
+    }
 }
 
 #[test]

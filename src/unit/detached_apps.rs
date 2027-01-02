@@ -145,7 +145,12 @@ impl DetachedApp {
 
     /// Start the test app, and wait until the session has a pane for it. `fixture` is the window's.
     pub(super) fn open(fixture: &Fixture, window: &mut Proc) -> Self {
-        let app = Self::start(fixture, window, 0);
+        Self::open_part(fixture, window, "frames")
+    }
+
+    /// The same for another part of the test app.
+    pub(super) fn open_part(fixture: &Fixture, window: &mut Proc, part: &str) -> Self {
+        let app = Self::start_part(fixture, window, 0, part);
         app.settles(window, None);
         app
     }
@@ -162,6 +167,16 @@ impl DetachedApp {
         let program = fs::read_link(format!("/proc/{}/exe", self.process)).unwrap();
         assert!(program.to_string_lossy().contains("yinz"), "{program:?}");
         assert!(running(self.process).is_some());
+    }
+
+    /// The app's process does nothing until it is told to go on.
+    pub(super) fn set_busy(&self, busy: bool) {
+        let signal = if busy {
+            Signal::SIGSTOP
+        } else {
+            Signal::SIGCONT
+        };
+        kill(self.process, signal).unwrap();
     }
 
     fn hears(&self, window: &Proc, name: &str, after: Option<&str>) {
@@ -551,8 +566,10 @@ fn app_pane_comes_back(mut restart: Restart) {
         shown.goes_on(&window, last);
     } else {
         other_session(&restart);
-        // The command moves the client that was used last.
-        window.type_text("the window is here");
+        // The command moves the client that was used last. What the app gets does not count, but
+        // the key that unlocks the session does.
+        window.press("ctrl g");
+        window.nth("locked", 0, |event| event["locked"] == false);
         let switch = |from: &str, to: &str| {
             let switch = ["--session", from, "action", "switch-session", to];
             restart.fixture.success(&switch);

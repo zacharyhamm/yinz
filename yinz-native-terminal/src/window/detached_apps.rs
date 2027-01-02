@@ -13,7 +13,7 @@
 use super::*;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use yinz_display::{AppId, Event, Launcher, Owner};
+use yinz_display::{AppId, Event, Launcher, OwnApp, Owner};
 use yinz_types::{
     app_pane::{AppPane, AppPaneId, AppPaneRequest, MAX_APPS},
     render_negotiation::APP_PANES,
@@ -42,6 +42,8 @@ pub(super) struct DetachedApps {
 pub(super) struct Running {
     app: AppId,
     pub(super) program: String,
+    /// The app is new enough for keys from the window.
+    pub(super) takes_keys: bool,
     /// No window is still opening a pane for the app.
     pub(super) settled: bool,
     pub(super) pane: Pane,
@@ -161,18 +163,17 @@ impl App {
             let DetachedApps { running, ended, .. } = &mut self.detached_apps;
             match event {
                 Event::Started {
-                    result: Ok((app, program)),
-                    ..
+                    result: Ok(app), ..
                 } => {
-                    if let Some(id) = id(&app) {
-                        running.insert(id, Running::new(app, program, Pane::Wanted));
+                    if let Some(id) = id(&app.id) {
+                        running.insert(id, Running::new(app, Pane::Wanted));
                     }
                 },
-                Event::Found(app, program) => {
-                    if let Some(id) = id(&app) {
+                Event::Found(app) => {
+                    if let Some(id) = id(&app.id) {
                         running
                             .entry(id)
-                            .or_insert_with(|| Running::new(app, program, Pane::Found));
+                            .or_insert_with(|| Running::new(app, Pane::Found));
                     }
                 },
                 // The reason is in the log.
@@ -197,7 +198,7 @@ impl App {
         self.follows_detached_apps() && self.detached_apps.running.contains_key(&app)
     }
 
-    fn follows_detached_apps(&self) -> bool {
+    pub(super) fn follows_detached_apps(&self) -> bool {
         let followed = self.detached_apps.followed.as_ref();
         followed.is_some_and(|(connection, _)| *connection == self.connection_id)
     }
@@ -272,11 +273,15 @@ impl App {
                 apps,
             });
         }
+        if requests.is_empty() {
+            return Ok(());
+        }
         for request in requests {
             self.send(ClientToServerMsg::AppPane(request))
                 .context("send a request for an app's pane")?;
         }
-        Ok(())
+        // The pane of a new app gets the focus.
+        self.wait_for_app_panes()
     }
 
     /// Follow the session's latest answer. It is about the panes in all tabs, so a hidden pane is
@@ -400,11 +405,20 @@ impl App {
     }
 }
 
+impl DetachedApps {
+    /// Whether the session of this connection was asked about the panes of the apps.
+    pub(super) fn has_asked(&self, connection: u64) -> bool {
+        let asked = self.asked.as_ref();
+        asked.is_some_and(|asked| asked.connection == connection)
+    }
+}
+
 impl Running {
-    fn new(app: AppId, program: String, pane: Pane) -> Self {
+    fn new(app: OwnApp, pane: Pane) -> Self {
         Self {
-            app,
-            program,
+            app: app.id,
+            program: app.program,
+            takes_keys: app.takes_keys,
             settled: false,
             pane,
             placed: None,

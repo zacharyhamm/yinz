@@ -183,11 +183,9 @@ pub fn leftover_accent(press: &Press) -> Option<String> {
     (text.len() > character.len() && text.ends_with(character.as_str())).then_some(text)
 }
 
-pub fn typed_text_message(text: String) -> Option<ClientToServerMsg> {
-    key_message(&Press::new(
-        Key::Character(text.as_str().into()),
-        ModifiersState::empty(),
-    ))
+/// A key that types this text.
+pub fn typed_text(text: &str) -> Press {
+    Press::new(Key::Character(text.into()), ModifiersState::empty())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

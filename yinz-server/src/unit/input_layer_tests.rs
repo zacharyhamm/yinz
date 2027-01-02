@@ -1118,3 +1118,205 @@ fn held_focus_continuation_is_directional_until_canceled_or_consumed() {
         );
     }
 }
+
+/// What the window of an app knows about this client's keys.
+fn app_keys(fixture: &Fixture, client: ClientId) -> yinz_types::structured_render::AppKeys {
+    yinz_types::structured_render::AppKeys {
+        keys: fixture.with(|session| session.app_keys(client)),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn an_app_gets_exactly_the_keys_that_the_router_would_type_into_its_pane() {
+    use yinz_types::structured_render::KeyUse;
+    use InputMode::*;
+    let modes = [
+        Normal,
+        Locked,
+        Resize,
+        Pane,
+        Tab,
+        Scroll,
+        EnterSearch,
+        Search,
+        RenameTab,
+        RenamePane,
+        Session,
+        Move,
+        Tmux,
+        Agent,
+        Select,
+        Notifications,
+    ];
+    let keys = [
+        "a",
+        "h",
+        "n",
+        "Ctrl g",
+        "Ctrl p",
+        "Ctrl x",
+        "Alt n",
+        "Alt Right",
+        "Enter",
+        "Esc",
+        "Tab",
+        "F1",
+        "Backspace",
+        "Left",
+    ];
+    for kdl in ["", "default_mode \"locked\"", "default_mode \"pane\""] {
+        let defaults = Config::from_default_assets().unwrap();
+        let fixture = Fixture::new(Config::from_kdl(kdl, Some(defaults)).unwrap());
+        let client = fixture.first;
+        for mode in modes {
+            for text in keys {
+                fixture.mode(client, mode);
+                let report = app_keys(&fixture, client);
+                let typed = matches!(
+                    fixture.press(client, text).as_slice(),
+                    [Action::Write { key_with_modifier: Some(pressed), .. }] if *pressed == key(text)
+                );
+                assert_eq!(
+                    report.use_of(&key(text)) == KeyUse::Pane,
+                    typed,
+                    "{text} in {mode:?} with {kdl:?}: {report:?}"
+                );
+                let takes_text = !matches!(mode, Normal | Locked);
+                assert_eq!(report.keys.unwrap().text, takes_text, "{mode:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn only_keys_that_change_neither_the_mode_nor_the_focus_are_steady() {
+    use yinz_types::structured_render::KeyUse::{Moving, Pane, Steady};
+    let fixture = Fixture::new(config(
+        r#"default_mode "normal"
+keybinds clear-defaults=true {
+    normal {
+        bind "a" { Resize "Increase"; }
+        bind "b" { Resize "Increase"; MoveFocus "Left"; }
+        bind "c" { NewPane; }
+        bind "d" { WriteChars "x"; }
+        bind "e" {}
+        bind "u" { ScrollUp; }
+    }
+    scroll {
+        bind "d" { WriteChars "x"; }
+        bind "j" { ScrollDown; }
+        bind "u" { ScrollUp; }
+    }
+}"#,
+    ));
+    let client = fixture.first;
+    let uses = |keys: &str| -> Vec<_> {
+        let report = app_keys(&fixture, client);
+        keys.chars()
+            .map(|letter| report.use_of(&key(&letter.to_string())))
+            .collect()
+    };
+    assert_eq!(
+        uses("abcdeuz"),
+        [Steady, Moving, Moving, Steady, Steady, Moving, Pane]
+    );
+    fixture.mode(client, InputMode::Scroll);
+    assert_eq!(uses("djuz"), [Moving, Moving, Steady, Moving]);
+    fixture.mode(client, InputMode::RenamePane);
+    assert_eq!(uses("z"), [Steady]);
+    let report = app_keys(&fixture, client);
+    assert_eq!(report.use_of(&key("Backspace")), Steady);
+    assert_eq!(report.use_of(&key("Left")), Moving);
+}
+
+#[test]
+fn the_keys_of_a_layer_and_of_its_sequences_are_not_for_an_app() {
+    use yinz_types::structured_render::KeyUse::{Moving, Pane, Steady};
+    let fixture = normal_bindings(r#"bind "b" { MoveFocus "Left"; }"#);
+    let client = fixture.first;
+    let uses = || {
+        let report = app_keys(&fixture, client);
+        ["b", "g", "x", "n", "z"].map(|text| report.use_of(&key(text)))
+    };
+    assert_eq!(uses(), [Moving, Pane, Pane, Pane, Pane]);
+    let bindings: &[(&[&str], _)] = &[(&["g", "n"], ran("n")), (&["x"], ran("x"))];
+    fixture.set(client, OLD, sequences(bindings, false));
+    assert_eq!(uses(), [Moving, Moving, Steady, Pane, Pane]);
+    // Whatever follows belongs to the sequence.
+    fixture.press(client, "g");
+    assert_eq!(uses(), [Moving; 5]);
+    fixture.press(client, "z");
+    assert_eq!(uses(), [Moving, Moving, Steady, Pane, Pane]);
+    fixture.set(client, OLD, sequences(bindings, true));
+    assert_eq!(uses(), [Moving, Moving, Steady, Moving, Moving]);
+    // Typed text takes no part in any of that.
+    assert!(!app_keys(&fixture, client).keys.unwrap().text);
+    // Layers do nothing in another mode.
+    fixture.mode(client, InputMode::Locked);
+    assert_eq!(uses(), [Pane; 5]);
+    // Another session gets the keys as they are.
+    fixture.mode(client, InputMode::Normal);
+    fixture.passthrough(client, true);
+    assert_eq!(app_keys(&fixture, client).keys, None);
+}
+
+/// What the screen heard about the keys since the last call.
+fn published(
+    screen: &channels::Receiver<(ScreenInstruction, yinz_types::diagnostics::ErrorContext)>,
+) -> Vec<(ClientId, Option<KeySet>)> {
+    let heard = screen
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            ScreenInstruction::AppKeys(client, AppKeysStep::Keys(keys)) => Some((client, keys)),
+            _ => None,
+        });
+    heard.collect()
+}
+
+#[test]
+fn the_screen_hears_of_every_change_of_the_keys_of_a_window_that_asked() {
+    use yinz_types::render_negotiation::{Agreement, Decision, Offer, Request, APP_KEYS};
+    let fixture = normal_bindings(r#"bind "b" { MoveFocus "Left"; }"#);
+    let client = fixture.first;
+    let (to_screen, screen) = channels::unbounded();
+    fixture.with(|session| session.senders.to_screen = Some(SenderWithContext::new(to_screen)));
+    let now = || Some((client, fixture.with(|session| session.app_keys(client))));
+    // Nothing for a window that cannot use it.
+    let offer = |features| {
+        let mut offer = Offer::reader(None);
+        offer.features |= features;
+        Request::Offer(offer)
+    };
+    fixture.with(|session| session.observe_native_request(client, &offer(0)));
+    fixture.mode(client, InputMode::Locked);
+    assert_eq!(published(&screen), []);
+    // The screen has them before it answers the offer, so the first frame can say them.
+    fixture.with(|session| session.observe_native_request(client, &offer(APP_KEYS)));
+    assert_eq!(published(&screen).pop(), now());
+
+    let agreed = |features| {
+        Decision::Selected(Agreement {
+            features,
+            ..Agreement::default()
+        })
+    };
+    fixture.with(|session| session.observe_native_decision(client, &agreed(APP_KEYS)));
+    published(&screen);
+    let changes: [&dyn Fn(); 6] = [
+        &|| fixture.mode(client, InputMode::Normal),
+        &|| fixture.set(client, OLD, layer(&[("x", ran("x"))], false)),
+        &|| fixture.passthrough(client, true),
+        &|| fixture.passthrough(client, false),
+        &|| fixture.with(|session| session.change_mode_for_all_clients(InputMode::Pane)),
+        &|| fixture.request(OLD, Some(client), None).unwrap(),
+    ];
+    for change in changes {
+        change();
+        assert_eq!(published(&screen).pop(), now());
+    }
+    // An older client agreed to nothing of that.
+    fixture.with(|session| session.observe_native_decision(client, &agreed(0)));
+    fixture.mode(client, InputMode::Normal);
+    assert_eq!(published(&screen), []);
+}

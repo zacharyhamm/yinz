@@ -239,6 +239,13 @@ pub enum ClientToServerMsg {
     /// The panes of the apps that this window has running. Sent only to servers that select
     /// `render_negotiation::APP_PANES`.
     AppPane(yinz_types::app_pane::AppPaneRequest),
+    /// What this window has to hear about the keys that it gives to its own app. Each request has
+    /// the next number, starting at 1. Sent only to servers that select
+    /// `render_negotiation::APP_KEYS`.
+    AppKeys {
+        number: u64,
+        request: yinz_types::structured_render::AppKeysRequest,
+    },
     BackgroundColor {
         color: String,
     },

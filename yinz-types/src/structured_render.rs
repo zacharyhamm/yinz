@@ -33,11 +33,14 @@ const RECORD_KIND_TITLE_ROWS: u8 = 15;
 const RECORD_KIND_PANE_ASSOCIATIONS: u8 = 13;
 mod navigation;
 pub use navigation::*;
+mod app_keys;
+pub use app_keys::*;
 const RECORD_KIND_NAVIGATION: u8 = 17;
 const RECORD_KIND_INPUT_ACK: u8 = 16;
 const RECORD_KIND_PANE_HEADERS: u8 = 18;
 const RECORD_KIND_APP_PANES: u8 = 19;
 const RECORD_KIND_LOCKED: u8 = 20;
+const RECORD_KIND_APP_KEYS: u8 = 21;
 const TRANSFER_CHUNK_HEADER_LEN: usize = 24;
 
 const GEOMETRY_HEADER_LEN: usize = 8;
@@ -1746,6 +1749,25 @@ impl FrameBuilder {
         });
     }
 
+    /// Say which keys Yinz takes from the client. Only for a client that agreed to
+    /// `render_negotiation::APP_KEYS`.
+    pub fn push_app_keys(&mut self, report: &AppKeys) {
+        // With thousands of keybindings it can be too large. Without the keys, the client sends all
+        // of them as it does without any app.
+        let bytes = report.encode().or_else(|| {
+            AppKeys {
+                keys: None,
+                ..report.clone()
+            }
+            .encode()
+        });
+        if let Some(bytes) = bytes {
+            self.push_record(RECORD_KIND_APP_KEYS, GRAPHICS_MEDIUM_INLINE, |out| {
+                out.extend(bytes)
+            });
+        }
+    }
+
     pub fn push_scroll(&mut self, record: &ScrollRecord) {
         if record.is_empty() {
             return;
@@ -1820,6 +1842,8 @@ pub struct FrameView<'a> {
     pub input_ack: Option<u64>,
     /// Whether the client is in Locked mode. `None` if that is as in the last frame that said it.
     pub locked: Option<bool>,
+    /// Which keys Yinz takes from the client. `None` if that is as in the last frame that said it.
+    pub app_keys: Option<AppKeys>,
     pub navigation: Option<Navigation>,
     associations: Vec<PaneAssociation>,
     headers: Vec<u16>,
@@ -1914,6 +1938,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
     let mut title_rows = None;
     let mut input_ack = None;
     let mut locked = None;
+    let mut app_keys = None;
     let mut navigation = None;
     let mut associations = None;
     let mut headers = None;
@@ -1973,6 +1998,11 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
                 [1] => true,
                 _ => return Err(DecodeError::BadGraphicsRecord),
             });
+        } else if buffer[at] == RECORD_KIND_APP_KEYS {
+            if version < 4 || app_keys.is_some() || buffer[at + 1] != GRAPHICS_MEDIUM_INLINE {
+                return Err(DecodeError::BadGraphicsRecord);
+            }
+            app_keys = Some(AppKeys::decode(payload).ok_or(DecodeError::BadGraphicsRecord)?);
         } else if buffer[at] == RECORD_KIND_PANE_ASSOCIATIONS {
             if version < 4 || associations.is_some() || buffer[at + 1] != GRAPHICS_MEDIUM_INLINE {
                 return Err(DecodeError::BadGraphicsRecord);
@@ -2026,6 +2056,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
         title_rows,
         input_ack,
         locked,
+        app_keys,
         navigation: navigation.flatten(),
         associations: associations.unwrap_or_default(),
         headers: headers.unwrap_or_default(),

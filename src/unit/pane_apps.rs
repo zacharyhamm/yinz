@@ -460,14 +460,38 @@ fn pane_app_leaves_no_typed_text_for_the_shell() {
 
 /// Type in the window, whose focus is in the first pane. Commands then move the focus of the
 /// window, and not the one of the terminal that is attached too.
-fn use_window(restart: &mut Restart) {
+pub(super) fn use_window(restart: &mut Restart) {
     restart.source.type_text("in the window");
     let typed = ["ECHO-first:in the window"];
     restart.source.screen_showing(None, &typed);
 }
 
-/// A session with the command palette, whose windows start in this mode, and the app that says
-/// what its keyboard does. The user is in the app's pane.
+/// A session with the command palette.
+pub(super) struct KeySession {
+    /// The one in which its windows start.
+    pub(super) mode: &'static str,
+    /// How long it waits for the `g` after `Ctrl+g`, in milliseconds.
+    pub(super) unlock: u32,
+}
+
+impl KeySession {
+    /// It waits long enough for the key after `Ctrl+g` that it cannot miss one.
+    pub(super) fn new(mode: &'static str) -> Self {
+        Self { mode, unlock: 5000 }
+    }
+
+    pub(super) fn configure(&self, fixture: &Fixture) {
+        let config = format!(
+            "detachable_panes true\nmirror_session false\npane_animations false\n\
+             screensaver false\ndefault_mode \"{}\"\nlocked_escape_timeout_ms {}\n\
+             load_plugins clear-defaults=true {{ \"yinz:session-palette\" {{ shared true; }}; }}\n",
+            self.mode, self.unlock,
+        );
+        fs::write(fixture.root.path().join("config.kdl"), config).unwrap();
+    }
+}
+
+/// Such a session with the app that says what its keyboard does. The user is in the app's pane.
 fn open_for_keys(mode: &'static str) -> (Restart, OpenApp) {
     let mut restart = Restart::start_on(
         "headless",
@@ -475,23 +499,14 @@ fn open_for_keys(mode: &'static str) -> (Restart, OpenApp) {
         "",
         0,
         Stage::Release(&shim_binary()),
-        |fixture| {
-            let config = format!(
-                "detachable_panes true\nmirror_session false\npane_animations false\n\
-                 screensaver false\ndefault_mode \"{mode}\"\nlocked_escape_timeout_ms 5000\n\
-                 load_plugins clear-defaults=true {{ \"yinz:session-palette\" {{ shared true; }}; }}\n"
-            );
-            fs::write(fixture.root.path().join("config.kdl"), config).unwrap();
-        },
+        |fixture| KeySession::new(mode).configure(fixture),
         |_| {},
     );
     let (fixture, yinz) = (&restart.fixture, restart.fixture.command());
     let app = OpenApp::start_part(fixture, yinz, SESSION, "app", "keys");
     use_window(&mut restart);
     app.focus(&restart);
-    app.hears("has the keyboard", 1);
-    // Before the window has a picture of the pane's size, `Ctrl+c` would end the app.
-    app.picture(&restart.source, None, |shown| shown.size != (1280, 720));
+    app.is_ready_for_keys(&restart.source);
     (restart, app)
 }
 
@@ -500,6 +515,13 @@ impl OpenApp {
     pub(super) fn focus(&self, restart: &Restart) {
         let focus = ["--session", SESSION, "action", "focus-pane-id", self.pane()];
         restart.fixture.success(&focus);
+    }
+
+    /// Wait until the app has the keyboard for the first time and is on the screen.
+    pub(super) fn is_ready_for_keys(&self, window: &Proc) {
+        self.hears("has the keyboard", 1);
+        // Before the window has a picture of the pane's size, `Ctrl+c` would end the app.
+        self.picture(window, None, |shown| shown.size != (1280, 720));
     }
 
     /// What the app said, as far as it starts with this.
@@ -519,7 +541,7 @@ impl OpenApp {
     }
 
     /// Wait until the app has got as many keys as these, and compare all of them.
-    fn got(&self, expected: &[&str]) {
+    pub(super) fn got(&self, expected: &[&str]) {
         until(&format!("the app to get {expected:?}"), || {
             (self.said("key ").len() >= expected.len()).then_some(())
         });
@@ -530,6 +552,11 @@ impl OpenApp {
 #[test]
 fn pane_app_gets_the_keys_that_are_not_for_yinz() {
     let (mut restart, app) = open_for_keys("normal");
+    keys_that_are_not_for_yinz(&mut restart, &app);
+}
+
+/// `app` has the focus in a session that is not in Locked mode.
+pub(super) fn keys_that_are_not_for_yinz(restart: &mut Restart, app: &OpenApp) {
     for key in [
         "a",
         "A",
@@ -584,7 +611,7 @@ fn pane_app_gets_the_keys_that_are_not_for_yinz() {
     restart
         .source
         .screen_until("what was typed", |screen| screen.contains("for the shell"));
-    app.focus(&restart);
+    app.focus(restart);
     app.hears("has the keyboard", 2);
     restart.source.press("c");
     expected.push("c");
@@ -644,6 +671,10 @@ fn pane_app_gets_the_keys_after_fg() {
 #[test]
 fn pane_app_gets_the_shortcuts_of_yinz_in_locked_mode() {
     let (mut restart, app) = open_for_keys("locked");
+    shortcuts_of_yinz_in_locked_mode(&mut restart, &app);
+}
+
+pub(super) fn shortcuts_of_yinz_in_locked_mode(restart: &mut Restart, app: &OpenApp) {
     // The session said so when the window attached.
     locked(&restart.source, 0, true);
     // The second `g` sends the first one to the app.
@@ -669,6 +700,11 @@ fn locked(window: &Proc, nth: usize, expected: bool) {
 #[test]
 fn pane_app_gets_the_shortcuts_of_the_window_in_locked_mode() {
     let (mut restart, app) = open_for_keys("normal");
+    shortcuts_of_the_window_in_locked_mode(&mut restart, &app);
+}
+
+/// The session is not in Locked mode at first.
+pub(super) fn shortcuts_of_the_window_in_locked_mode(restart: &mut Restart, app: &OpenApp) {
     let window = &mut restart.source;
     window.input("clipboard:from the clipboard");
     let paste = ["ctrl shift V", "shift insert"];
@@ -722,6 +758,11 @@ fn pane_app_gets_the_shortcuts_of_the_window_in_locked_mode() {
 #[test]
 fn pane_app_gets_fast_typing_during_a_resize() {
     let (mut restart, app) = open_for_keys("locked");
+    fast_typing_during_a_resize(&mut restart, &app);
+}
+
+/// The session is in Locked mode.
+pub(super) fn fast_typing_during_a_resize(restart: &mut Restart, app: &OpenApp) {
     let sizes = app.said("drew ").len();
     let letters: Vec<String> = ('a'..='z').cycle().take(600).map(String::from).collect();
     for (count, letter) in letters.iter().enumerate() {

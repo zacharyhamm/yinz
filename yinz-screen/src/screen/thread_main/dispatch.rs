@@ -556,6 +556,7 @@ pub(super) fn dispatch(
                 screen.request_render_pass();
             }
         },
+        ScreenInstruction::AppKeys(client, step) => screen.app_keys_step(client, step)?,
         ScreenInstruction::InputHandled { client_id, count } => {
             screen.input_handled(client_id, count);
         },

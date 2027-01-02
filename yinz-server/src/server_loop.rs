@@ -533,7 +533,8 @@ impl ServerLoop {
                     .to_anyhow()?
                     .is_interactive(&client_id)
                 {
-                    with_session(&self.session_data, |session| {
+                    with_session_mut(&self.session_data, |session| {
+                        session.observe_native_request(client_id, &request);
                         session
                             .senders
                             .send_to_screen(ScreenInstruction::NativeRenderRequest(
@@ -956,6 +957,16 @@ impl ServerLoop {
                 if let Some(session) = guard.as_mut() {
                     session.resolve_locked_escape(client_id, token).non_fatal();
                 }
+            },
+            ServerInstruction::AppKeysHandled(client_id, number) => {
+                with_session(&self.session_data, |session| {
+                    session.senders.send_to_screen(ScreenInstruction::AppKeys(
+                        client_id,
+                        yinz_bus::screen::AppKeysStep::Handled(number),
+                    ))
+                })?
+                .transpose()
+                .context("answer the window of an app")?;
             },
             ServerInstruction::ChangeModeForAllClients(input_mode) => {
                 with_session_mut(&self.session_data, |session| {

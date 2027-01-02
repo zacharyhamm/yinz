@@ -14879,7 +14879,7 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
         | caps::INPUT_ACKS;
     // A remote session can have panes for the apps of this computer.
     let apps = if cfg!(target_os = "linux") {
-        caps::PANE_HEADERS | caps::APP_PANES | caps::LOCKED_MODE
+        caps::PANE_HEADERS | caps::APP_PANES | caps::LOCKED_MODE | caps::APP_KEYS
     } else {
         0
     };
@@ -14952,6 +14952,7 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
         assert!(!state.negotiated(caps::PANE_HEADERS));
         assert!(!state.negotiated(caps::APP_PANES));
         assert!(!state.negotiated(caps::LOCKED_MODE));
+        assert!(!state.negotiated(caps::APP_KEYS));
     }
 }
 

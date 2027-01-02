@@ -157,6 +157,33 @@ impl SwitchFrame {
     }
 }
 
+/// What a shortcut for bookmarks is about.
+pub(super) struct Chord {
+    /// None for the bookmark of this session.
+    slot: Option<u8>,
+    clear: bool,
+}
+
+pub(super) fn chord(press: &keyboard::Press) -> Option<Chord> {
+    let chord = ModifiersState::CONTROL | ModifiersState::SHIFT;
+    let clear = press.modifiers == (chord | ModifiersState::ALT);
+    if press.modifiers != chord && !clear {
+        return None;
+    }
+    let base = press.unmodified.as_ref().unwrap_or(&press.logical);
+    let slot = [base, &press.logical].into_iter().find_map(|key| {
+        let Key::Character(text) = key else {
+            return None;
+        };
+        match text.as_bytes() {
+            [digit @ b'1'..=b'9'] => Some(digit - b'0'),
+            _ => None,
+        }
+    });
+    let toggles = !clear && matches!(base, Key::Character(key) if key.eq_ignore_ascii_case("b"));
+    (slot.is_some() || toggles).then_some(Chord { slot, clear })
+}
+
 impl App {
     pub(super) fn evict_bookmarks(
         &mut self,
@@ -400,26 +427,9 @@ impl App {
     }
 
     pub(super) fn bookmark_key(&mut self, press: &keyboard::Press, repeat: bool) -> Result<bool> {
-        let chord = ModifiersState::CONTROL | ModifiersState::SHIFT;
-        let clear = press.modifiers == (chord | ModifiersState::ALT);
-        if press.modifiers != chord && !clear {
+        let Some(Chord { slot, clear }) = chord(press) else {
             return Ok(false);
-        }
-        let base = press.unmodified.as_ref().unwrap_or(&press.logical);
-        let slot = [base, &press.logical].into_iter().find_map(|key| {
-            let Key::Character(text) = key else {
-                return None;
-            };
-            match text.as_bytes() {
-                [digit @ b'1'..=b'9'] => Some(digit - b'0'),
-                _ => None,
-            }
-        });
-        if slot.is_none()
-            && (clear || !matches!(base, Key::Character(key) if key.eq_ignore_ascii_case("b")))
-        {
-            return Ok(false);
-        }
+        };
         if repeat || self.pending_switch.is_some() || self.restart.is_some() {
             return Ok(true);
         }

@@ -187,6 +187,8 @@ pub trait PluginPaneControl {
     /// Deliver one pointer event to this plugin, optionally targeting a single client.
     fn send_mouse(&self, mouse: yinz_types::data::Mouse, client_id: Option<ClientId>)
         -> Result<()>;
+    /// Whether the plugin got input from this client since the last call.
+    fn take_input_from(&self, client_id: ClientId) -> bool;
 }
 
 /// Layout geometry and mutations applied by the solver.

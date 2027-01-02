@@ -286,6 +286,7 @@ pub struct TerminalState {
     app_panes: Option<structured_render::AppPanes>,
     /// What the session's last report said, see [`Self::locked`].
     locked: bool,
+    app_keys: Option<structured_render::AppKeys>,
     geometry_stamp: u64,
     shared_media: bool,
     live: Option<(caps::Agreement, Option<Arc<MediaRoot>>)>,
@@ -327,6 +328,7 @@ impl TerminalState {
             pane_headers: Vec::new(),
             app_panes: None,
             locked: false,
+            app_keys: None,
             geometry_stamp: 0,
             shared_media: true,
             live: None,
@@ -352,6 +354,7 @@ impl TerminalState {
         self.pane_headers.clear();
         self.app_panes = None;
         self.locked = false;
+        self.app_keys = None;
         // A new attachment starts its own transfers; nothing of the last one completes.
         self.transfers = Transfers::default();
     }
@@ -533,6 +536,15 @@ impl TerminalState {
         self.locked
     }
 
+    /// Which keys the session takes from a window with apps, as it said last.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(dead_code, reason = "only Linux has apps in panes")
+    )]
+    pub(crate) fn app_keys(&self) -> Option<&structured_render::AppKeys> {
+        self.app_keys.as_ref()
+    }
+
     pub fn graphics_stamp(&self) -> GraphicsStamp {
         GraphicsStamp {
             geometry: self.geometry_stamp,
@@ -610,6 +622,12 @@ impl TerminalState {
             return Err(FrameError::Protocol(
                 h.seq,
                 "unnegotiated report of Locked mode".into(),
+            ));
+        }
+        if view.app_keys.is_some() && !self.negotiated(caps::APP_KEYS) {
+            return Err(FrameError::Protocol(
+                h.seq,
+                "unnegotiated report of the keys for apps".into(),
             ));
         }
         // A frame without the record keeps the titles, unless it starts over.
@@ -849,6 +867,10 @@ impl TerminalState {
             self.handled = self.handled.max(count);
         }
         self.locked = view.locked.unwrap_or(self.locked);
+        if let Some(mut report) = view.app_keys {
+            report.follow(self.app_keys.take());
+            self.app_keys = Some(report);
+        }
         self.navigation = view
             .navigation
             .filter(|_| self.negotiated(caps::NAVIGATION) && self.pane_grids.is_some());

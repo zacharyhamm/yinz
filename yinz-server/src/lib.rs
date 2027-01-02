@@ -207,6 +207,8 @@ pub(crate) struct SessionMetaData {
 #[derive(Debug, Default)]
 struct KeyboardState {
     navigation: bool,
+    /// The client's window has to know which keys Yinz takes, as it gives the others to its app.
+    app_keys: bool,
     /// The client renders natively. It sends exact keys and never queries a terminal.
     native: bool,
     /// The terminal's last answer to the keyboard query.
@@ -232,6 +234,20 @@ impl SessionMetaData {
                     != Some(false))
     }
 
+    /// The screen has to know the client's keys before its answer to an offer, as the first frame
+    /// comes right after that.
+    fn observe_native_request(
+        &mut self,
+        client_id: ClientId,
+        request: &yinz_types::render_negotiation::Request,
+    ) {
+        use yinz_types::render_negotiation::{Request, APP_KEYS};
+        if matches!(request, Request::Offer(offer) if offer.features & APP_KEYS != 0) {
+            self.keyboards.entry(client_id).or_default().app_keys = true;
+            self.publish_app_keys(client_id);
+        }
+    }
+
     fn observe_native_decision(
         &mut self,
         client_id: ClientId,
@@ -245,7 +261,9 @@ impl SessionMetaData {
         };
         let keyboard = self.keyboards.entry(client_id).or_default();
         keyboard.native = native;
-        keyboard.navigation = matches!(decision, Decision::Selected(agreement) if agreement.features & yinz_types::render_negotiation::NAVIGATION != 0);
+        let agreed = |feature| matches!(decision, Decision::Selected(agreement) if agreement.features & feature != 0);
+        keyboard.navigation = agreed(yinz_types::render_negotiation::NAVIGATION);
+        keyboard.app_keys = agreed(yinz_types::render_negotiation::APP_KEYS);
         self.publish_navigation(client_id);
         self.publish_keyboard_capability(client_id);
     }

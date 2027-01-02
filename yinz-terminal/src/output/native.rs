@@ -14,7 +14,9 @@ use yinz_types::internal_ids::TerminalId;
 use yinz_types::render_negotiation as caps;
 use yinz_types::{data::PaletteColor, structured_render::*};
 
+pub use app_keys::AppKeysReport;
 use input_ack::InputAck;
+mod app_keys;
 pub use input_ack::INPUT_ACK_DELAY;
 mod input_ack;
 mod locked_mode;
@@ -246,6 +248,9 @@ pub struct NativeRenderState {
     /// Whether the client is in Locked mode, and what its frames last said about that.
     locked: bool,
     locked_sent: Option<bool>,
+    /// Which keys Yinz takes from the client, and what its frames last said about that.
+    app_keys: AppKeysReport,
+    app_keys_sent: AppKeysReport,
 }
 
 struct RetainedPaneKitty {
@@ -2260,6 +2265,9 @@ impl Output {
             }
             if let Some(locked) = state.take_locked() {
                 builder.push_locked(locked);
+            }
+            if let Some(report) = state.take_app_keys() {
+                builder.push_app_keys(&report);
             }
             let mut frame = builder.finish();
             if grids {

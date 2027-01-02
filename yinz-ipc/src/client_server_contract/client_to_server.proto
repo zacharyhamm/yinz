@@ -22,6 +22,8 @@ message ClientToServerMsg {
     bool window_visibility = 59;
     // Sent only to a server that selects the app pane feature.
     AppPaneMsg app_pane = 60;
+    // Sent only to a server that selects the app keys feature.
+    AppKeysMsg app_keys = 61;
     bool query_session_run = 51;
     TopRowCutoutMsg top_row_cutout = 49;
     string native_transition_json = 48;
@@ -77,6 +79,18 @@ message AppPaneMsg {
     AppPaneOpenMsg open = 1;
     AppPaneFindMsg find = 2;
     string close = 3;
+  }
+}
+
+// Each request has a number that the server reports once everything before it is done. None of
+// them names a key that the window gave to an app.
+message AppKeysMsg {
+  oneof request {
+    uint64 settle = 1;
+    // The g that follows Ctrl+g in Locked mode.
+    uint64 quote = 2;
+    // Any other key ends the Ctrl+g, and closes a context menu.
+    uint64 interrupt = 3;
   }
 }
 

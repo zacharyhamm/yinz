@@ -2018,6 +2018,7 @@ mod native_window {
     use std::time::{Duration, Instant};
     use yinz_types::render_negotiation::{Offer, Request};
 
+    mod app_keys;
     mod held_clients;
     mod input_acks;
     mod locked_mode;
@@ -2032,6 +2033,7 @@ mod native_window {
         cleared: bool,
         input_ack: Option<u64>,
         locked: Option<bool>,
+        app_keys: Option<yinz_types::structured_render::AppKeys>,
         navigation: Option<yinz_types::structured_render::Navigation>,
     }
 
@@ -2171,6 +2173,7 @@ mod native_window {
                                 cleared: viewer.cleared,
                                 input_ack: frame.input_ack,
                                 locked: frame.locked,
+                                app_keys: frame.app_keys,
                                 navigation: frame.navigation,
                             });
                         }

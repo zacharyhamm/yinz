@@ -137,10 +137,13 @@ pub struct PluginPane {
     styled_underlines: bool,
     text_being_pasted: HashMap<Option<ClientId>, Vec<u8>>,
     supports_mouse_selection: bool,
+    /// See `PluginPaneControl::take_input_from`.
+    input_from: RefCell<HashSet<ClientId>>,
 }
 
 impl PluginPane {
     fn send_event(&self, event: Event, client_id: Option<ClientId>) -> Result<()> {
+        self.input_from.borrow_mut().extend(client_id);
         self.send_plugin_instructions
             .send(PluginInstruction::Update(vec![(
                 Some(self.pid),
@@ -233,6 +236,7 @@ impl PluginPane {
             styled_underlines: environment.styled_underlines,
             text_being_pasted: HashMap::new(),
             supports_mouse_selection: false,
+            input_from: RefCell::default(),
         };
         for client_id in currently_connected_clients {
             plugin.add_client(client_id);
@@ -427,6 +431,7 @@ impl PluginPaneControl for PluginPane {
         mut raw_input_bytes: Vec<u8>,
         client_id: Option<ClientId>,
     ) -> Option<AdjustedInput> {
+        self.input_from.borrow_mut().extend(client_id);
         if client_id
             .and_then(|c| self.grids.get(&c))
             .is_some_and(|g| g.has_selection())
@@ -472,6 +477,9 @@ impl PluginPaneControl for PluginPane {
     }
     fn send_mouse(&self, mouse: Mouse, client_id: Option<ClientId>) -> Result<()> {
         self.send_event(Event::Mouse(mouse), client_id)
+    }
+    fn take_input_from(&self, client_id: ClientId) -> bool {
+        self.input_from.borrow_mut().remove(&client_id)
     }
     fn update_plugin_location(&mut self, location: RunPluginLocation) {
         let plugin = match &mut self.invoked_with {

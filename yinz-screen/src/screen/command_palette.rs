@@ -2323,6 +2323,12 @@ impl CommandPaletteController {
             .get(&client_id)
             .is_some_and(|s| !s.suspended)
     }
+    /// Whether a letter typed into the client's palette only goes into its query.
+    pub(in crate::screen) fn typing_searches(&self, client_id: ClientId) -> bool {
+        self.command_palettes
+            .get(&client_id)
+            .is_some_and(|palette| palette.widget.typing_searches())
+    }
     pub(super) fn cancel_mouse_capture(&mut self, client: ClientId) {
         self.command_palette_mouse_captures.remove(&client);
         if let Some(state) = self.command_palettes.get_mut(&client)

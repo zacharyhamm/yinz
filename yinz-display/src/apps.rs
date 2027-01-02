@@ -8,7 +8,7 @@
 //! session can name any app as visible, but that alone connects to nothing.
 use crate::{
     detached::{Launcher, Running},
-    input::{Cursor, Input, Queue},
+    input::{Cursor, Input, Modifiers, Unsent},
     record::{AppId, Owner, Record},
     socket::{is_reference, Directory},
     wire::{self, Greeting, Request, Update, View, VERSION},
@@ -38,6 +38,7 @@ use std::{
     sync::mpsc,
     time::Duration,
 };
+use yinz_key_codec::keys::{BareKey, KeyWithModifier};
 
 /// How long to wait before looking again for an app that did not answer.
 const RETRY: Duration = Duration::from_secs(1);
@@ -72,6 +73,16 @@ pub struct News {
     pub picture: Option<Picture>,
 }
 
+/// An app that runs outside any pane, for the session of the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnApp {
+    pub id: AppId,
+    pub program: String,
+    /// The app can have keys through [`Apps::type_key`]. One that was started before Yinz could
+    /// send them cannot.
+    pub takes_keys: bool,
+}
+
 /// What happened to an app that runs outside any pane, for the session of the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -79,10 +90,10 @@ pub enum Event {
     /// opens a pane for it, and says so with [`Apps::opened`].
     Started {
         start: u64,
-        result: Result<(AppId, String), String>,
+        result: Result<OwnApp, String>,
     },
-    /// The app ran before, and has this program. It can come again for the same app.
-    Found(AppId, String),
+    /// The app ran before. It can come again for the same app.
+    Found(OwnApp),
     /// No window is opening a pane for the app any more. From now on a session without a pane for
     /// it has lost the app.
     Settled(AppId),
@@ -96,6 +107,7 @@ enum Task {
     Focus(bool),
     Presented(u64),
     Input(u64, Input),
+    Key(String, BareKey, Modifiers),
     Follow(u64, Option<Owner>),
     Rename { from: Owner, to: Owner },
     Started(Started),
@@ -267,6 +279,13 @@ impl Apps {
         self.tell(Task::Input(connection, input));
     }
 
+    /// The user typed this key for the app of a pane. It gets the key behind everything else that
+    /// the window did with it, however long the app is busy.
+    pub fn type_key(&self, pane: &str, key: &KeyWithModifier) {
+        let modifiers = Modifiers::from(&key.key_modifiers);
+        self.tell(Task::Key(pane.to_owned(), key.bare_key, modifiers));
+    }
+
     /// What the pointer looks like over the app of a connection, as far as that changed since the
     /// last call. Each time that the pointer comes to an app, it starts as the usual one.
     pub fn cursors(&self) -> impl Iterator<Item = (u64, Cursor)> + '_ {
@@ -378,9 +397,20 @@ struct Connection {
     /// The app sent a picture that the window has not answered.
     owed: bool,
     /// What the app has not been sent, because it does not keep up.
-    input: Queue,
+    unsent: Unsent,
     /// The socket is watched for space.
     waits: bool,
+}
+
+impl Connection {
+    /// Get the app from the window that has it.
+    fn take(&mut self) -> Result<(), Errno> {
+        if self.unsent.has_keys() {
+            self.unsent.push_take();
+            return Ok(());
+        }
+        Request::Take.send(&self.socket)
+    }
 }
 
 impl Reader {
@@ -416,6 +446,7 @@ impl Reader {
                     self.point(&name, input);
                 }
             },
+            Task::Key(name, key, modifiers) => self.type_key(&name, key, modifiers),
             Task::Follow(session, owner) => self.follow(session, owner),
             Task::Rename { from, to } => {
                 if let Err(error) =
@@ -470,14 +501,32 @@ impl Reader {
             .and_then(|pane| pane.connection.as_mut())
             .filter(|app| app.greeting.is_some_and(|greeting| greeting.takes_pointer));
         if let Some(connection) = connection {
-            connection.input.push(input);
-            self.send_input(name);
+            connection.unsent.push_input(input);
+            self.send_unsent(name);
         }
     }
 
-    /// Send the app what its pointer did, as long as it keeps up. Input alone never fills the
+    fn type_key(&mut self, name: &str, key: BareKey, modifiers: Modifiers) {
+        let connection = self
+            .panes
+            .get_mut(name)
+            .and_then(|pane| pane.connection.as_mut())
+            .filter(|app| app.greeting.is_some_and(|greeting| greeting.takes_keys));
+        let Some(connection) = connection else {
+            log::warn!("dropped a key for the app in pane {name}, which takes none now");
+            return;
+        };
+        let shown = match connection.told {
+            Some(Request::Show(view)) => Some(view),
+            _ => None,
+        };
+        connection.unsent.push_key(key, modifiers, shown);
+        self.send_unsent(name);
+    }
+
+    /// Send the app what the user did, as long as it keeps up. Input alone never fills the
     /// connection, which would end it.
-    fn send_input(&mut self, name: &str) {
+    fn send_unsent(&mut self, name: &str) {
         let Some(connection) = self
             .panes
             .get_mut(name)
@@ -487,16 +536,16 @@ impl Reader {
         };
         let mut sent = Ok(());
         while sent.is_ok() && wire::keeps_up(&connection.socket) {
-            let Some(input) = connection.input.pop() else {
+            let Some(request) = connection.unsent.pop() else {
                 return;
             };
-            sent = Request::Input(input).send(&connection.socket);
+            sent = request.send(&connection.socket);
         }
         if sent.is_err() {
             self.check(name, sent);
             return;
         }
-        if connection.input.is_empty() || connection.waits {
+        if connection.unsent.is_empty() || connection.waits {
             return;
         }
         connection.waits = true;
@@ -530,7 +579,7 @@ impl Reader {
             .filter(|connection| connection.number == number);
         if let Some(connection) = connection {
             connection.waits = false;
-            self.send_input(name);
+            self.send_unsent(name);
         }
     }
 
@@ -705,7 +754,11 @@ impl Reader {
             closing: false,
         });
         let result = match self.attach(&name, socket, Some(greeting)) {
-            Ok(()) => Ok((app, program)),
+            Ok(()) => Ok(OwnApp {
+                id: app,
+                program,
+                takes_keys: greeting.takes_keys,
+            }),
             // The app then settles, and has no pane.
             Err(error) => Err(format!("{error:#}")),
         };
@@ -732,11 +785,11 @@ impl Reader {
         for name in self.panes.keys().cloned().collect::<Vec<_>>() {
             let connection = self
                 .panes
-                .get(&name)
-                .and_then(|pane| pane.connection.as_ref())
+                .get_mut(&name)
+                .and_then(|pane| pane.connection.as_mut())
                 .filter(|connection| matches!(connection.told, Some(Request::Show(_))));
             if let Some(connection) = connection {
-                let sent = Request::Take.send(&connection.socket);
+                let sent = connection.take();
                 self.check(&name, sent);
             }
         }
@@ -846,7 +899,7 @@ impl Reader {
                 greeting,
                 told: None,
                 owed: false,
-                input: Queue::default(),
+                unsent: Unsent::default(),
                 waits: false,
             });
         }
@@ -1020,12 +1073,21 @@ impl Reader {
 
     /// Tell the window about an app of its session that answered.
     fn meet(&mut self, name: &str) {
-        let Some(own) = self.panes.get_mut(name).and_then(|pane| pane.own.as_mut()) else {
+        let Some(pane) = self.panes.get_mut(name) else {
+            return;
+        };
+        let greeting = pane.connection.as_ref().and_then(|app| app.greeting);
+        let Some(own) = &mut pane.own else {
             return;
         };
         own.found = true;
-        let (app, program, closing) = (own.app.clone(), own.program.clone(), own.closing);
-        self.tell_window(Event::Found(app.clone(), program));
+        let (app, closing) = (own.app.clone(), own.closing);
+        let found = OwnApp {
+            id: app.clone(),
+            program: own.program.clone(),
+            takes_keys: greeting.is_some_and(|greeting| greeting.takes_keys),
+        };
+        self.tell_window(Event::Found(found));
         if closing {
             self.ask(&app, Request::Close);
         }
@@ -1051,10 +1113,16 @@ impl Reader {
             return;
         }
         let appears = pane.view.is_some() && !matches!(connection.told, Some(Request::Show(_)));
-        let mut sent = request.send(&connection.socket);
+        // It may not overtake the keys, which are for the pane as it was.
+        let mut sent = if connection.unsent.has_keys() {
+            connection.unsent.push_view(pane.view);
+            Ok(())
+        } else {
+            request.send(&connection.socket)
+        };
         connection.told = Some(request);
         if appears && self.focused {
-            sent = sent.and_then(|()| Request::Take.send(&connection.socket));
+            sent = sent.and_then(|()| connection.take());
         }
         self.check(name, sent);
     }

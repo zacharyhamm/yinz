@@ -75,6 +75,7 @@ impl ScreenInstruction {
             | Self::AreFloatingPanesVisible { .. }
             | Self::ContextMenuHandleKeyIfOpen { .. }
             | Self::NavigationShortcuts(..)
+            | Self::AppKeys(..)
             | Self::InputHandled { .. }
             | Self::PasteFromClient(..)
             | Self::TextFromClient(..)

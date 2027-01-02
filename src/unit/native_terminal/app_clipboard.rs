@@ -375,7 +375,7 @@ impl Mouse {
 }
 
 /// An app that a window runs in a process of its own shares the clipboard of that window's desktop
-/// while the user is in its pane. It gets no keys there yet, so the user clicks.
+/// while the user is in its pane. The user copies and pastes with its buttons and with its keys.
 #[test]
 #[ignore = "needs headless sway, wl-clipboard and wtype"]
 fn detached_app_shares_the_clipboard_of_its_desktop() {
@@ -438,5 +438,10 @@ fn detached_app_shares_the_clipboard_of_its_desktop() {
         (pane.said("can paste ").len() > heard).then_some(())
     });
     pastes(&mut mouse, "copied later");
+
+    // The window gives the app its keys.
+    panes.pastes_text(&pane, "copied later");
+    panes.copies("c", TEXT, own(2).as_bytes());
+    panes.pastes_text(&pane, &own(2));
     app.assert_runs();
 }

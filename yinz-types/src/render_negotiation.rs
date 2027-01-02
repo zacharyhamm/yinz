@@ -64,6 +64,10 @@ pub const APP_PANES: u32 = 1 << 23;
 /// The server says with `structured_render::FrameView::locked` whether the client is in Locked
 /// mode, so that the window can leave its shortcuts to an app in a pane. Needs frame version 4.
 pub const LOCKED_MODE: u32 = 1 << 24;
+/// With [`APP_PANES`]: the server says with `structured_render::FrameView::app_keys` which keys Yinz
+/// takes, so that the window can give every other key to its own app. It accepts
+/// `ClientToServerMsg::AppKeys` from the window.
+pub const APP_KEYS: u32 = 1 << 25;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -94,7 +98,8 @@ const READABLE: u32 = PRODUCED
     | CTRL_WHEEL_TEXT_SIZE
     | PANE_HEADERS
     | APP_PANES
-    | LOCKED_MODE;
+    | LOCKED_MODE
+    | APP_KEYS;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaProof {
@@ -203,6 +208,9 @@ impl Offer {
         }
         if version < 4 {
             features &= !(INPUT_ACKS | LOCKED_MODE);
+        }
+        if features & APP_PANES == 0 {
+            features &= !APP_KEYS;
         }
         if features & INPUT_ACKS == 0 {
             features &= !ECHO_REPORTS;

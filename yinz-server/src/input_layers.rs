@@ -2,10 +2,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
+use yinz_bus::screen::AppKeysStep;
 use yinz_runtime::{channels::Sender, errors::prelude::*};
 use yinz_types::data::{InputLayer, InputMode};
 use yinz_types::input::{actions::Action, keybinds::Keybinds};
 use yinz_types::keys::{BareKey, KeyWithModifier};
+use yinz_types::structured_render::{KeySet, OtherKeys};
 
 use crate::{is_attached, with_session_mut, ClientId, SessionMetaData, SessionState};
 
@@ -117,6 +119,42 @@ impl InputLayers {
             return finish(vec![Action::NoOp]);
         }
         LayerResolution::default()
+    }
+}
+
+/// Whether the action can change neither the client's mode nor what has the focus. A window can
+/// go on with other input right after such a key. An action that is not known to be one counts as
+/// one that can.
+fn is_steady(action: &Action, mode: InputMode) -> bool {
+    use Action::*;
+    match action {
+        NoOp
+        | Resize { .. }
+        | ResizeByPaneId { .. }
+        | MovePane { .. }
+        | MovePaneBackwards
+        | MoveTab { .. }
+        | Copy
+        | DumpScreen { .. }
+        | DumpLayout
+        | SaveSession
+        | TogglePaneFrames
+        | SetPaneFrameStyle(_)
+        | ToggleActiveSyncTab
+        | SetPaneColor { .. }
+        | SetDarkTheme
+        | SetLightTheme
+        | ToggleTheme
+        | PaneNameInput { .. }
+        | TabNameInput { .. }
+        | SearchInput { .. } => true,
+        // In any other mode a pane that is scrolled up puts the client in Scroll mode. Scrolling
+        // down can leave it, also to show what is typed.
+        ScrollUp | PageScrollUp | HalfPageScrollUp | ScrollToTop => mode == InputMode::Scroll,
+        Write { .. } | WriteChars { .. } | WriteToPaneId { .. } | WriteCharsToPaneId { .. } => {
+            mode != InputMode::Scroll
+        },
+        _ => false,
     }
 }
 
@@ -296,7 +334,100 @@ impl SessionMetaData {
         shortcuts
     }
 
+    /// The keys that Yinz takes from this client, by the router's own lookup. None while another
+    /// session gets all of them.
+    fn app_keys(&self, client: ClientId) -> Option<KeySet> {
+        let (bindings, mode, default_mode) = self.get_client_keybinds_and_mode(&client)?;
+        if self.key_passthrough_clients.contains_key(&client) {
+            return None;
+        }
+        // The screen drops text in these modes, or types it into a name or a search.
+        let text = !matches!(mode, InputMode::Normal | InputMode::Locked);
+        if self.locked_escapes.contains_key(&client) {
+            return Some(KeySet {
+                pair: true,
+                text,
+                ..KeySet::default()
+            });
+        }
+        let layers = (*mode == InputMode::Normal
+            && !self.command_palette_restore_modes.contains_key(&client))
+        .then(|| self.input_layers.0.get(&client))
+        .flatten();
+        let holds_sequence = layers.is_some() && self.input_layers.1.contains_key(&client);
+        let swallows = layers
+            .into_iter()
+            .flatten()
+            .any(|(_, layer)| layer.swallow_unmatched);
+        // See `Keybinds::default_action_for_mode`.
+        let others = match *mode {
+            _ if holds_sequence || swallows => OtherKeys::Yinz,
+            mode if mode == InputMode::Locked || mode == default_mode => OtherKeys::Pane,
+            InputMode::RenameTab | InputMode::RenamePane | InputMode::EnterSearch => {
+                OtherKeys::Text
+            },
+            _ => OtherKeys::Yinz,
+        };
+        let mut keys = KeySet {
+            others,
+            text,
+            ..KeySet::default()
+        };
+        // Any key goes on with the sequence or ends it.
+        if holds_sequence {
+            return Some(keys);
+        }
+        let bound = bindings.0.get(mode).into_iter().flat_map(|map| map.keys());
+        let layered = layers
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, layer)| &layer.bindings)
+            .filter_map(|binding| binding.keys.first());
+        for key in bound.chain(layered) {
+            let layer = self.resolve_layer_key(client, bindings, mode, key, &[]);
+            let Some(actions) = layer
+                .actions
+                .as_ref()
+                .or_else(|| bindings.get_actions_for_key_in_mode(mode, key))
+            else {
+                continue;
+            };
+            let starts_sequence = layer.held.is_some_and(|keys| !keys.is_empty());
+            let steady = !starts_sequence && actions.iter().all(|action| is_steady(action, *mode));
+            let set = if steady {
+                &mut keys.steady
+            } else {
+                &mut keys.moving
+            };
+            set.insert(key.clone());
+        }
+        let backspace = KeyWithModifier::new(BareKey::Backspace);
+        if others == OtherKeys::Text && !keys.moving.contains(&backspace) {
+            keys.steady.insert(backspace);
+        }
+        Some(keys)
+    }
+
+    /// Tell the screen which keys the client's window may not give to its app.
+    pub(super) fn publish_app_keys(&self, client: ClientId) {
+        if self
+            .keyboards
+            .get(&client)
+            .is_some_and(|keyboard| keyboard.app_keys)
+        {
+            self.senders
+                .send_to_screen(crate::screen::ScreenInstruction::AppKeys(
+                    client,
+                    AppKeysStep::Keys(self.app_keys(client)),
+                ))
+                .context("publishing the keys that an app does not get")
+                .non_fatal();
+        }
+    }
+
+    /// Call this after every change of the mode, the keybindings or the layers of a client.
     pub(super) fn publish_navigation(&self, client: ClientId) {
+        self.publish_app_keys(client);
         if self
             .keyboards
             .get(&client)

@@ -3456,6 +3456,16 @@ impl Tab {
             })
             .collect()
     }
+    /// The plugins that got input from this client since the last call.
+    pub fn take_plugins_with_input_from(&self, client_id: ClientId) -> Vec<PluginId> {
+        let mut plugins = self.get_plugin_ids_including_suppressed();
+        plugins.retain(|plugin| {
+            self.get_pane_with_id(PaneId::Plugin(*plugin))
+                .and_then(|pane| pane.plugin_control())
+                .is_some_and(|pane| pane.take_input_from(client_id))
+        });
+        plugins
+    }
     pub fn owned_tooltips(&self) -> impl Iterator<Item = (PluginId, ClientId)> + '_ {
         self.get_plugin_ids_including_suppressed()
             .into_iter()

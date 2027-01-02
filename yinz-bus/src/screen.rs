@@ -83,6 +83,24 @@ pub struct InitialClientMode {
 /// before the plugins' key layers.
 pub const FOCUSED_DIALOG_WANTS_KEY: &str = "focused-dialog";
 
+/// What the screen has to know to tell a client's window which keys are for the window's own app.
+#[derive(Debug, Clone)]
+pub enum AppKeysStep {
+    /// The keys that Yinz takes in the client's mode. None while another session gets all keys.
+    Keys(Option<yinz_types::structured_render::KeySet>),
+    /// The window asked for an answer once everything that it sent before is done.
+    Asked {
+        number: u64,
+        request: yinz_types::structured_render::AppKeysRequest,
+        /// It is the `g` of a `Ctrl+g` that still waited.
+        quoted: bool,
+    },
+    /// The plugins are done with the input before this request, or took too long.
+    Settled(u64),
+    /// So is the server, after everything that the screen asked it for meanwhile.
+    Handled(u64),
+}
+
 /// Instructions that can be sent to the [`Screen`].
 ///
 /// `IntoStaticStr` yields the variant name, which panic and error reports use as the
@@ -282,6 +300,7 @@ pub enum ScreenInstruction {
         completion: Option<NotificationEnd>,
     },
     NavigationShortcuts(ClientId, yinz_types::structured_render::Shortcuts),
+    AppKeys(ClientId, AppKeysStep),
     /// The router has finished with the first `count` inputs of this client's connection, and
     /// everything they sent the screen is ahead of this.
     InputHandled {

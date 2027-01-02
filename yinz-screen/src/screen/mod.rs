@@ -123,6 +123,7 @@ use {
 
 mod agent_placement;
 mod agent_worktrees;
+mod app_keys;
 mod app_pane_gaps;
 mod app_panes;
 mod application_baseline;
@@ -739,6 +740,7 @@ pub(crate) struct Screen {
     agents: AgentController,
     visibility: visibility::VisibilityController,
     app_panes: app_panes::AppPaneController,
+    app_keys: app_keys::AppKeysController,
     core: ScreenCore,
 }
 
@@ -831,7 +833,7 @@ struct ScreenCore {
     grid_press_epochs: HashMap<ClientId, HashMap<crate::tab::MouseButton, u64>>,
     grid_surfaces: HashMap<ClientId, mouse::GridSurfaces>,
     pointers: HashMap<ClientId, mouse::Pointer>,
-    navigation_intercepts: HashSet<ClientId>,
+    navigation_intercepts: HashMap<ClientId, PluginId>,
     native_render_clients: HashMap<ClientId, yinz_terminal::output::NativeRenderState>,
     client_presentations: HashMap<ClientId, (TabId, crate::output::Presentation)>,
     /// Clients that may still report a display cutout, and until when that is waited for. See
@@ -1620,6 +1622,7 @@ impl Screen {
             agents: AgentController::default(),
             visibility: Default::default(),
             app_panes: Default::default(),
+            app_keys: Default::default(),
             core: ScreenCore {
                 #[cfg(test)]
                 worktree_scans: Default::default(),
@@ -1661,7 +1664,7 @@ impl Screen {
                 grid_press_epochs: HashMap::new(),
                 grid_surfaces: HashMap::new(),
                 pointers: HashMap::new(),
-                navigation_intercepts: HashSet::new(),
+                navigation_intercepts: HashMap::new(),
                 native_render_clients: HashMap::new(),
                 client_presentations: HashMap::new(),
                 cutouts_awaited: HashMap::new(),

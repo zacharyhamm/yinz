@@ -30,6 +30,8 @@ use yinz_types::{
 
 use crate::window::pane_apps::Source;
 
+#[path = "app_keys.rs"]
+mod app_keys;
 #[path = "app_pointer.rs"]
 mod app_pointer;
 #[path = "app_shortcuts.rs"]
@@ -354,6 +356,8 @@ pub(in crate::window::tests) enum Request {
     Opened,
     Close,
     Input(Input),
+    /// As its name, with every modifier.
+    Key(String),
 }
 
 fn retry<T>(what: &str, mut call: impl FnMut() -> nix::Result<T>) -> T {
@@ -509,9 +513,25 @@ impl Link {
             5 => Request::Opened,
             6 => Request::Close,
             kind @ 7..=10 => Request::Input(input(kind, [number(1), number(5), number(9)])),
+            11 => Request::Key(key(number(1), number(5))),
             kind => panic!("unknown request {kind}"),
         }))
     }
+}
+
+/// A key as the window sends it. Here are only those that the tests type.
+fn key(number: u32, held: u32) -> String {
+    use yinz_types::keys::{BareKey, KeyModifier::*, KeyWithModifier};
+    let named = number.checked_sub(0x11_0000);
+    let bare_key = match named {
+        None => BareKey::Char(char::from_u32(number).unwrap()),
+        Some(13) => BareKey::Enter,
+        Some(named) => BareKey::F((named - 20).try_into().unwrap()),
+    };
+    let modifiers = [Shift, Ctrl, Alt, Super].into_iter().enumerate();
+    let held = modifiers.filter(|(at, _)| held & 1 << at != 0);
+    let modifiers = held.map(|(_, modifier)| modifier).collect();
+    KeyWithModifier::new_with_modifiers(bare_key, modifiers).to_string()
 }
 
 /// What a window tells an app about the pointer.
@@ -1006,7 +1026,12 @@ fn every_local_window_asks_which_panes_it_shows() {
         let asked = agreement.features & caps::PANE_ASSOCIATIONS != 0;
         assert_eq!(asked, asks, "{:?} {duration:?}", app.endpoint);
         // Every session can have a pane for an app of this computer.
-        for feature in [caps::PANE_HEADERS, caps::APP_PANES, caps::LOCKED_MODE] {
+        for feature in [
+            caps::PANE_HEADERS,
+            caps::APP_PANES,
+            caps::LOCKED_MODE,
+            caps::APP_KEYS,
+        ] {
             let asked = agreement.features & feature != 0;
             assert_eq!(asked, duration.is_none(), "{:?}", app.endpoint);
         }

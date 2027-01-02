@@ -256,6 +256,9 @@ impl App {
         #[cfg(feature = "attachment-test-support")]
         self.obey_app_requests();
         self.sync_app_panes();
+        if let Err(error) = self.follow_app_keys() {
+            log::warn!("could not send what the user typed: {error:#}");
+        }
         // The pointer leaves an app before the app's pane does.
         self.follow_app_pointer();
         self.show_pane_apps();
@@ -377,6 +380,13 @@ impl PaneApps {
     pub(super) fn point(&self, connection: u64, input: yinz_display::Input) {
         if let Connections::Running(apps) = &self.apps {
             apps.point(connection, input);
+        }
+    }
+
+    /// Type a key into an app that runs outside any pane.
+    pub(super) fn type_key(&self, app: AppPaneId, key: &yinz_types::keys::KeyWithModifier) {
+        if let Connections::Running(apps) = &self.apps {
+            apps.type_key(&Source::Detached(app).name(), key);
         }
     }
 

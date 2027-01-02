@@ -906,6 +906,14 @@ impl CommandPalette {
         self.frame.view == 0 && self.frame.picker.is_none() && self.frame.form().is_none()
     }
 
+    /// Whether a typed letter only goes into the query.
+    pub fn typing_searches(&self) -> bool {
+        !self.frame.busy
+            && !matches!(self.frame.mode, PaletteMode::Agent(_))
+            && self.frame.text().is_none()
+            && self.frame.form().is_none()
+    }
+
     /// The palette opened at this view, so no earlier view lies under it.
     fn is_first_page(&self) -> bool {
         self.frame.view != 0 && self.frames.is_empty()

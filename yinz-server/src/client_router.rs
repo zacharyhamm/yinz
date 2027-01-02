@@ -1722,6 +1722,22 @@ pub(crate) fn route_thread_main(
                             )
                             .with_context(err_context)?;
                         },
+                        ClientToServerMsg::AppKeys { number, request } => {
+                            let step = crate::locked_escape::app_keys_step(
+                                number,
+                                request,
+                                &session_data,
+                                client_id,
+                            )
+                            .with_context(err_context)?;
+                            send_to_screen_or_retry_queue!(
+                                senders,
+                                ScreenInstruction::AppKeys(client_id, step),
+                                instruction,
+                                retry_queue
+                            )
+                            .with_context(err_context)?;
+                        },
                         ClientToServerMsg::PredictiveEcho { active } => {
                             send_to_screen_or_retry_queue!(
                                 senders,

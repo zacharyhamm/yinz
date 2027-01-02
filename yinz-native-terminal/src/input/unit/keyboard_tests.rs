@@ -388,11 +388,11 @@ fn a_character_that_spells_its_text_carries_no_accent() {
 #[test]
 fn typed_text_is_a_key_for_one_character_and_text_for_more() {
     assert_eq!(
-        typed_text_message("^".to_owned()),
+        key_message(&typed_text("^")),
         key_message(&press(character("^"), none()))
     );
     assert_eq!(
-        typed_text_message("^x".to_owned()),
+        key_message(&typed_text("^x")),
         Some(text_message("^x".to_owned()))
     );
 }

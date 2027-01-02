@@ -250,6 +250,18 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
                     request: Some(request),
                 })
             },
+            ClientToServerMsg::AppKeys { number, request } => {
+                use wire::app_keys_msg::Request;
+                use yinz_types::structured_render::AppKeysRequest;
+                let request = match request {
+                    AppKeysRequest::Settle => Request::Settle(number),
+                    AppKeysRequest::Quote => Request::Quote(number),
+                    AppKeysRequest::Interrupt => Request::Interrupt(number),
+                };
+                client_to_server_msg::Message::AppKeys(wire::AppKeysMsg {
+                    request: Some(request),
+                })
+            },
             ClientToServerMsg::PredictiveEcho { active } => {
                 client_to_server_msg::Message::PredictiveEcho(active)
             },
@@ -688,6 +700,19 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
                     Request::Close(app) => AppPaneRequest::Close(id(&app)?),
                 };
                 Ok(ClientToServerMsg::AppPane(request))
+            },
+            Some(client_to_server_msg::Message::AppKeys(msg)) => {
+                use wire::app_keys_msg::Request;
+                use yinz_types::structured_render::AppKeysRequest;
+                let (number, request) = match msg
+                    .request
+                    .context("empty request about the keys of an app")?
+                {
+                    Request::Settle(number) => (number, AppKeysRequest::Settle),
+                    Request::Quote(number) => (number, AppKeysRequest::Quote),
+                    Request::Interrupt(number) => (number, AppKeysRequest::Interrupt),
+                };
+                Ok(ClientToServerMsg::AppKeys { number, request })
             },
             Some(client_to_server_msg::Message::PredictiveEcho(active)) => {
                 Ok(ClientToServerMsg::PredictiveEcho { active })

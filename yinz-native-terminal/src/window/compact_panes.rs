@@ -1119,7 +1119,13 @@ impl App {
                 // Clearing the tabs also cancels the click deadline. A resize may get no reply.
                 self.pacer.schedule();
             }
-            self.send(ClientToServerMsg::PaneTextSize(choice))?;
+            let message = ClientToServerMsg::PaneTextSize(choice);
+            if self.input_waits() {
+                // A click before it can move the focus.
+                self.hold_input(paste::Held::Input(message));
+            } else {
+                self.send(message)?;
+            }
         }
         Ok(changeable)
     }

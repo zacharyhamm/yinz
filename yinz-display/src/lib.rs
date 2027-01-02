@@ -36,7 +36,7 @@ mod wire;
 
 #[cfg(target_os = "linux")]
 pub use {
-    apps::{Apps, Event, News},
+    apps::{Apps, Event, News, OwnApp},
     detached::{run_detached, Detached, Launcher},
     input::{Cursor, Input, Modifiers, Unit},
     picture::Picture,
