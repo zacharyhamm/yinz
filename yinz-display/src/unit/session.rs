@@ -845,6 +845,8 @@ fn an_app_that_cannot_start_leaves_nothing_behind() {
         "{error}"
     );
     assert_eq!(left(&sockets), [] as [PathBuf; 0]);
+    // The app would have found the socket for windows, which comes before it.
+    assert!(app_sockets(&sockets).exists());
 }
 
 #[test]

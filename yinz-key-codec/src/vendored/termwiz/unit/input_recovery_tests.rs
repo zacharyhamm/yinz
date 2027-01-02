@@ -204,9 +204,23 @@ fn discarded_csi_reports_consumption_without_attaching_bytes_to_later_keys() {
 
 #[test]
 fn fragmented_valid_sequences_keep_their_bytes() {
+    let reply =
+        |bytes: &[u8], params: &[u8], intermediates: &[u8]| InputEvent::DeviceControlReply {
+            intermediates: intermediates.to_vec(),
+            params: params.to_vec(),
+            final_byte: *bytes.last().unwrap(),
+            raw: bytes.to_vec(),
+        };
     let cases = [
+        // No key starts with the first two. The third begins like rxvt's Shift+Insert.
         (
-            b"\x1b[<0;12;34M".as_slice(),
+            b"\x1b[>0;276;0c".as_slice(),
+            reply(b"\x1b[>0;276;0c", b">0;276;0", b""),
+        ),
+        (b"\x1b[ c", reply(b"\x1b[ c", b"", b" ")),
+        (b"\x1b[2$y", reply(b"\x1b[2$y", b"2", b"$")),
+        (
+            b"\x1b[<0;12;34M",
             InputEvent::Mouse(MouseEvent {
                 x: 12,
                 y: 34,
@@ -220,12 +234,7 @@ fn fragmented_valid_sequences_keep_their_bytes() {
         (b"\x1b]11;rgb:1111/2222/3333\x07", osc()),
         (
             b"\x1b[?2026:1;2$y",
-            InputEvent::DeviceControlReply {
-                intermediates: b"$".to_vec(),
-                params: b"?2026:1;2".to_vec(),
-                final_byte: b'y',
-                raw: b"\x1b[?2026:1;2$y".to_vec(),
-            },
+            reply(b"\x1b[?2026:1;2$y", b"?2026:1;2", b"$"),
         ),
     ];
     for (bytes, expected) in cases {

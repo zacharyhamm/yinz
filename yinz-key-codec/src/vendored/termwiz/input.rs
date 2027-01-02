@@ -1496,8 +1496,12 @@ impl InputParser {
                                     continue;
                                 }
                             },
-                            ParseStatus::Incomplete if private && maybe_more => {
-                                self.flush_parked_esc_if_held(&mut callback);
+                            // The keymap cannot tell: `ESC [` alone is Alt+[, and rxvt's
+                            // `ESC [ 2 $` also begins a reply.
+                            ParseStatus::Incomplete if maybe_more => {
+                                if private {
+                                    self.flush_parked_esc_if_held(&mut callback);
+                                }
                                 return;
                             },
                             ParseStatus::Malformed => {
