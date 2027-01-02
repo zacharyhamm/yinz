@@ -3,17 +3,23 @@ use crate::{
     wire::{self, Packet, Request, Update, View},
     Apps, Launch, News, Pane, Picture, Session,
 };
+use nix::sys::termios::{tcflush, FlushArg};
+use smithay::reexports::rustix::io::ioctl_fionread;
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
-    os::fd::OwnedFd,
+    io::{Read, Write},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::process::CommandExt,
+    },
     path::{Path, PathBuf},
     sync::OnceLock,
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
-use test_app::{background, frame_pixel, CLOSED, PART, PATCH, PATCH_PLACE, PATCH_SIZE};
-use yinz_test_support::{default_timeout, reexec_test_with, Watched};
+use test_app::{background, frame_pixel, CLOSED, MINIMUM, PART, PATCH, PATCH_PLACE, PATCH_SIZE};
+use yinz_test_support::{default_timeout, reexec_test, reexec_test_with, Watched};
 
 #[path = "test_app.rs"]
 mod test_app;
@@ -267,18 +273,20 @@ fn open_part(part: &str) -> Opened {
 }
 
 fn open_part_in(part: &str, sockets: TempDir) -> Opened {
+    let args = part_args(part);
+    open_in("env", &args.each_ref().map(String::as_str), sockets)
+}
+
+/// The arguments of `env` that start the test app.
+fn part_args(part: &str) -> [String; 5] {
     let binary = std::env::current_exe().unwrap();
-    open_in(
-        "env",
-        &[
-            &format!("{PART}={part}"),
-            binary.to_str().unwrap(),
-            "--exact",
-            "tests::app",
-            "--nocapture",
-        ],
-        sockets,
-    )
+    [
+        format!("{PART}={part}"),
+        binary.to_str().unwrap().to_owned(),
+        "--exact".to_owned(),
+        "tests::app".to_owned(),
+        "--nocapture".to_owned(),
+    ]
 }
 
 impl Opened {
@@ -455,6 +463,132 @@ fn an_app_follows_the_size_and_visibility_of_its_pane() {
         "a picture after the pane came back",
         |window| (window.size() == Some((70, 30))).then_some(()),
     );
+}
+
+/// The log tells why the pane keeps its text, once and only after the app knew the pane's size.
+#[test]
+fn an_app_with_a_larger_minimum_size_is_logged_once() {
+    // Apps of other tests in the same process can be logged for their sizes too.
+    if reexec_test() {
+        return;
+    }
+    let mut app = open_part("minimum");
+    app.wait_for_line("env: drew 1280x720");
+    // The window gets this picture first. The app had not heard of the pane's size then.
+    let window = Peer::connect(&mut app);
+    for (width, height) in [(64, 48), (80, 20)] {
+        window.show(width, height, true);
+        window.draws(&mut app, MINIMUM);
+    }
+    window.show(400, 250, true);
+    window.draws(&mut app, (400, 250));
+    let logged = log_lines().get();
+    let logged: Vec<_> = logged
+        .iter()
+        .filter(|line| line.contains(" pixels for a pane of "))
+        .collect();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(
+        logged[0].starts_with("env drew 300x200 pixels for a pane of 64x48."),
+        "{logged:?}"
+    );
+}
+
+/// Run a part of the test app as `yinz open` does, in the terminal that is this process's stdin.
+/// `shown` is the size of its pane in a window, and the size of the picture to wait for there.
+/// Then the user types a line, and the app ends. Returns whether the line waits for the next
+/// program.
+fn typed_line_stays(
+    part: &str,
+    shown: Option<((usize, usize), (usize, usize))>,
+    mut keyboard: &std::fs::File,
+) -> bool {
+    log_lines().lock().clear();
+    let sockets = tempfile::tempdir().unwrap();
+    let apps = app_sockets(&sockets);
+    let args = part_args(part).map(OsString::from);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _window = shown.map(|(pane, drawn)| {
+                let mut window = Window::new(&apps);
+                window.show(pane);
+                wait_until("the picture", || {
+                    window.draw();
+                    window.size() == Some(drawn)
+                });
+                window
+            });
+            if shown.is_none() {
+                log_lines().wait_until("the app to draw", default_timeout(), |lines| {
+                    let drew = |line: &String| line.starts_with("env: drew 1 at ");
+                    lines.iter().any(drew).then_some(())
+                });
+            }
+            keyboard.write_all(b"typed\n").unwrap();
+            let mut echo = Vec::new();
+            while !echo.ends_with(b"typed\r\n") {
+                let mut bytes = [0; 64];
+                let count = keyboard.read(&mut bytes).unwrap();
+                echo.extend_from_slice(&bytes[..count]);
+            }
+            signal_hook::low_level::raise(signal_hook::consts::SIGTERM).unwrap();
+        });
+        let status = crate::run(&Launch {
+            command: OsStr::new("env"),
+            args: &args,
+            sockets: sockets.path(),
+            keymaps: KEYMAPS.as_ref(),
+            pane: Some(Pane {
+                reference: PANE,
+                sockets: &apps,
+            }),
+        });
+        assert_eq!(status.unwrap(), CLOSED);
+    });
+    ioctl_fionread(std::io::stdin()).unwrap() > 0
+}
+
+/// The user cannot see what they type while a picture hides it, so no shell must run it later.
+/// What they could see stays, as it does for any other program.
+#[test]
+fn only_a_line_that_was_typed_over_a_picture_is_discarded() {
+    if reexec_test() {
+        return;
+    }
+    let pty = nix::pty::openpty(None, None).unwrap();
+    nix::unistd::setsid().unwrap();
+    // SAFETY: both only change this process's stdin and its terminal. It is not a group's leader.
+    unsafe {
+        assert_eq!(libc::dup2(pty.slave.as_raw_fd(), 0), 0);
+        assert_eq!(libc::ioctl(0, libc::TIOCSCTTY, 0), 0);
+    }
+    let keyboard = std::fs::File::from(pty.master);
+    let pane = (64, 48);
+    for (part, shown, stays) in [
+        ("frames", None, true),
+        ("minimum", Some((pane, MINIMUM)), true),
+        ("frames", Some((pane, pane)), false),
+    ] {
+        assert_eq!(typed_line_stays(part, shown, &keyboard), stays, "{shown:?}");
+        tcflush(std::io::stdin(), FlushArg::TCIFLUSH).unwrap();
+    }
+
+    // The app runs in the background, and the line is for another program.
+    let mut front = std::process::Command::new("sleep")
+        .arg("600")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = nix::unistd::Pid::from_raw(front.id() as i32);
+    nix::unistd::tcsetpgrp(std::io::stdin(), group).unwrap();
+    assert!(typed_line_stays("frames", Some((pane, pane)), &keyboard));
+    let logged = log_lines().get();
+    assert!(
+        !logged.iter().any(|line| line.contains("could not discard")),
+        "{logged:?}"
+    );
+    front.kill().unwrap();
+    front.wait().unwrap();
 }
 
 #[test]

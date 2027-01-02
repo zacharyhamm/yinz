@@ -39,6 +39,8 @@ pub(super) const PATCH_PLACE: (usize, usize) = (100, 50);
 pub(super) const PATCH_SIZE: (usize, usize) = (3, 2);
 /// Half of full red, already multiplied by its alpha.
 pub(super) const PATCH: u32 = 0x8080_0000;
+/// The smallest size of the app's window in the part "minimum".
+pub(super) const MINIMUM: (usize, usize) = (300, 200);
 /// The app's exit status after its window is asked to close.
 pub(super) const CLOSED: i32 = 3;
 
@@ -119,8 +121,10 @@ pub(super) fn run(part: &str) {
         app.wait(|_| false);
     }
     app.wait(|seen| seen.configured);
-    if part == "frames" {
-        app.animate(&surface);
+    match part {
+        "frames" => app.animate(&surface),
+        "minimum" => app.keep_minimum(&surface),
+        _ => {},
     }
     println!("window {:?}", app.seen.size);
     let pool = app.draw_with_patch(&surface);
@@ -224,6 +228,23 @@ impl App {
                 }
                 self.queue.blocking_dispatch(&mut self.seen).unwrap();
             }
+        }
+    }
+
+    /// Draw once for each size that the display asks for, and never smaller than `MINIMUM`.
+    fn keep_minimum(&mut self, surface: &WlSurface) -> ! {
+        loop {
+            self.wait(|seen| seen.configured);
+            self.seen.configured = false;
+            let (width, height) = self.seen.size;
+            let size = (
+                MINIMUM.0.max(width as usize),
+                MINIMUM.1.max(height as usize),
+            );
+            self.draw(surface, size, Format::Argb8888, |_, _| PATCH);
+            surface.commit();
+            self.queue.roundtrip(&mut self.seen).unwrap();
+            println!("drew {}x{}", size.0, size.1);
         }
     }
 

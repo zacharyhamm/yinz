@@ -94,14 +94,14 @@ impl Viewer {
     }
 
     /// Send the scene, unless the window has it. The callbacks wait for the window if it gets a
-    /// picture.
+    /// picture. Returns the size of that picture.
     pub(crate) fn send(
         &mut self,
         scene: &Scene,
         frames: &mut Vec<WlCallback>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<(usize, usize)>> {
         if self.sent.is(scene) {
-            return Ok(());
+            return Ok(None);
         }
         let picture = scene.picture();
         if picture.is_some() || self.has_picture {
@@ -120,7 +120,7 @@ impl Viewer {
             self.ready = false;
             self.frames.append(frames);
         }
-        Ok(())
+        Ok(picture.map(|picture| (picture.width(), picture.height())))
     }
 
     /// Take the picture back, as another window gets the app. The window still answers a

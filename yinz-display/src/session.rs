@@ -7,6 +7,10 @@ use crate::{
     socket::{Directory, Listener},
 };
 use anyhow::{anyhow, Context};
+use nix::{
+    sys::termios::{tcflush, FlushArg},
+    unistd::{getpgrp, tcgetpgrp},
+};
 use smithay::reexports::{
     calloop::{generic::Generic, EventLoop, EventSource, Interest, Mode, PostAction},
     rustix::{
@@ -53,7 +57,8 @@ pub struct Launch<'a> {
 }
 
 /// Run an app until it exits, and return its exit status. A hangup, interrupt, quit or
-/// termination signal asks it to close.
+/// termination signal asks it to close. What the user typed while a window drew the app over the
+/// pane's text is discarded.
 pub fn run(launch: &Launch) -> anyhow::Result<i32> {
     let signals = take_signals()?;
     let mut session = Session::start(launch)?;
@@ -62,7 +67,14 @@ pub fn run(launch: &Launch) -> anyhow::Result<i32> {
     if let Err(error) = writeln!(std::io::stdout(), "{}", session.display.app.name()) {
         log::warn!("could not print the app's name: {error}");
     }
-    session.wait()
+    let status = session.wait();
+    let hid_text = session.display.hid_text;
+    // The picture goes with the connection, and the text comes back.
+    drop(session);
+    if hid_text {
+        discard_typed_text();
+    }
+    status
 }
 
 /// Turn the signals that ask an app to close into input. Call this before the app starts, so that
@@ -80,6 +92,20 @@ pub(crate) fn take_signals() -> anyhow::Result<UnixStream> {
             .with_context(|| format!("handle signal {signal}"))?;
     }
     Ok(signals)
+}
+
+/// The app gets no input, so what the user types waits in the terminal. They could not see it
+/// there, and the shell would run it.
+fn discard_typed_text() {
+    let terminal = std::io::stdin();
+    // In the background, the text is for the program that has the terminal. Without a terminal
+    // there is none.
+    if tcgetpgrp(&terminal) != Ok(getpgrp()) {
+        return;
+    }
+    if let Err(error) = tcflush(&terminal, FlushArg::TCIFLUSH) {
+        log::warn!("could not discard what was typed over the app: {error}");
+    }
 }
 
 /// Find out whether this system can run apps, without starting one. `sockets` and `keymaps` are
@@ -305,7 +331,7 @@ impl Session {
     }
 
     /// Run until the app exits.
-    pub fn wait(mut self) -> anyhow::Result<i32> {
+    pub fn wait(&mut self) -> anyhow::Result<i32> {
         loop {
             if let Some(status) = self.status() {
                 return Ok(status);

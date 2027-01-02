@@ -35,8 +35,14 @@ Omit the name, `--session`, `--create` and `--remote` with an index.
 `yinz open COMMAND [ARGS]` starts one Wayland app on a private display.
 A terminal window that shows the pane connects to the app, tells it the
 pane's size and draws its pictures over the pane's content. Floating panes,
-the command palette and messages cover the app as they cover text. The app
-gets no keyboard or pointer input yet.
+the command palette and messages cover the app as they cover text.
+
+The app gets no keyboard or pointer input yet. Keys go to the pane's
+terminal, where the picture hides what you type. When the app ends,
+`yinz open` discards text that no program has read, so that a shell does not
+run it. One drawn picture is enough for that, even if the pane showed its text
+again while you typed. `yinz open` keeps the text if no window has drawn the
+app or if it runs in the background of a shell.
 
 It needs Linux and the `native-terminal` feature. It works without a
 desktop session, but it needs the keymaps in `/usr/share/X11/xkb` from
@@ -68,15 +74,19 @@ Windows and apps find each other as follows.
 The pane shows its text, which is the app's name, in these cases.
 
 - **Another size.** The app has not drawn the pane's current size yet. Yinz
-  never scales or crops a picture, so an app that ignores its size stays
-  hidden. A picture that a graphics card cannot hold stays hidden too, and
-  the log says so.
+  never scales or crops a picture. Many apps have a minimum size and stay
+  hidden in a smaller pane. Enlarge the pane or make it fullscreen to see
+  them. The log has both sizes the first time that an app answers with
+  another size. A picture that a graphics card cannot hold stays hidden too,
+  and the log says so.
+- **Another window.** Another window of the session has the app. Focus this
+  one to move it here, as "One window" above describes.
 - **Header rows.** The pane has a subtitle or [pane tabs](features/workspace.md#put-several-plugins-in-one-pane)
   above its content.
 - **Older session.** The session's server is older than the window and
   cannot say which panes have header rows. [Update](features/sessions.md#update-while-programs-run) it.
-- **Other windows.** Windows of a remote session, `--record`, `--headless`
-  and `--duration-secs` never show apps.
+- **Windows without apps.** Windows of a remote session, `--record`,
+  `--headless` and `--duration-secs` never show apps.
 
 Where a picture is translucent, the pane's text shows through.
 

@@ -7550,6 +7550,7 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
  "log",
+ "nix",
  "serde",
  "serde_json",
  "signal-hook",

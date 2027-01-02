@@ -42,6 +42,14 @@ fn open_args(file: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The command line of a shell that opens the app.
+fn open_line(fixture: &Fixture, file: &Path) -> String {
+    let yinz = fixture.binary.display().to_string();
+    let args = [yinz].into_iter().chain(open_args(file));
+    let quoted = args.map(|arg| format!("'{}'", arg.replace('\'', r"'\''")));
+    quoted.collect::<Vec<_>>().join(" ")
+}
+
 pub(super) fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -341,17 +349,11 @@ fn pane_app_replaces_the_socket_of_one_that_was_killed() {
     let next = root.join("next");
     nix::unistd::mkfifo(&next, nix::sys::stat::Mode::S_IRWXU).unwrap();
     let files = ["killed", "app"].map(|name| root.join(name));
-    let yinz = restart.fixture.binary.display().to_string();
-    let quoted = |file: &Path| {
-        let args = [yinz.clone()].into_iter().chain(open_args(file));
-        let quoted = args.map(|arg| format!("'{}'", arg.replace('\'', r"'\''")));
-        quoted.collect::<Vec<_>>().join(" ")
-    };
     let script = format!(
         "{}\nread -r line < '{1}'\n{2}\nread -r line < '{1}'",
-        quoted(&files[0]),
+        open_line(&restart.fixture, &files[0]),
         next.display(),
-        quoted(&files[1]),
+        open_line(&restart.fixture, &files[1]),
     );
     let command = ["sh", "-c", &script].map(str::to_owned);
     let pane = run_in_pane(restart.fixture.command(), SESSION, &command);
@@ -376,6 +378,42 @@ fn pane_app_replaces_the_socket_of_one_that_was_killed() {
         (!app.socket().exists()).then_some(())
     });
     fs::write(&next, "go\n").unwrap();
+}
+
+/// The picture hides what the user types, and the shell behind it must not run that later.
+#[test]
+fn pane_app_leaves_no_typed_text_for_the_shell() {
+    let restart = Restart::start("", 0);
+    let root = restart.fixture.root.path();
+    let (file, line) = (root.join("app"), root.join("line"));
+    let script = format!(
+        "{}\necho the shell reads\nread -r line\nprintf %s \"$line\" > '{1}.new'\n\
+         mv '{1}.new' '{1}'\nexec sleep 600",
+        open_line(&restart.fixture, &file),
+        line.display(),
+    );
+    let command = ["sh", "-c", &script].map(str::to_owned);
+    let pane = run_in_pane(restart.fixture.command(), SESSION, &command);
+    let app = OpenApp::started(&restart.fixture, &file, pane);
+    let window = &restart.source;
+    // The window's focus is in another pane.
+    let type_line = |text: &str| {
+        let write = ["action", "write-chars", "--pane-id", app.pane()];
+        let line = format!("{text}\n");
+        restart
+            .fixture
+            .success(&[&["--session", SESSION], &write[..], &[line.as_str()]].concat());
+    };
+    app.goes_on(window, app.picture(window, None, first));
+    type_line("typed over the app");
+    window.screen_showing(None, &["typed over the app"]);
+    app.end();
+    window.screen_showing(None, &["the shell reads"]);
+    type_line("typed in the shell");
+    let read = until("the shell to read a line", || {
+        fs::read_to_string(&line).ok()
+    });
+    assert_eq!(read, "typed in the shell");
 }
 
 /// The panes of a remote session never lead to a socket here. This host is the same machine, so

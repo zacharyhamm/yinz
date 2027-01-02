@@ -125,6 +125,10 @@ pub(crate) struct Display {
     frames: Vec<WlCallback>,
     /// A timer runs that answers `frames`.
     frame_ends: bool,
+    /// A window got a picture of the pane's size, which hides the text of the pane.
+    pub(crate) hid_text: bool,
+    /// The log has a picture of another size.
+    size_logged: bool,
     closing: bool,
     /// None for an app in a pane, which has its pane from the start.
     opening: Option<Opening>,
@@ -243,6 +247,8 @@ impl Display {
             stale: false,
             frames: Vec::new(),
             frame_ends: false,
+            hid_text: false,
+            size_logged: false,
             closing: false,
             opening: None,
         }
@@ -490,12 +496,17 @@ impl Display {
         // Again if that window is lost and another one gets the app.
         while self.is_asked() && std::mem::take(&mut self.stale) {
             let scene = self.scene();
-            if let Some(window) = self.windows.last_mut()
-                && let Err(error) = window.send(&scene, &mut self.frames)
-            {
-                log::warn!("lost the window of {}: {error:#}", self.app.name());
-                let number = window.number;
-                self.lose(number);
+            let Some(window) = self.windows.last_mut() else {
+                break;
+            };
+            match window.send(&scene, &mut self.frames) {
+                Ok(Some(size)) => self.compare_size(size),
+                Ok(None) => {},
+                Err(error) => {
+                    log::warn!("lost the window of {}: {error:#}", self.app.name());
+                    let number = window.number;
+                    self.lose(number);
+                },
             }
         }
         if self.closing
@@ -505,6 +516,28 @@ impl Display {
             self.frames.append(&mut window.frames);
         }
         self.answer_later();
+    }
+
+    /// The window draws a picture only if it has the pane's size. Say once if the app knows that
+    /// size and has drawn another one.
+    fn compare_size(&mut self, (width, height): (usize, usize)) {
+        let pane = (self.view.width, self.view.height);
+        if (width, height) == (pane.0 as usize, pane.1 as usize) {
+            self.hid_text = true;
+            return;
+        }
+        let asked = Some((pane.0 as i32, pane.1 as i32).into());
+        let knows = |window: &ToplevelSurface| window.current_state().size == asked;
+        if !self.size_logged && self.window.as_ref().is_some_and(knows) {
+            self.size_logged = true;
+            log::warn!(
+                "{} drew {width}x{height} pixels for a pane of {}x{}. The pane shows its text \
+                 until the sizes match, so an app with a larger minimum size needs a larger pane.",
+                self.app.name(),
+                pane.0,
+                pane.1
+            );
+        }
     }
 
     /// The app's window as it is now. Empty without one.

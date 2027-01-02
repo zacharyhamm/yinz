@@ -503,6 +503,10 @@ impl TerminalState {
 
     /// Whether a subtitle or pane tabs take the first rows of this pane's content rect. `None` if
     /// the server cannot say.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(dead_code, reason = "only Linux draws apps in panes")
+    )]
     pub(crate) fn pane_has_header(&self, pane: usize) -> Option<bool> {
         self.negotiated(caps::PANE_HEADERS)
             .then(|| self.pane_headers.iter().any(|at| usize::from(*at) == pane))

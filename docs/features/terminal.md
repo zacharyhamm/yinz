@@ -39,13 +39,20 @@ On a machine without a desktop, use your usual terminal or
 
 On Linux, `yinz open` starts a Wayland app on a display of its own.
 A `yinz terminal` window on the same machine draws the app in its pane, at
-the size of the pane. You cannot type or click in the app yet. Until the app
-has drawn that size, the pane shows only its name. It also does in a pane
-with a subtitle or pane tabs and in the windows of a remote session.
+the size of the pane. Until the app has drawn that size, the pane shows only
+its name. It also does in a pane with a subtitle or pane tabs and in the
+windows of a remote session.
 
 ```sh
 yinz open gnome-calculator
 ```
+
+Many apps have a minimum size. If only the name stays, enlarge the pane or
+make it fullscreen.
+
+You cannot type or click in the app yet. Keys go to the terminal behind it,
+where `Ctrl+c` asks the app to close. You cannot see other text that you type
+there, and Yinz discards it when the app ends.
 
 Everything after the app's name goes to the app. The command ends with
 the app and has its exit status. Closing the pane asks the app to close.
