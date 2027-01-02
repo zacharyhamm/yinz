@@ -4489,8 +4489,8 @@ fn an_interrupted_drag_leaves_another_clients_drag_in_the_same_terminal_alone() 
 
 /// A plugin with mouse selection keeps a selection per client. A client's drag that is cut off
 /// ends in that client's grid only, and the plugin hears no release for it; another client's
-/// drag in the same plugin keeps going. A plugin frame taller than the pane scrolls the ended
-/// selection with its text and stretches the live one to its pointer.
+/// drag in the same plugin keeps going. A plugin frame taller than the pane leaves the ended
+/// selection its text and stretches the live one to its pointer.
 #[test]
 fn an_interrupted_plugin_drag_ends_only_its_own_clients_selection() {
     use yinz_types::data::Mouse;
@@ -4540,8 +4540,8 @@ fn an_interrupted_plugin_drag_ends_only_its_own_clients_selection() {
         }
         assert_eq!(
             pane.get_selected_text(client).as_deref(),
-            Some("row0"),
-            "{name}: the ended selection keeps its extent"
+            Some("abcd"),
+            "{name}: the ended selection keeps the text it had"
         );
         let live = pane.get_selected_text(other).unwrap();
         assert!(

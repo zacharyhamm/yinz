@@ -1275,11 +1275,7 @@ pub(crate) fn uninstall(files: &Files) -> Result<()> {
         Ok(()) => {
             println!("removed {}", files.script.display());
             if matches!(files.agent, HookAgent::Claude | HookAgent::Agy) {
-                println!(
-                    "{} hooks that were installed with --project no longer work. In each such \
-                     project, run `install --project` or `uninstall --project`",
-                    files.name()
-                );
+                println!("{}", project_recovery_advice(files.agent));
             }
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
@@ -1288,6 +1284,21 @@ pub(crate) fn uninstall(files: &Files) -> Result<()> {
         },
     }
     Ok(())
+}
+
+/// What to do about the project installs of `agent` once the script they share is gone. The
+/// commands name the agent, because project operations default to Claude.
+fn project_recovery_advice(agent: HookAgent) -> String {
+    let argument = agent
+        .to_possible_value()
+        .expect("every hook agent is a command line value");
+    let argument = argument.get_name();
+    format!(
+        "{} hooks that were installed with --project no longer work. In each such project, run \
+         `yinz hooks install --agent {argument} --project` or \
+         `yinz hooks uninstall --agent {argument} --project`",
+        agent_name(agent)
+    )
 }
 
 /// Remove pi's generated extension only when it is one we wrote.

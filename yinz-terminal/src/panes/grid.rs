@@ -1021,6 +1021,8 @@ pub struct Grid {
     selection: Selection,
     agent_theme: AgentThemeTracker,
     copied_text_selection: Option<Selection>,
+    /// The text `selection` had when it was finished, which is what gets copied.
+    finished_selection_text: Option<String>,
     text_selection_active: bool,
     title: Option<String>,
     pub(crate) is_scrolled: bool,
@@ -1493,6 +1495,7 @@ impl Grid {
             osc133_command_selection: true,
             command_output_flash: None,
             copied_text_selection: None,
+            finished_selection_text: None,
             text_selection_active: false,
             word_separators: DEFAULT_WORD_SEPARATORS.to_owned(),
             osc7_payload: None,
@@ -2114,6 +2117,7 @@ impl Grid {
             return;
         }
         self.selection.reset();
+        self.finished_selection_text = None;
         self.command_output_flash = None;
         self.character_cell_size_possibly_changed();
         // Without the needle, scrolling does not search. The viewport is searched below.

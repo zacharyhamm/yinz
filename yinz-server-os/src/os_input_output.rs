@@ -2207,10 +2207,6 @@ impl ServerOsInputOutput {
     }
 }
 
-/// How long the saved command filter may take. The pty thread waits for it, and every pane waits
-/// for the pty thread.
-const POST_COMMAND_HOOK_TIMEOUT: Duration = Duration::from_secs(2);
-
 /// Session saves and foreground polling run repeatedly. Query only the
 /// requested processes, regardless of how many tasks the host is running.
 fn pane_processes(pids: &[sysinfo::Pid], fields: ProcessRefreshKind) -> System {
@@ -2274,7 +2270,6 @@ impl ServerEnvironment for ServerOsInputOutput {
     fn get_foreground_cmds(
         &self,
         panes: &[(TerminalId, ProcessId)],
-        post_hook: &Option<String>,
     ) -> HashMap<TerminalId, Vec<String>> {
         let mut terminal_to_fg_pid: HashMap<TerminalId, ProcessId> = HashMap::new();
         for &(terminal_id, shell_pid) in panes {
@@ -2297,8 +2292,6 @@ impl ServerEnvironment for ServerOsInputOutput {
         let refresh_kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
         let system_info = pane_processes(&sysinfo_pids, refresh_kind);
 
-        let session_name = self.pty_backend.session_name();
-        let mut post_hook = post_hook.as_deref();
         let mut cmds = HashMap::new();
         for (terminal_id, fg_pid) in terminal_to_fg_pid {
             let Some(process) = system_info.process(sysinfo::Pid::from_u32(fg_pid.get())) else {
@@ -2312,15 +2305,25 @@ impl ServerEnvironment for ServerOsInputOutput {
             if command.is_empty() {
                 continue;
             }
-            let command = apply_post_command_hook(
-                command,
-                &mut post_hook,
-                &session_name,
-                POST_COMMAND_HOOK_TIMEOUT,
-            );
             cmds.insert(terminal_id, command);
         }
         cmds
+    }
+    fn filter_saved_commands(
+        &self,
+        commands: HashMap<TerminalId, Vec<String>>,
+        hook: &str,
+        deadline: Instant,
+    ) -> HashMap<TerminalId, Vec<String>> {
+        let session_name = self.pty_backend.session_name();
+        let mut hook = Some(hook);
+        commands
+            .into_iter()
+            .map(|(terminal_id, command)| {
+                let command = apply_post_command_hook(command, &mut hook, &session_name, deadline);
+                (terminal_id, command)
+            })
+            .collect()
     }
     fn write_to_file(&mut self, buf: String, name: Option<String>) -> Result<()> {
         let err_context = || "failed to write to file".to_string();
@@ -2387,24 +2390,24 @@ fn server_os_input_with_backend(
 /// The command to save: what the hook prints for it, or `command` itself when the hook fails or
 /// prints it back.
 ///
-/// A hook that runs past `timeout` is taken out of `post_hook`, so one that hangs holds up a save
-/// once rather than once per pane.
+/// At `deadline` the hook is taken out of `post_hook`, and the commands that are left stay as they
+/// are.
 fn apply_post_command_hook(
     command: Vec<String>,
     post_hook: &mut Option<&str>,
     session_name: &SessionName,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Vec<String> {
     let Some(script) = *post_hook else {
         return command;
     };
     let original = command.join(" ");
-    let filtered = match run_command_hook(&original, script, session_name, timeout) {
+    let filtered = match run_command_hook(&original, script, session_name, deadline) {
         Ok(Some(filtered)) => filtered,
         Ok(None) => {
             *post_hook = None;
-            Err::<(), _>(anyhow!("it was still running after {timeout:?}"))
-                .context("stop the post command discovery hook and save commands unfiltered")
+            Err::<(), _>(anyhow!("it did not finish all commands in time"))
+                .context("stop the post command discovery hook and save the rest unfiltered")
                 .non_fatal();
             return command;
         },
@@ -2428,14 +2431,17 @@ fn apply_post_command_hook(
         .collect()
 }
 
-/// What the hook prints for `original_command`, or `None` if it was still running at `timeout` and
-/// has been killed, along with everything in its process group.
+/// What the hook prints for `original_command`, or `None` if it was still running at `deadline` and
+/// has been killed, along with everything in its process group. It does not start after that.
 fn run_command_hook(
     original_command: &str,
     hook_script: &str,
     session_name: &SessionName,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<Option<String>> {
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
     // Files rather than pipes: nothing has to drain them while the hook runs, and a process it
     // leaves behind cannot hold them open past its exit.
     let mut stdout = tempfile().context("create the hook's output file")?;
@@ -2451,7 +2457,6 @@ fn run_command_hook(
         .process_group(0)
         .spawn()
         .context("start the hook")?;
-    let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = hook.try_wait().context("wait for the hook")? {
             break status;

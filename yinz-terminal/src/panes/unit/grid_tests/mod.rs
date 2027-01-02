@@ -517,6 +517,61 @@ fn keyboard_selection_remembers_copies_until_select_mode_finishes() {
 }
 
 #[test]
+fn a_finished_selection_keeps_its_text_when_the_program_draws_over_it() {
+    let finishes: [fn(&mut Grid); 4] = [
+        |grid| grid.end_selection(&Position::new(0, 17)),
+        |grid| grid.finalize_mouse_selection(),
+        |grid| {
+            // A triple click takes the line.
+            grid.reset_selection();
+            for _ in 0..3 {
+                grid.start_selection(&Position::new(0, 2));
+            }
+            grid.end_selection(&Position::new(0, 2));
+        },
+        |grid| {
+            grid.start_text_selection(Position::new(0, 0));
+            for _ in 0..17 {
+                grid.move_text_selection(Direction::Right);
+            }
+            grid.remember_copied_text_selection();
+            grid.finish_text_selection();
+        },
+    ];
+    for (index, finish) in finishes.into_iter().enumerate() {
+        let mut grid = create_grid_with_content("progress 10% done");
+        let mut parser = vte::Parser::new();
+        grid.start_selection(&Position::new(0, 0));
+        grid.update_selection(&Position::new(0, 17));
+        finish(&mut grid);
+        parser.advance(&mut grid, b"\rreplaced 99% text");
+        let selected = Some("progress 10% done");
+        assert_eq!(grid.get_selected_text().as_deref(), selected, "{index}");
+        // An interrupted gesture finalizes what may be finished already.
+        grid.finalize_mouse_selection();
+        assert_eq!(grid.get_selected_text().as_deref(), selected, "{index}");
+
+        let mut replacement = create_grid_with_content("");
+        replacement
+            .restore_migration_state(grid.migration_state().unwrap())
+            .unwrap();
+        assert_eq!(replacement.get_selected_text().as_deref(), selected);
+
+        // Elsewhere, so that it does not count as another click of the same series.
+        grid.start_selection(&Position::new(0, 9));
+        grid.update_selection(&Position::new(0, 12));
+        assert_eq!(
+            grid.get_selected_text().as_deref(),
+            Some("99%"),
+            "a new selection takes the new text"
+        );
+        grid.end_selection(&Position::new(0, 12));
+        grid.reset_selection();
+        assert_eq!(grid.get_selected_text(), None);
+    }
+}
+
+#[test]
 fn keyboard_selection_scrolls_past_both_viewport_boundaries() {
     let mut grid = create_grid_with_scrollback();
     let lines_above = grid.lines_above.len();

@@ -728,7 +728,8 @@ context_menu {
 // A command to run (will be wrapped with sh -c and provided the RESURRECT_COMMAND env variable)
 // after Yinz attempts to discover a command inside a pane when resurrecting sessions, the STDOUT
 // of this command will be used instead of the discovered RESURRECT_COMMAND
-// if it fails or runs for more than two seconds, the discovered command is kept
+// if it fails, the discovered command is kept. Each save gives it two seconds for all panes
+// together and keeps the discovered commands of the rest
 // can be useful for removing wrappers around commands
 // Note: be sure to escape backslashes and similar characters properly
 //

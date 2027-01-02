@@ -610,7 +610,6 @@ impl ServerEnvironment for FakeServerOsApi {
     fn get_foreground_cmds(
         &self,
         panes: &[(TerminalId, ProcessId)],
-        _post_hook: &Option<String>,
     ) -> HashMap<TerminalId, Vec<String>> {
         let foreground_commands = self.shared_ptys.foreground_commands();
         panes

@@ -539,9 +539,20 @@ pub trait ServerEnvironment: Send + Sync {
     fn get_foreground_cmds(
         &self,
         _panes: &[(TerminalId, ProcessId)],
-        _post_hook: &Option<String>,
     ) -> HashMap<TerminalId, Vec<String>> {
         HashMap::new()
+    }
+    /// Replace each command with what the user's shell command `hook` prints for it. A command
+    /// stays as it is if the hook fails for it or has not finished at `deadline`.
+    ///
+    /// Waits for the hook, so this is not for a thread that panes wait for.
+    fn filter_saved_commands(
+        &self,
+        commands: HashMap<TerminalId, Vec<String>>,
+        _hook: &str,
+        _deadline: std::time::Instant,
+    ) -> HashMap<TerminalId, Vec<String>> {
+        commands
     }
     /// Writes the given buffer to a string
     fn write_to_file(&mut self, buf: String, file: Option<String>) -> Result<()>;

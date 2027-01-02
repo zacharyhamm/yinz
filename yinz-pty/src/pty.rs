@@ -23,6 +23,7 @@ use yinz_types::internal_ids::{ProcessId, TabId, TerminalId};
 use yinz_types::pane_id::PaneId;
 use yinz_types::pane_size::TerminalSize;
 
+mod layout_saves;
 mod layouts;
 mod metadata;
 mod migration;
@@ -563,13 +564,11 @@ pub struct Pty {
         yinz_types::session_migration::SessionMigrationSnapshot,
     )>,
     default_editor: Option<PathBuf>,
-    /// Filters the commands a saved layout records. It runs a shell per pane on this thread, so
-    /// lookups of what is running now leave it out.
+    /// Filters the commands a saved layout records.
     post_command_discovery_hook: Option<String>,
     plugin_cwds: HashMap<PluginId, PathBuf>, // plugin_id -> cwd
-    /// Once a layout has been reported, a session gone clean again still has to replace it:
-    /// otherwise periodic checkpoints keep rewriting the panes and agents it used to have.
-    layout_reported: bool,
+    /// Delivers layout dumps and saves. Started by the first of them.
+    layout_worker: Option<layout_saves::LayoutWorker>,
     process_serial: u64,
     replaced: std::collections::HashSet<TerminalId>,
     terminal_cwds: HashMap<TerminalId, PathBuf>, // terminal_id -> cwd
@@ -689,7 +688,7 @@ impl Pty {
             terminal_launch_commands: HashMap::new(),
             post_command_discovery_hook,
             plugin_cwds: HashMap::new(),
-            layout_reported: false,
+            layout_worker: None,
             process_serial: 0,
             replaced: Default::default(),
             terminal_cwds: HashMap::new(),
@@ -2174,6 +2173,10 @@ impl Drop for Pty {
         // Editors whose process this session no longer tracks still leave no dump behind.
         for path in std::mem::take(&mut self.scrollback_dumps).into_values() {
             remove_dump(&self.bus.senders, &path).non_fatal();
+        }
+        // The layout the session ends with may still be on its way to the disk.
+        if let Some(worker) = self.layout_worker.take() {
+            worker.finish();
         }
     }
 }

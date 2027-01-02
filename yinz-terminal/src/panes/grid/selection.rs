@@ -72,6 +72,7 @@ fn lines_in<'a>(rows: impl Iterator<Item = &'a Row>) -> usize {
 impl Grid {
     pub fn start_selection(&mut self, start: &Position) {
         let old_selection = self.selection;
+        self.finished_selection_text = None;
         // a mouse selection takes over from a keyboard one, cursor included
         self.text_selection_active = false;
         self.click.record_click(*start);
@@ -115,6 +116,7 @@ impl Grid {
     pub fn start_text_selection(&mut self, start: Position) {
         let old_selection = self.selection;
         self.copied_text_selection = None;
+        self.finished_selection_text = None;
         self.text_selection_active = true;
         self.selection.start(start);
         self.update_selected_lines(&old_selection, &self.selection.clone());
@@ -163,6 +165,7 @@ impl Grid {
         self.text_selection_active = false;
         if let Some(copied_text_selection) = self.copied_text_selection.take() {
             self.selection = copied_text_selection;
+            self.keep_selected_text();
         } else if self.selection.is_active() {
             self.reset_selection();
             return;
@@ -173,6 +176,7 @@ impl Grid {
     pub fn update_selection(&mut self, to: &Position) {
         let old_selection = self.selection;
         if &old_selection.end != to {
+            self.finished_selection_text = None;
             if self.click.is_double_click() {
                 let Some((word_start_position, word_end_position)) = self.word_around_position(to)
                 else {
@@ -214,6 +218,7 @@ impl Grid {
             // double/triple click - it will mean we won't mark until the end of the word/line)
             self.selection.finalize();
         }
+        self.keep_selected_text();
         self.mark_for_rerender();
     }
 
@@ -222,9 +227,17 @@ impl Grid {
     /// its text instead of stretching from its start to a fixed row. A keyboard selection is
     /// not a mouse gesture and keeps going.
     pub fn finalize_mouse_selection(&mut self) {
-        if !self.text_selection_active {
+        if !self.text_selection_active && self.selection.is_active() {
             self.selection.finalize();
+            self.keep_selected_text();
         }
+    }
+
+    /// Keep the text of a selection that is finished. The program can write over its cells
+    /// before it is copied.
+    fn keep_selected_text(&mut self) {
+        self.finished_selection_text = None;
+        self.finished_selection_text = self.get_selected_text();
     }
 
     /// Every key sent to the pane comes through here, so with nothing selected this must not ask
@@ -233,17 +246,22 @@ impl Grid {
         let old_selection = self.selection;
         let was_selecting = std::mem::take(&mut self.text_selection_active);
         self.selection.reset();
+        self.finished_selection_text = None;
         if old_selection.is_empty() && !old_selection.is_active() && !was_selecting {
             return;
         }
         self.update_selected_lines(&old_selection, &self.selection.clone());
         self.mark_for_rerender();
     }
+    /// The text that was selected, whatever its cells show now. A selection that is still being
+    /// made has the text that is in its cells.
     pub fn get_selected_text(&self) -> Option<String> {
         if self.selection.is_empty() {
             return None;
         }
-        self.text_for_selection(&self.selection)
+        self.finished_selection_text
+            .clone()
+            .or_else(|| self.text_for_selection(&self.selection))
     }
     /// The text between two positions, resolved the way a selection is (scrollback included).
     pub fn text_in_range(&self, start: Position, end: Position) -> Option<String> {
@@ -680,6 +698,7 @@ impl Grid {
         self.selection
             .set_start_and_end_positions(start_position, end_position);
         self.selection.finalize();
+        self.keep_selected_text();
         let current_selection = self.selection;
         self.update_selected_lines(&old_selection, &current_selection);
         self.mark_for_rerender();

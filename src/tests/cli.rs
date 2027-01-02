@@ -6,7 +6,7 @@ const CLI_PARSE_STACK_SIZE: usize = 32 * 1024 * 1024;
 /// clap's derived builder for `CliArgs` needs megabytes of stack in a debug build (the
 /// derive expands the huge `CliAction` enum into one unoptimized function), close to
 /// libtest's 2MiB per-test threads. Parse on a thread with room.
-fn try_parse_cli<I, S>(args: I) -> Result<CliArgs, clap::Error>
+pub(crate) fn try_parse_cli<I, S>(args: I) -> Result<CliArgs, clap::Error>
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,

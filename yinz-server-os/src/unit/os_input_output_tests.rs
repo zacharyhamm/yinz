@@ -49,7 +49,7 @@ fn command_discovery_hook_receives_current_session_identity() {
         "original command",
         "printf '%s|%s|%s' \"$YINZ\" \"$YINZ_SESSION_NAME\" \"$RESURRECT_COMMAND\"",
         &"renamed-session".into(),
-        AMPLE_TIMEOUT,
+        Instant::now() + AMPLE_TIMEOUT,
     )
     .unwrap();
     assert_eq!(
@@ -69,7 +69,7 @@ fn command_discovery_hook_keeps_the_arguments_of_a_command_it_leaves_alone() {
             command.to_vec(),
             &mut hook,
             &"session".into(),
-            AMPLE_TIMEOUT,
+            Instant::now() + AMPLE_TIMEOUT,
         );
         assert_eq!(hook, Some(script), "the hook still filters the next pane");
         filtered
@@ -102,7 +102,7 @@ fn a_command_discovery_hook_that_hangs_is_killed_with_its_children_and_not_run_a
         command.clone(),
         &mut hook,
         &"session".into(),
-        Duration::from_secs(1),
+        Instant::now() + Duration::from_secs(1),
     );
 
     assert_eq!(filtered, command);
@@ -114,6 +114,34 @@ fn a_command_discovery_hook_that_hangs_is_killed_with_its_children_and_not_run_a
         .recv_timeout(yinz_test_support::default_timeout())
         .expect("the hook or its child is still running")
         .unwrap();
+}
+
+/// One save has one limit, however many panes there are.
+#[test]
+fn the_command_discovery_hook_does_not_start_for_the_panes_left_at_the_deadline() {
+    let server = make_server();
+    let folder = tempfile::tempdir().unwrap();
+    let started = folder.path().join("started");
+    let hook = format!("echo run >> '{}'; echo filtered", started.display());
+    let commands: HashMap<_, _> = (1..=3)
+        .map(|id| {
+            let command = vec!["run".to_owned(), format!("pane {id}")];
+            (TerminalId::new(id), command)
+        })
+        .collect();
+
+    let unfiltered = server.filter_saved_commands(commands.clone(), &hook, Instant::now());
+    assert_eq!(unfiltered, commands);
+    assert!(!started.exists());
+
+    let deadline = Instant::now() + AMPLE_TIMEOUT;
+    let filtered = server.filter_saved_commands(commands.clone(), &hook, deadline);
+    assert_eq!(filtered.len(), commands.len());
+    assert!(filtered.values().all(|command| command == &["filtered"]));
+    assert_eq!(
+        std::fs::read_to_string(&started).unwrap(),
+        "run\n".repeat(3)
+    );
 }
 
 fn codex_command(with_env: bool) -> RunCommand {

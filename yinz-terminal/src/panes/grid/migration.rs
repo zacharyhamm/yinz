@@ -67,6 +67,8 @@ struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deferred_detection: Option<yinz_types::agent::theme::DetectedAgentTheme>,
     copied_text_selection: Option<Selection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    finished_selection_text: Option<String>,
     text_selection_active: bool,
     title: Option<String>,
     is_scrolled: bool,
@@ -593,6 +595,7 @@ impl Grid {
             detected_theme_interval: self.agent_theme.detected_interval.clone(),
             deferred_detection: self.agent_theme.deferred_detection.clone(),
             copied_text_selection: self.copied_text_selection,
+            finished_selection_text: self.finished_selection_text.clone(),
             text_selection_active: self.text_selection_active,
             title: self.title.clone(),
             is_scrolled: self.is_scrolled,
@@ -815,6 +818,7 @@ impl Grid {
         self.agent_theme.detected_interval = state.detected_theme_interval;
         self.agent_theme.deferred_detection = state.deferred_detection;
         self.copied_text_selection = state.copied_text_selection;
+        self.finished_selection_text = state.finished_selection_text;
         self.text_selection_active = state.text_selection_active;
         self.program_status = program_status;
         self.applicable_program_status = applicable_program_status;

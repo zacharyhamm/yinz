@@ -1,5 +1,6 @@
 //! Pane process, working-directory and remote-host metadata.
 
+use super::layout_saves::LayoutProcesses;
 use super::Pty;
 use crate::plugins::{LoadPluginRequest, PluginInstruction};
 use crate::route::NotificationEnd;
@@ -8,7 +9,6 @@ use crate::session_layout_metadata::SessionLayoutMetadata;
 use crate::ClientId;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use yinz_bus::pty::get_default_shell;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{
     Event, GetPaneCwdResponse, GetPaneGitProbeResponse, GetPanePidResponse,
@@ -130,50 +130,45 @@ impl Pty {
         }
     }
 
+    /// Fill in what the panes of a layout run now. The saved-command hook has no say in that: it
+    /// only filters what is saved, in [`Pty::deliver_layout`].
     pub(crate) fn populate_session_layout_metadata(
         &mut self,
         session_layout_metadata: &mut SessionLayoutMetadata,
     ) {
-        let terminal_ids = session_layout_metadata.all_terminal_ids();
-        let mut terminal_ids_to_commands: HashMap<TerminalId, Vec<String>> = HashMap::new();
-        let mut terminal_ids_to_cwds: HashMap<TerminalId, PathBuf> = HashMap::new();
+        self.layout_processes(session_layout_metadata)
+            .fill(session_layout_metadata);
+    }
 
-        let pids: Vec<_> = terminal_ids
-            .iter()
-            .filter_map(|id| self.id_to_child_pid.get(id))
-            .copied()
+    pub(super) fn layout_processes(
+        &mut self,
+        session_layout_metadata: &SessionLayoutMetadata,
+    ) -> LayoutProcesses {
+        let panes: Vec<(TerminalId, ProcessId)> = session_layout_metadata
+            .all_terminal_ids()
+            .into_iter()
+            .filter_map(|id| self.id_to_child_pid.get(&id).map(|pid| (id, *pid)))
             .collect();
-        let (pids_to_cwds, pids_to_cmds) = self.process_metadata(pids);
-        let panes: Vec<(TerminalId, ProcessId)> = terminal_ids
-            .iter()
-            .filter_map(|id| self.id_to_child_pid.get(id).map(|pid| (*id, *pid)))
-            .collect();
-        let foreground_cmds = self
+        let (pids_to_cwds, pids_to_cmds) =
+            self.process_metadata(panes.iter().map(|(_, pid)| *pid).collect());
+        let foreground_commands = self
             .bus
             .os_input
             .as_ref()
-            .map(|os_input| os_input.get_foreground_cmds(&panes, &self.post_command_discovery_hook))
+            .map(|os_input| os_input.get_foreground_cmds(&panes))
             .unwrap_or_default();
-
-        for terminal_id in terminal_ids {
-            let process_id = self.id_to_child_pid.get(&terminal_id);
-            let cwd = process_id.and_then(|pid| pids_to_cwds.get(pid));
-            let cmd_sysinfo = process_id.and_then(|pid| pids_to_cmds.get(pid));
-            let cmd_foreground = foreground_cmds.get(&terminal_id);
-            if let Some(cmd) = cmd_foreground {
-                terminal_ids_to_commands.insert(terminal_id, cmd.clone());
-            } else if let Some(cmd) = cmd_sysinfo {
-                terminal_ids_to_commands.insert(terminal_id, cmd.clone());
-            }
-            if let Some(cwd) = cwd {
-                terminal_ids_to_cwds.insert(terminal_id, cwd.clone());
-            }
+        LayoutProcesses {
+            commands: panes
+                .iter()
+                .filter_map(|(id, pid)| Some((*id, pids_to_cmds.get(pid)?.clone())))
+                .collect(),
+            foreground_commands,
+            cwds: panes
+                .iter()
+                .filter_map(|(id, pid)| Some((*id, pids_to_cwds.get(pid)?.clone())))
+                .collect(),
+            default_editor: self.default_editor.clone(),
         }
-        session_layout_metadata.update_default_shell(get_default_shell());
-        session_layout_metadata.update_terminal_commands(terminal_ids_to_commands);
-        session_layout_metadata.update_terminal_cwds(terminal_ids_to_cwds);
-        session_layout_metadata.update_default_editor(&self.default_editor);
-        session_layout_metadata.detect_editor_panes();
     }
 
     fn focused_plugin_launch_cwd(&self, client_id: ClientId) -> Option<PathBuf> {
@@ -600,7 +595,7 @@ impl Pty {
             .bus
             .os_input
             .as_ref()
-            .map(|os_input| os_input.get_foreground_cmds(&panes, &None))
+            .map(|os_input| os_input.get_foreground_cmds(&panes))
             .unwrap_or_default();
 
         // The same three facts for a remote pane, from the broker's report
@@ -755,7 +750,7 @@ impl Pty {
                     if let Some(os_input) = self.bus.os_input.as_ref() {
                         // First, try to get the foreground command (e.g., nvim running in bash)
                         let foreground_cmds =
-                            os_input.get_foreground_cmds(&[(terminal_id, child_pid)], &None);
+                            os_input.get_foreground_cmds(&[(terminal_id, child_pid)]);
                         let cmd_foreground = foreground_cmds.get(&terminal_id);
 
                         // If no foreground command, fall back to the shell itself
@@ -886,7 +881,7 @@ impl Pty {
             return metadata;
         }
 
-        let foreground_cmds = os_input.get_foreground_cmds(&local, &None);
+        let foreground_cmds = os_input.get_foreground_cmds(&local);
         let (cwds, cmds) = self.process_metadata(local.iter().map(|(_, pid)| *pid).collect());
         for (terminal_id, child_pid) in local {
             let running_command = self.local_running_command(

@@ -1083,3 +1083,42 @@ fn a_project_uninstall_keeps_the_script_another_project_uses() {
     assert!(!second.script.exists());
     std::fs::remove_dir_all(temp).unwrap();
 }
+
+/// Project operations default to Claude, so the commands to run in a project have to name the agent.
+#[test]
+fn the_advice_after_a_user_uninstall_is_for_the_same_agent() {
+    use yinz_cli::args::{Command, Hooks};
+
+    for agent in [HookAgent::Claude, HookAgent::Agy] {
+        let advice = project_recovery_advice(agent);
+        assert!(advice.starts_with(agent_name(agent)), "{advice}");
+        let commands: Vec<_> = advice
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(|command| {
+                let parsed = crate::tests::cli::try_parse_cli(command.split(' ')).unwrap();
+                let Some(Command::Hooks(hooks)) = parsed.command else {
+                    panic!("{command}")
+                };
+                hooks
+            })
+            .collect();
+        let [Hooks::Install {
+            agent: installed,
+            project: true,
+            ..
+        }, Hooks::Uninstall {
+            agent: uninstalled,
+            project: true,
+            ..
+        }] = commands.as_slice()
+        else {
+            panic!("{commands:?}")
+        };
+        for named in [installed, uninstalled] {
+            let named = HookAgent::from_str(named.as_deref().unwrap(), false).unwrap();
+            assert_eq!(selected_agents(Some(named), true).unwrap(), [agent]);
+        }
+    }
+}

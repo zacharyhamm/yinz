@@ -35,8 +35,10 @@ const TERMINAL_41: yinz_types::internal_ids::TerminalId =
     yinz_types::internal_ids::TerminalId::new(41);
 
 use super::*;
+use crate::background_jobs::BackgroundJob;
 use crate::os_input_output::{RemoteGitProbe, RemoteStatus};
 use crate::plugins::PluginInstruction;
+use crate::session_layout_metadata::SessionLayoutMetadata;
 use crate::thread_bus::Bus;
 use interprocess::local_socket::Stream as LocalSocketStream;
 use std::collections::HashMap;
@@ -66,14 +68,21 @@ type PluginReceiver = channels::Receiver<(PluginInstruction, ErrorContext)>;
 /// The screen thread's end of the bus a test pty sends on.
 type ScreenReceiver = channels::Receiver<(ScreenInstruction, ErrorContext)>;
 
+struct HookGate {
+    entered: channels::Sender<()>,
+    release: channels::Receiver<()>,
+}
+
 #[derive(Clone)]
 struct MockOsApi {
     cwds: Arc<Mutex<HashMap<ProcessId, PathBuf>>>,
     terminal_source_refs: Arc<Mutex<HashMap<TerminalId, TerminalSourceRef>>>,
     cmds: Arc<Mutex<HashMap<ProcessId, Vec<String>>>>,
     cmds_by_ppid: Arc<Mutex<HashMap<String, Vec<String>>>>,
-    /// The saved-command filter each foreground lookup was given, in order.
-    foreground_hooks: Arc<Mutex<Vec<Option<String>>>>,
+    /// The saved-command filters that were run, in order.
+    saved_command_hooks: Arc<Mutex<Vec<String>>>,
+    /// Makes each run of the filter announce itself, then wait for its turn.
+    saved_command_gate: Arc<Mutex<Option<HookGate>>>,
     /// Every pid-addressed signal, recorded so a test can assert one was never
     /// sent. This is the whole point for remote panes: the failure being guarded
     /// against is a signal that *is* delivered, to the wrong process.
@@ -155,7 +164,8 @@ impl MockOsApi {
             supervisor_exits: Default::default(),
             cmds: Arc::new(Mutex::new(HashMap::new())),
             cmds_by_ppid: Arc::new(Mutex::new(HashMap::new())),
-            foreground_hooks: Default::default(),
+            saved_command_hooks: Default::default(),
+            saved_command_gate: Default::default(),
             local_signals: Arc::new(Mutex::new(Vec::new())),
             remote_panes: Arc::new(Mutex::new(std::collections::HashSet::new())),
             remote_signals: Arc::new(Mutex::new(Vec::new())),
@@ -692,12 +702,7 @@ impl ServerEnvironment for MockOsApi {
     fn get_foreground_cmds(
         &self,
         panes: &[(TerminalId, ProcessId)],
-        post_hook: &Option<String>,
     ) -> HashMap<TerminalId, Vec<String>> {
-        self.foreground_hooks
-            .lock()
-            .unwrap()
-            .push(post_hook.clone());
         let cmds_by_ppid = self.cmds_by_ppid.lock().unwrap();
         panes
             .iter()
@@ -706,6 +711,24 @@ impl ServerEnvironment for MockOsApi {
                     .get(&shell_pid.to_string())
                     .map(|cmd| (*terminal_id, cmd.clone()))
             })
+            .collect()
+    }
+    fn filter_saved_commands(
+        &self,
+        commands: HashMap<TerminalId, Vec<String>>,
+        hook: &str,
+        _: Instant,
+    ) -> HashMap<TerminalId, Vec<String>> {
+        self.saved_command_hooks.lock().unwrap().push(hook.into());
+        if let Some(gate) = &*self.saved_command_gate.lock().unwrap() {
+            gate.entered.send(()).unwrap();
+            gate.release
+                .recv_timeout(yinz_test_support::default_timeout())
+                .unwrap();
+        }
+        commands
+            .into_keys()
+            .map(|id| (id, vec!["filtered".into(), hook.into()]))
             .collect()
     }
     fn write_to_file(&mut self, _: String, _: Option<String>) -> anyhow::Result<()> {
@@ -945,30 +968,245 @@ fn saved_panes_prefer_the_foreground_command_and_keep_the_child_directory() {
     }
 }
 
-/// The hook is a shell per pane on the pty thread, and what it prints is the command to save, not
-/// the one that is running.
+/// A pty thread with one pane, which runs `cargo build` in the foreground of a shell, and the far
+/// ends of its bus.
+struct LayoutSession {
+    mock: MockOsApi,
+    to_pty: SenderWithContext<PtyInstruction>,
+    thread: std::thread::JoinHandle<()>,
+    server: channels::Receiver<(ServerInstruction, ErrorContext)>,
+    plugins: PluginReceiver,
+    background: channels::Receiver<(BackgroundJob, ErrorContext)>,
+    cache: tempfile::TempDir,
+}
+
+impl LayoutSession {
+    const PANE: TerminalId = TerminalId::new(1);
+
+    fn start(hook: &str) -> Self {
+        let mock = MockOsApi::new();
+        let pid = ProcessId::new(100);
+        mock.set_cmd(pid, vec!["/bin/zsh".into()]);
+        mock.set_cwd(pid, "/project".into());
+        mock.set_foreground_cmd(pid, vec!["cargo".into(), "build".into()]);
+        let cache = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+        let (mut pty, plugins) = make_pty_with_plugin_receiver(mock.clone());
+        set_active_terminal(&mut pty, Self::PANE, pid);
+        pty.reconfigure(None, Some(hook.into()));
+        let (to_pty, pty_rx) = channels::unbounded();
+        let (to_server, server) = channels::unbounded();
+        let (to_background, background) = channels::unbounded();
+        let os_input = pty.bus.os_input.take();
+        let mut bus = Bus::new(vec![pty_rx], None, None, None, None, None, None, os_input);
+        bus.senders = pty.bus.senders.clone();
+        bus.senders.to_server = Some(SenderWithContext::new(to_server));
+        bus.senders.to_background_jobs = Some(SenderWithContext::new(to_background));
+        bus.senders.session_checkpoint = Arc::new(
+            yinz_bus::background_jobs::SessionCheckpointWriter::new(cache.path().into()),
+        );
+        pty.bus = bus;
+        Self {
+            mock,
+            to_pty: SenderWithContext::new(to_pty),
+            thread: std::thread::spawn(move || pty_thread_main(pty, Box::default()).unwrap()),
+            server,
+            plugins,
+            background,
+            cache,
+        }
+    }
+
+    /// Hold up every run of the hook. Returns what announces a run and what ends one.
+    fn gate_the_hook(&self) -> (channels::Receiver<()>, channels::Sender<()>) {
+        let (entered, started) = channels::unbounded();
+        let (finish, release) = channels::unbounded();
+        *self.mock.saved_command_gate.lock().unwrap() = Some(HookGate { entered, release });
+        (started, finish)
+    }
+
+    fn layout(client: Option<ClientId>) -> SessionLayoutMetadata {
+        let pane = yinz_bus::session_layout_metadata::PaneLayoutMetadata::new(
+            PaneId::Terminal(Self::PANE),
+            Default::default(),
+            false,
+            None,
+            None,
+            true,
+            None,
+            client.into_iter().collect(),
+            None,
+            None,
+        );
+        let mut layout = SessionLayoutMetadata::default();
+        layout.add_tab("work".into(), true, true, false, vec![pane], vec![]);
+        layout
+    }
+
+    fn send(&self, instruction: PtyInstruction) {
+        self.to_pty.send(instruction).unwrap();
+    }
+
+    fn save(&self, ending: bool) {
+        self.send(PtyInstruction::SaveSessionToDisk {
+            session_name: SessionName::new("saved"),
+            session_info: Default::default(),
+            session_layout_metadata: Self::layout(None),
+            ending,
+            completion_tx: None,
+        });
+    }
+
+    fn use_hook(&self, hook: &str) {
+        self.send(PtyInstruction::Reconfigure {
+            client_id: CLIENT_1,
+            default_editor: None,
+            post_command_discovery_hook: Some(hook.into()),
+        });
+    }
+
+    fn logged(&self) -> String {
+        match receive(&self.server) {
+            ServerInstruction::Log(lines, ..) => lines.join("\n"),
+            _ => panic!("expected a log"),
+        }
+    }
+
+    fn reported_layout(&self) -> String {
+        layout_of(
+            self.background
+                .recv_timeout(yinz_test_support::default_timeout())
+                .expect("the layout is reported"),
+        )
+    }
+}
+
+fn layout_of((job, _): (BackgroundJob, ErrorContext)) -> String {
+    match job {
+        BackgroundJob::ReportLayoutInfo((layout, _)) => layout,
+        job => panic!("expected a layout, got {job:?}"),
+    }
+}
+
+fn receive<T>(receiver: &channels::Receiver<(T, ErrorContext)>) -> T {
+    let received = receiver.recv_timeout(yinz_test_support::default_timeout());
+    received.expect("the pty thread delivers it").0
+}
+
+/// What the hook prints is the command to save, not the one that is running.
 #[test]
-fn only_a_saved_layout_runs_the_command_discovery_hook() {
-    let mock = MockOsApi::new();
-    let pid = ProcessId::new(100);
-    let pane = PaneId::Terminal(TerminalId::new(1));
-    mock.set_cmd(pid, vec!["/bin/zsh".into()]);
-    mock.set_foreground_cmd(pid, vec!["cargo".into(), "build".into()]);
-    let (mut pty, _rx) = make_pty_with_plugin_receiver(mock.clone());
-    set_active_terminal(&mut pty, TerminalId::new(1), pid);
-    let hook = Some("echo filtered".to_owned());
-    pty.reconfigure(None, hook.clone());
-    let hooks_given = || std::mem::take(&mut *mock.foreground_hooks.lock().unwrap());
+fn only_layout_dumps_and_saves_run_the_saved_command_hook() {
+    let session = LayoutSession::start("hook");
+    let pane = PaneId::Terminal(LayoutSession::PANE);
+    let hooks_run = || std::mem::take(&mut *session.mock.saved_command_hooks.lock().unwrap());
 
-    pty.update_and_report_cwds();
-    assert_eq!(hooks_given(), [None], "the periodic sweep");
-    pty.get_pane_running_command(pane);
-    assert_eq!(hooks_given(), [None], "one pane's running command");
-    pty.get_panes_metadata(&[pane]);
-    assert_eq!(hooks_given(), [None], "the pane listing");
+    session.send(PtyInstruction::UpdateAndReportCwds);
+    let (response_channel, running) = channels::bounded(1);
+    session.send(PtyInstruction::GetPaneRunningCommand {
+        pane_id: pane,
+        response_channel,
+    });
+    running
+        .recv_timeout(yinz_test_support::default_timeout())
+        .unwrap();
+    session.send(PtyInstruction::ListClientsMetadata(
+        LayoutSession::layout(Some(CLIENT_1)),
+        CLIENT_1,
+        None,
+    ));
+    let clients = session.logged();
+    assert!(clients.contains("cargo build"), "{clients}");
+    session.send(PtyInstruction::ListClientsToPlugin(
+        LayoutSession::layout(Some(CLIENT_1)),
+        PluginId::new(1),
+        CLIENT_1,
+        None,
+    ));
+    loop {
+        if let PluginInstruction::ListClientsToPlugin(layout, ..) = receive(&session.plugins) {
+            let clients = layout.list_clients_metadata();
+            assert!(clients.contains("cargo build"), "{clients}");
+            break;
+        }
+    }
+    assert_eq!(hooks_run(), [""; 0], "what is running now");
 
-    pty.populate_session_layout_metadata(&mut Default::default());
-    assert_eq!(hooks_given(), [hook], "the saved layout");
+    session.send(PtyInstruction::DumpLayout(
+        LayoutSession::layout(None),
+        CLIENT_1,
+        None,
+    ));
+    let dumped = session.logged();
+    assert!(dumped.contains("filtered"), "{dumped}");
+    let (response_channel, _response) = channels::bounded(1);
+    session.send(PtyInstruction::DumpLayoutToPlugin {
+        session_layout_metadata: LayoutSession::layout(Some(CLIENT_1)),
+        plugin_id: PluginId::new(1),
+        response_channel,
+        trace: Default::default(),
+    });
+    loop {
+        if let PluginInstruction::DumpLayoutToPlugin {
+            session_layout_metadata,
+            ..
+        } = receive(&session.plugins)
+        {
+            let dumped = session_layout_metadata.list_clients_metadata();
+            assert!(dumped.contains("filtered"), "{dumped}");
+            break;
+        }
+    }
+    session.send(PtyInstruction::LogLayoutToHd(LayoutSession::layout(None)));
+    assert!(session.reported_layout().contains("filtered"));
+    session.save(false);
+    assert!(session.reported_layout().contains("filtered"));
+    assert_eq!(hooks_run(), ["hook"; 4], "each dump and save");
+    session.send(PtyInstruction::Exit);
+    session.thread.join().unwrap();
+}
+
+/// A slow hook holds up the saves behind it and nothing else. They keep their order, and the one
+/// a session ends with is on disk before the pty thread is gone.
+#[test]
+fn a_slow_saved_command_hook_leaves_the_pty_thread_free_and_keeps_the_order_of_saves() {
+    let session = LayoutSession::start("first");
+    let (hook_started, finish_hook) = session.gate_the_hook();
+    let wait_for_hook = || {
+        hook_started
+            .recv_timeout(yinz_test_support::default_timeout())
+            .expect("the hook runs")
+    };
+
+    session.send(PtyInstruction::LogLayoutToHd(LayoutSession::layout(None)));
+    wait_for_hook();
+    let (response_channel, cwd) = channels::bounded(1);
+    session.send(PtyInstruction::GetPaneCwd {
+        pane_id: PaneId::Terminal(LayoutSession::PANE),
+        response_channel,
+    });
+    let cwd = cwd
+        .recv_timeout(yinz_test_support::default_timeout())
+        .expect("the pty thread answers while the hook runs");
+    assert!(matches!(cwd, GetPaneCwdResponse::Ok(cwd) if cwd == Path::new("/project")));
+
+    session.use_hook("second");
+    session.save(false);
+    session.use_hook("last");
+    session.save(true);
+    session.send(PtyInstruction::Exit);
+    assert!(session.background.try_recv().is_err());
+    for _ in 0..3 {
+        finish_hook.send(()).unwrap();
+    }
+    session.thread.join().unwrap();
+    let reported: Vec<_> = session.background.try_iter().map(layout_of).collect();
+    assert_eq!(reported.len(), 3);
+    for (hook, layout) in ["first", "second", "last"].iter().zip(&reported) {
+        assert!(layout.contains(hook), "{hook}: {layout}");
+    }
+    let saved = session.cache.path().join("saved");
+    let saved = yinz_runtime::session_checkpoint::SessionCheckpoint::read(&saved).unwrap();
+    let saved = std::fs::read_to_string(saved.layout_path()).unwrap();
+    assert_eq!(saved, reported[2]);
 }
 
 #[test]

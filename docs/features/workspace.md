@@ -171,7 +171,8 @@ the shared scrollback.
   triple-click for a logical line or a shell-marked command and its output.
   Releasing the button copies and clears the selection by default.
   For manual copying, set `copy_on_select false` and use **Copy** in the
-  menu or bind the `Copy` action.
+  menu or bind the `Copy` action. You get the text you selected, even if the
+  program has drawn something else there since.
 - **Keyboard.** Press `Ctrl+p`, `v`. Extend the selection with arrows or
   `h`, `j`, `k`, `l`. Use `o` to adjust the other end, `Enter` to copy or
   `Ctrl+c` to cancel.

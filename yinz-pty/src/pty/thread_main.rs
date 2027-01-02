@@ -1,9 +1,9 @@
 //! PTY instruction dispatch.
 
+use super::layout_saves::LayoutRecipient;
 use super::layouts::PendingLayoutOverride;
 use super::warp::{release_pane_for_warp, release_tab_with_held_for_warp, strand_pane_after_warp};
 use super::{PanePlacement, PendingPaneSpawn, Pty};
-use crate::background_jobs::BackgroundJob;
 use crate::os_input_output::ReleasedPane;
 use crate::plugins::PluginInstruction;
 use crate::screen::{ScreenInstruction, TabTarget};
@@ -14,7 +14,6 @@ use yinz_bus::pty::{
 };
 use yinz_bus::warp::ReleasedPaneForWarp;
 use yinz_runtime::errors::prelude::*;
-use yinz_session::session_serialization;
 use yinz_types::diagnostics::ContextType;
 use yinz_types::input::command::RunCommand;
 use yinz_types::input::layout::Layout;
@@ -485,33 +484,12 @@ impl Pty {
                 };
                 self.request_rerun(pane_id, run_command, completion_tx)?;
             },
-            PtyInstruction::DumpLayout(mut session_layout_metadata, client_id, completion_tx) => {
-                let err_context = || "Failed to dump layout".to_string();
-                self.populate_session_layout_metadata(&mut session_layout_metadata);
-                match session_serialization::serialize_session_layout(
-                    session_layout_metadata.into(),
-                ) {
-                    Ok((kdl_layout, _pane_contents)) => {
-                        self.bus
-                            .senders
-                            .send_to_server(ServerInstruction::Log(
-                                vec![kdl_layout],
-                                client_id,
-                                completion_tx,
-                            ))
-                            .with_context(err_context)?;
-                    },
-                    Err(e) => {
-                        self.bus
-                            .senders
-                            .send_to_server(ServerInstruction::Log(
-                                vec![e.to_owned()],
-                                client_id,
-                                completion_tx,
-                            ))
-                            .with_context(err_context)?;
-                    },
-                }
+            PtyInstruction::DumpLayout(session_layout_metadata, client_id, completion_tx) => {
+                self.deliver_layout(
+                    session_layout_metadata,
+                    LayoutRecipient::Client(client_id, completion_tx),
+                )
+                .context("Failed to dump layout")?;
             },
             PtyInstruction::ListClientsMetadata(
                 mut session_layout_metadata,
@@ -530,24 +508,21 @@ impl Pty {
                     .with_context(err_context)?;
             },
             PtyInstruction::DumpLayoutToPlugin {
-                mut session_layout_metadata,
+                session_layout_metadata,
                 plugin_id,
                 response_channel,
                 trace,
             } => {
                 trace.mark("pty metadata");
-                let err_context = || "Failed to dump layout".to_string();
-                self.populate_session_layout_metadata(&mut session_layout_metadata);
-                trace.mark("plugin queued");
-                self.bus
-                    .senders
-                    .send_to_plugin(PluginInstruction::DumpLayoutToPlugin {
-                        session_layout_metadata,
+                self.deliver_layout(
+                    session_layout_metadata,
+                    LayoutRecipient::Plugin {
                         plugin_id,
                         response_channel,
                         trace,
-                    })
-                    .with_context(err_context)?;
+                    },
+                )
+                .context("Failed to dump layout")?;
             },
             PtyInstruction::ListClientsToPlugin(
                 mut session_layout_metadata,
@@ -570,94 +545,27 @@ impl Pty {
             PtyInstruction::ReportPluginCwd(plugin_id, cwd) => {
                 self.plugin_cwds.insert(plugin_id, cwd);
             },
-            PtyInstruction::LogLayoutToHd(mut session_layout_metadata) => {
-                let err_context = || "Failed to dump layout".to_string();
-                self.populate_session_layout_metadata(&mut session_layout_metadata);
-                if session_layout_metadata.is_dirty() || self.layout_reported {
-                    match session_serialization::serialize_session_layout(
-                        session_layout_metadata.into(),
-                    ) {
-                        Ok(kdl_layout_and_pane_contents) => {
-                            self.layout_reported = true;
-                            self.bus
-                                .senders
-                                .send_to_background_jobs(BackgroundJob::ReportLayoutInfo(
-                                    kdl_layout_and_pane_contents,
-                                ))
-                                .with_context(err_context)?;
-                        },
-                        Err(e) => {
-                            log::error!("Failed to log layout to HD: {}", e);
-                        },
-                    }
-                }
+            PtyInstruction::LogLayoutToHd(session_layout_metadata) => {
+                self.deliver_layout(session_layout_metadata, LayoutRecipient::PeriodicSave)
+                    .context("Failed to dump layout")?;
             },
             PtyInstruction::SaveSessionToDisk {
                 session_name,
                 session_info,
-                mut session_layout_metadata,
+                session_layout_metadata,
                 ending,
-                mut completion_tx, // Dropped at end to signal completion
+                completion_tx,
             } => {
-                self.populate_session_layout_metadata(&mut session_layout_metadata);
-                // As for `LogLayoutToHd`: a session that was never changed is not worth restoring.
-                if ending && !session_layout_metadata.is_dirty() && !self.layout_reported {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                // The requester learns whether the checkpoint was published, or why not.
-                let report_failure = |completion: &mut Option<yinz_bus::route::NotificationEnd>,
-                                      error: String| {
-                    if let Some(completion) = completion.as_mut() {
-                        completion.set_exit_status(1);
-                        completion.set_error_message(error);
-                    }
-                };
-                match session_serialization::serialize_session_layout(
-                    session_layout_metadata.into(),
-                ) {
-                    Ok(kdl_and_files) => {
-                        self.layout_reported = true;
-                        let checkpoint = &self.bus.senders.session_checkpoint;
-                        let written = if ending {
-                            checkpoint.write_last(session_name, session_info, &kdl_and_files)
-                        } else {
-                            checkpoint.write(session_name, session_info, &kdl_and_files)
-                        };
-                        match written {
-                            Ok(()) => {
-                                if let Some(completion) = completion_tx.as_mut() {
-                                    completion.confirm();
-                                }
-                                let timestamp_millis = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_millis()
-                                    as u64;
-                                let _ = self.bus.senders.send_to_plugin(
-                                    PluginInstruction::UpdateSessionSaveTime(timestamp_millis),
-                                );
-                            },
-                            Err(error) => {
-                                report_failure(
-                                    &mut completion_tx,
-                                    format!("Failed to save session: {error:#}"),
-                                );
-                                Err::<(), _>(error).non_fatal();
-                            },
-                        }
-
-                        let _ = self.bus.senders.send_to_background_jobs(
-                            BackgroundJob::ReportLayoutInfo(kdl_and_files),
-                        );
+                self.deliver_layout(
+                    session_layout_metadata,
+                    LayoutRecipient::Save {
+                        session_name,
+                        session_info,
+                        ending,
+                        completion_tx,
                     },
-                    Err(e) => {
-                        log::error!("Failed to serialize layout: {}", e);
-                        report_failure(
-                            &mut completion_tx,
-                            format!("Failed to serialize session layout: {e}"),
-                        );
-                    },
-                };
+                )
+                .context("Failed to save session")?;
             },
             PtyInstruction::ReloadPlugin {
                 should_float,
