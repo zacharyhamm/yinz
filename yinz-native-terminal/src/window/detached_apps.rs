@@ -198,6 +198,17 @@ impl App {
         self.follows_detached_apps() && self.detached_apps.running.contains_key(&app)
     }
 
+    /// Whether the session has said that none of its tabs has a pane for this app.
+    pub(super) fn lacks_pane(&self, app: AppPaneId) -> bool {
+        let (Some(asked), Some(answer)) = (&self.detached_apps.asked, self.state.app_panes())
+        else {
+            return false;
+        };
+        asked.connection == self.connection_id
+            && answer.question == asked.number
+            && answer.apps.get(&app) == Some(&AppPanePlace::Missing)
+    }
+
     pub(super) fn follows_detached_apps(&self) -> bool {
         let followed = self.detached_apps.followed.as_ref();
         followed.is_some_and(|(connection, _)| *connection == self.connection_id)

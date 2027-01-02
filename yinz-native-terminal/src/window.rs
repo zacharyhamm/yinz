@@ -7006,11 +7006,13 @@ impl App {
         {
             return self.paste();
         }
-        if !for_app && pane_ready && self.bookmark_key(press, repeat)? {
-            if let Some(key) = physical {
-                self.overlay_consumed_keys.insert(key);
-            }
-            return Ok(());
+        let own = if for_app {
+            None
+        } else {
+            self.window_key(press)
+        };
+        if let Some(key @ WindowKey::Bookmark) = own {
+            return self.run_window_key(key, press, repeat, physical);
         }
         if pane_ready
             && let Some(now) = composes
@@ -7021,32 +7023,11 @@ impl App {
         if !for_app && pane_ready && self.text_size_key(press)? {
             return Ok(());
         }
-        let shortcut = !for_app
-            && ((press.modifiers.control_key() && press.modifiers.shift_key())
-                || press.modifiers.super_key());
-        if shortcut && let Key::Character(key) = &press.logical {
-            match key.to_lowercase().as_str() {
-                "c" if pane_ready => {
-                    if let Some(text) = self.selected_text() {
-                        self.set_clipboard(text);
-                        return Ok(());
-                    }
-                },
-                "v" => return self.paste(),
-                "+" | "=" => {
-                    self.change_scale((self.zoom * 1.1).min(4.0), self.scale)?;
-                    return Ok(());
-                },
-                "-" | "_" => {
-                    self.change_scale((self.zoom / 1.1).max(0.25), self.scale)?;
-                    return Ok(());
-                },
-                "0" | ")" => {
-                    self.change_scale(1.0, self.scale)?;
-                    return Ok(());
-                },
-                _ => {},
-            }
+        if let Some(key) = own {
+            return self.run_window_key(key, press, repeat, physical);
+        }
+        if !for_app && window_shortcut(press).is_some_and(|key| key == "v") {
+            return self.paste();
         }
         if !pane_ready {
             return Ok(());
@@ -7055,6 +7036,44 @@ impl App {
             self.clear_selection();
         }
         self.send_press(press)
+    }
+
+    /// What this key does as a shortcut that concerns only the window.
+    fn window_key(&self, press: &keyboard::Press) -> Option<WindowKey> {
+        let pane_ready = self.pane_ready();
+        if pane_ready && bookmarks::chord(press).is_some() {
+            return Some(WindowKey::Bookmark);
+        }
+        if pane_ready && self.sizes_pane_text(press) {
+            return None;
+        }
+        match window_shortcut(press)?.as_str() {
+            "c" if pane_ready => self.selected_text().map(WindowKey::Copy),
+            "+" | "=" => Some(WindowKey::Zoom((self.zoom * 1.1).min(4.0))),
+            "-" | "_" => Some(WindowKey::Zoom((self.zoom / 1.1).max(0.25))),
+            "0" | ")" => Some(WindowKey::Zoom(1.0)),
+            _ => None,
+        }
+    }
+
+    fn run_window_key(
+        &mut self,
+        key: WindowKey,
+        press: &keyboard::Press,
+        repeat: bool,
+        physical: Option<PhysicalKey>,
+    ) -> Result<()> {
+        match key {
+            WindowKey::Bookmark => {
+                self.bookmark_key(press, repeat)?;
+                if let Some(key) = physical {
+                    self.overlay_consumed_keys.insert(key);
+                }
+            },
+            WindowKey::Copy(text) => self.set_clipboard(text),
+            WindowKey::Zoom(zoom) => self.change_scale(zoom, self.scale)?,
+        }
+        Ok(())
     }
 
     /// Send what this key types, in its turn.
@@ -7187,13 +7206,17 @@ impl App {
         if !self.pane_ready() || self.record_activity(Instant::now(), true) {
             return Ok(());
         }
-        if self.input_waits() {
+        if self.paste_waits() {
             self.paste_worker.hold_paste(self.connection_id, target);
             return Ok(());
         }
         self.read_paste(target, self.paste_worker.selection)
     }
     fn read_paste(&mut self, target: ClipboardTarget, selection: u64) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.keeps_paste_from_session() {
+            return Ok(());
+        }
         let read = match self.clipboard.lock() {
             Ok(mut clipboard) => clipboard.paste(target),
             Err(_) => return Ok(()),
@@ -7456,6 +7479,8 @@ impl App {
             future(self.pane_glyphs_retry_at()),
             future(self.focus_expiry()),
             future(self.prediction_overdue_at()),
+            #[cfg(target_os = "linux")]
+            future(self.app_keys_wake()),
             future(self.tabs.deadline()),
             future(self.opening.as_ref().map(OpeningGeometry::wake_at)),
             future(self.x11_fullscreen_due()),
@@ -7747,6 +7772,23 @@ impl ApplicationHandler<u64> for App {
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.release_run();
+    }
+}
+
+/// What a shortcut does that concerns only the window, and not the session.
+enum WindowKey {
+    Bookmark,
+    Copy(String),
+    Zoom(f32),
+}
+
+/// The character of a shortcut with the modifiers of the window, in lower case.
+fn window_shortcut(press: &keyboard::Press) -> Option<String> {
+    let modifiers = press.modifiers;
+    let held = (modifiers.control_key() && modifiers.shift_key()) || modifiers.super_key();
+    match &press.logical {
+        Key::Character(key) if held => Some(key.to_lowercase()),
+        _ => None,
     }
 }
 

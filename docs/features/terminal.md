@@ -79,8 +79,9 @@ for the reason.
 See [requirements and limits](../native-terminal.md#graphical-apps-in-a-pane).
 
 A window can also show an app of its own computer in a pane of a remote
-session. The session's host does not get what you type in it. Nothing starts
-such an app yet. See
+session. The session's host does not get what you type in it. Paste with the
+app's own key there, as `Ctrl+Shift+V` pastes nothing outside Locked mode.
+Nothing starts such an app yet. See
 [how it works](../native-terminal.md#graphical-apps-of-a-window).
 
 ## Resize text

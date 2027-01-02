@@ -1096,9 +1096,13 @@ impl App {
         self.change_pane_text_size(choice)
     }
 
-    /// The server applies each key press or wheel step to the pane focused when it arrives.
-    pub(super) fn change_pane_text_size(&mut self, choice: PaneTextSize) -> Result<bool> {
-        let changeable = self.state.pane_grids.as_ref().is_some_and(|grids| {
+    /// Whether this key is for the text of the pane that has the focus.
+    pub(super) fn sizes_pane_text(&self, press: &keyboard::Press) -> bool {
+        text_size_chord(press).is_some() && self.pane_text_is_changeable()
+    }
+
+    fn pane_text_is_changeable(&self) -> bool {
+        self.state.pane_grids.as_ref().is_some_and(|grids| {
             // Popups are painted last, so a focused one is found first.
             self.state
                 .geometry()
@@ -1107,7 +1111,12 @@ impl App {
                 .rposition(|pane| pane.focused())
                 .and_then(|index| grids.panes.get(index))
                 .is_some_and(|grid| grid.changeable)
-        });
+        })
+    }
+
+    /// The server applies each key press or wheel step to the pane focused when it arrives.
+    pub(super) fn change_pane_text_size(&mut self, choice: PaneTextSize) -> Result<bool> {
+        let changeable = self.pane_text_is_changeable();
         if changeable {
             let choice = match choice {
                 PaneTextSize::Smaller if !self.steps_text_sizes() => PaneTextSize::Compact,

@@ -69,7 +69,7 @@ pub(super) struct PasteWorker {
     held: VecDeque<(u64, Held)>,
     /// What waited is sent now, and overtakes nothing.
     releasing: bool,
-    /// Whether input was discarded because [`MAX_HELD_INPUT`] was reached for this read.
+    /// Whether input was discarded because [`MAX_HELD_INPUT`] was reached in this wait.
     overflowed: bool,
 }
 
@@ -173,9 +173,45 @@ impl PasteWorker {
         self.holds() && held.any(|(_, held)| matches!(held, Held::App { .. }))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn holds_keys(&self) -> bool {
+        let mut held = self.held.iter();
+        held.any(|(_, held)| matches!(held, Held::Press(_)))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn holds_paste(&self) -> bool {
+        let mut held = self.held.iter();
+        held.any(|(_, held)| matches!(held, Held::Paste { .. }))
+    }
+
+    /// Whether this is a repeat of a key that waits.
+    #[cfg(target_os = "linux")]
+    fn repeats_what_waits(&self, connection: u64, held: &Held) -> bool {
+        let Held::Press(WaitingPress {
+            press,
+            repeat: true,
+            ..
+        }) = held
+        else {
+            return false;
+        };
+        self.held.iter().any(|(same, held)| {
+            *same == connection && matches!(held, Held::Press(waiting) if waiting.press == *press)
+        })
+    }
+
     /// Keep `held` until it is its turn. Past the bound it is dropped, with one report per
-    /// read.
+    /// wait.
     fn hold(&mut self, connection: u64, held: Held) {
+        if self.held.is_empty() {
+            self.overflowed = false;
+        }
+        // The session gets one for each answer. All of them would go on after the release.
+        #[cfg(target_os = "linux")]
+        if self.pending.is_none() && self.repeats_what_waits(connection, &held) {
+            return;
+        }
         // One motion more says nothing new, and a long wait would fill up with them.
         #[cfg(target_os = "linux")]
         if self.pending.is_none()
@@ -291,6 +327,15 @@ impl App {
         self.paste_worker.pending() || self.paste_worker.holds()
     }
 
+    /// The same for a paste, which also depends on what has the focus then.
+    pub(super) fn paste_waits(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.awaits_app_keys() {
+            return true;
+        }
+        self.input_waits()
+    }
+
     pub(super) fn hold_input(&mut self, held: Held) {
         self.paste_worker.hold(self.connection_id, held);
     }
@@ -315,6 +360,10 @@ impl App {
 
     /// Send a paste in its turn.
     pub(super) fn send_paste(&mut self, chars: String, selection: u64) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.keeps_paste_from_session() {
+            return Ok(());
+        }
         if self.paste_worker.selection == selection {
             self.clear_selection();
         }
@@ -441,8 +490,8 @@ impl App {
         Ok(())
     }
 
-    /// Whether the first input that waits can go. Only keys and clicks on apps depend on what the
-    /// session says.
+    /// Whether the first input that waits can go. Only keys, pastes and clicks on apps depend on
+    /// what the session says.
     #[cfg(target_os = "linux")]
     fn turn_of_first(&mut self) -> Result<app_keys::Turn> {
         use yinz_display::Input;
@@ -455,9 +504,35 @@ impl App {
                     ..
                 },
             )) if self.awaits_app_keys() => return Ok(app_keys::Turn::Wait),
+            Some((_, Held::Paste { .. })) if self.awaits_app_keys() => {
+                return Ok(app_keys::Turn::Wait)
+            },
             _ => return Ok(app_keys::Turn::Go),
         };
         self.turn_of(&press)
+    }
+
+    /// Take the first key that waits although it concerns only the window and need not wait.
+    #[cfg(target_os = "linux")]
+    pub(super) fn take_window_key(&mut self, now: Instant) -> Option<(WindowKey, WaitingPress)> {
+        let mut held = self.paste_worker.held.iter().enumerate();
+        let (index, key) = held.find_map(|(index, (connection, held))| {
+            let Held::Press(waiting) = held else {
+                return None;
+            };
+            if !waiting.shortcut || *connection != self.connection_id {
+                return None;
+            }
+            let key = self.window_key(&waiting.press)?;
+            self.goes_first(&key, now).then_some((index, key))
+        })?;
+        let Some((_, Held::Press(waiting))) = self.paste_worker.held.remove(index) else {
+            return None;
+        };
+        if index == 0 {
+            self.forget_answer();
+        }
+        Some((key, waiting))
     }
 
     /// What was typed for a session that is gone, or that the window has left, is for nobody.

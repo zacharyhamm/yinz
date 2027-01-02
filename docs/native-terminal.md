@@ -238,10 +238,21 @@ a session says starts an app or shows one of another session.
   the window. The session gets only those that Yinz takes, so its host never
   learns what you type in the app. While panes are synced, the other panes do
   not get it either.
+- **Paste.** Use the app's own paste key, such as `Ctrl+v`. While the app has
+  the focus, `Ctrl+Shift+V`, `Shift+Insert` and a middle click in another pane
+  paste nothing, so that the host does not get your clipboard. They still paste
+  where Yinz takes text, as in the palette or a name. In Locked mode the two
+  keys are for the app.
 - **Fast typing.** After a key or a click that can change the mode or the focus,
   the window holds what you type until the session has handled it. It then goes,
   in order, to the pane that you typed it for. If the connection is lost
-  or the window switches to another session first, it is dropped.
+  or the window switches to another session first, it is dropped. A key that you
+  hold down meanwhile repeats only once for each answer, so on a slow connection
+  it repeats slowly and stops when you release it.
+- **Silent session.** Bookmark, copy and zoom shortcuts of the window do not wait
+  after a click. Where the app could get them in Locked mode, they wait for the
+  session for up to 1.5 seconds and then work in the window. A copy waits for a
+  paste before it.
 - **Older versions.** The session's server and the app must both have the
   [app keys feature](#app-keys). If one is older, the app gets no keys. The
   session gets all of them and discards what it does not use. An app that

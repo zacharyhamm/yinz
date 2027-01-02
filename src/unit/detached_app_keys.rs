@@ -106,17 +106,14 @@ fn detached_app_gets_the_shortcuts_of_yinz_in_locked_mode_of_a_remote_session() 
 fn gets_the_shortcuts_of_the_window_in_locked_mode(place: Place) {
     let mut desk = open(place, KeySession::new("normal"));
     pane_apps::shortcuts_of_the_window_in_locked_mode(&mut desk.restart, &desk.shown);
+    // Only what was pasted in the palette and in the terminal.
     let pasted = "paste from the clipboard";
     desk.session_got(&[
-        pasted,
-        pasted,
         "Ctrl g",
         "Ctrl Alt p",
         pasted,
         "ESC",
         "Ctrl g",
-        pasted,
-        pasted,
         "Alt n",
         pasted,
         "Ctrl g",

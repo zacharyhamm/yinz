@@ -5,7 +5,7 @@ use std::time::Duration;
 use winit::{dpi::PhysicalPosition, event::DeviceId};
 use yinz_types::{
     keys::{BareKey, KeyModifier, KeyWithModifier},
-    structured_render::{AppKeys, AppKeysRequest, KeySet, MenuKeys, OtherKeys},
+    structured_render::{AppKeys, AppKeysRequest, AppPanePlace, KeySet, MenuKeys, OtherKeys},
 };
 
 /// From an app that takes the pointer and keys, and from one from before the keys.
@@ -53,6 +53,24 @@ fn locked() -> KeySet {
         moving: [key("Ctrl g")].into(),
         ..KeySet::default()
     }
+}
+
+/// The keys of Scroll mode, in which each one can end it.
+fn scroll() -> KeySet {
+    KeySet {
+        moving: ["j", "Ctrl s"].map(key).into(),
+        others: OtherKeys::Yinz,
+        text: true,
+        ..KeySet::default()
+    }
+}
+
+/// A shortcut of the window.
+fn shortcut(character: &str) -> keyboard::Press {
+    keyboard::Press::new(
+        Key::Character(character.into()),
+        ModifiersState::CONTROL | ModifiersState::SHIFT,
+    )
 }
 
 fn press(name: &str) -> keyboard::Press {
@@ -140,6 +158,36 @@ impl Desk {
         for name in names {
             self.window.app.key_pressed(&press(name), false).unwrap();
         }
+    }
+
+    /// Press a key and hold it for this many repeats.
+    fn holds(&mut self, name: &str, repeats: usize) {
+        self.types(&[name]);
+        for _ in 0..repeats {
+            self.window.app.key_pressed(&press(name), true).unwrap();
+        }
+    }
+
+    /// Press the shortcuts for another zoom and a bookmark, and say which of them the window has
+    /// done by now.
+    fn shortcuts(&mut self) -> (bool, bool) {
+        for key in ["+", "2"] {
+            let app = &mut self.window.app;
+            app.key_pressed(&shortcut(key), false).unwrap();
+        }
+        self.shortcuts_done()
+    }
+
+    fn shortcuts_done(&mut self) -> (bool, bool) {
+        let app = &mut self.window.app;
+        let zoomed = app.zoom != 1.0;
+        app.zoom = 1.0;
+        (zoomed, app.switch_notice.take().is_some())
+    }
+
+    fn pastes(&mut self) {
+        self.window.app.set_clipboard("pasted".into());
+        self.window.app.paste().unwrap();
     }
 
     fn event(&mut self, event: WindowEvent) {
@@ -460,22 +508,207 @@ fn a_key_that_a_menu_does_not_use_closes_it_and_goes_to_the_app() {
 /// The window's shortcuts go by the mode that the client has when it is the key's turn.
 #[test]
 fn a_key_that_waited_is_a_shortcut_of_the_window_only_outside_locked_mode() {
-    let paste = keyboard::Press::new(
-        Key::Character("V".into()),
-        ModifiersState::CONTROL | ModifiersState::SHIFT,
-    );
-    for (before, after, expected) in [
-        (locked(), normal(), (vec!["paste pasted"], vec![])),
-        (normal(), locked(), (vec![], vec!["key Ctrl V"])),
-    ] {
+    for (before, after, for_window) in [(locked(), normal(), true), (normal(), locked(), false)] {
         let mut desk = Desk::open(before);
-        desk.window.app.set_clipboard("pasted".into());
         desk.types(&["Ctrl g"]);
-        desk.window.app.key_pressed(&paste, false).unwrap();
+        desk.window.app.key_pressed(&shortcut("+"), false).unwrap();
         desk.session();
-        desk.app();
+        assert_eq!(desk.shortcuts_done(), (false, false), "{for_window}");
         desk.says(|report| report.keys = Some(after));
-        desk.expect("the shortcut", &expected.0, &expected.1);
+        let keys: &[_] = if for_window {
+            &[]
+        } else {
+            &["key Ctrl Shift +"]
+        };
+        desk.expect("the shortcut", &[], keys);
+        assert_eq!(desk.shortcuts_done(), (for_window, false));
+    }
+}
+
+/// The app pastes with its own key. The session's host gets a paste only where it also gets what
+/// the user types.
+#[test]
+fn a_paste_goes_to_the_session_only_if_the_app_does_not_have_the_focus() {
+    let mut desk = Desk::open(normal());
+    desk.pastes();
+    desk.window.app.key_pressed(&shortcut("V"), false).unwrap();
+    desk.expect("in the app", &[], &[]);
+    desk.says(|report| {
+        report.keys = Some(KeySet {
+            others: OtherKeys::Text,
+            text: true,
+            ..KeySet::default()
+        });
+    });
+    desk.pastes();
+    desk.expect("in a name", &["paste pasted"], &[]);
+    desk.report.keys = Some(normal());
+    desk.focuses(false);
+    desk.pastes();
+    desk.expect("in the terminal", &["paste pasted"], &[]);
+
+    // It goes by the focus that it has in its turn.
+    for (key, app) in [("Alt Right", true), ("Alt Left", false)] {
+        desk.types(&[key]);
+        desk.pastes();
+        let moved = format!("key {key}");
+        desk.expect("a paste waits", &[&moved, "settle"], &[]);
+        desk.focuses(app);
+        let pasted: &[_] = if app { &[] } else { &["paste pasted"] };
+        desk.expect("its turn", pasted, &[]);
+    }
+}
+
+/// The session gets one repeat for each answer, and nothing more once the key is up.
+#[test]
+fn a_held_key_does_not_go_on_after_its_release() {
+    let mut desk = Desk::open(scroll());
+    desk.focuses(false);
+    desk.holds("j", 30);
+    desk.types(&["Ctrl s"]);
+    desk.expect("the first", &["key j", "settle"], &[]);
+    desk.answers();
+    desk.expect("one repeat", &["key j", "settle"], &[]);
+    desk.answers();
+    desk.expect("the next key", &["key Ctrl s", "settle"], &[]);
+    // Someone who types the same letter twice means it.
+    desk.types(&["j", "j"]);
+    for _ in 0..2 {
+        desk.answers();
+        desk.expect("each of them", &["key j", "settle"], &[]);
+    }
+    desk.answers();
+    desk.expect("no more", &[], &[]);
+}
+
+/// Another window may still open the pane, or someone has closed it.
+#[test]
+fn nothing_waits_while_the_session_has_no_pane_for_the_app() {
+    let mut desk = Desk::open(normal());
+    desk.window.answer = Some(AppPanes {
+        question: 1,
+        apps: [(APP, AppPanePlace::Missing)].into(),
+    });
+    desk.report.keys = None;
+    desk.focuses(false);
+    desk.move_to(2, 2);
+    desk.session();
+    desk.click();
+    desk.types(&["Alt Left", "a"]);
+    desk.pastes();
+    let sent = [
+        "Press 2,2",
+        "Release 2,2",
+        "key Alt Left",
+        "key a",
+        "paste pasted",
+    ];
+    desk.expect("at once", &sent, &[]);
+
+    // Its pane is there again.
+    desk.window.answer.as_mut().unwrap().apps = [(
+        APP,
+        AppPanePlace::Visible {
+            pane: 1,
+            terminal: TerminalId::new(5),
+        },
+    )]
+    .into();
+    desk.report.keys = Some(normal());
+    desk.answers();
+    desk.click();
+    desk.types(&["b"]);
+    let sent = ["Press 2,2", "settle", "Release 2,2", "settle"];
+    desk.expect("the focus can come to it", &sent, &[]);
+}
+
+/// A click moves the focus and locks nothing, so no app can get these shortcuts.
+#[test]
+fn shortcuts_of_the_window_do_not_wait_for_a_click() {
+    let mut desk = Desk::open(normal());
+    desk.focuses(false);
+    desk.move_to(2, 2);
+    desk.session();
+    desk.click();
+    assert_eq!(desk.shortcuts(), (true, true));
+    desk.types(&["a"]);
+    desk.session();
+    desk.answers();
+    desk.answers();
+    desk.expect("the key waited", &["key a"], &[]);
+    assert_eq!(desk.shortcuts_done(), (false, false), "only once");
+}
+
+#[test]
+fn shortcuts_of_the_window_do_not_wait_for_a_silent_session() {
+    for (keys, first) in [(normal(), "Ctrl p"), (locked(), "Ctrl g")] {
+        let mut desk = Desk::open(keys);
+        desk.types(&[first]);
+        let asked = Instant::now();
+        let sent = format!("key {first}");
+        // The app may have to get them.
+        assert_eq!(desk.shortcuts(), (false, false), "{first}");
+        desk.session();
+        desk.types(&["a"]);
+        desk.session();
+        let app = &mut desk.window.app;
+        let wake = app.app_keys_wake().expect("a time to go on");
+        assert!(wake <= asked + Duration::from_secs(2), "{first}");
+        app.run_overdue_shortcuts(wake - Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(desk.shortcuts_done(), (false, false), "{first}");
+        desk.window.app.run_overdue_shortcuts(wake).unwrap();
+        assert_eq!(desk.shortcuts_done(), (true, true), "{first}");
+        // From now on they do not wait at all.
+        let app = &mut desk.window.app;
+        app.key_pressed_at(&shortcut("+"), false, wake).unwrap();
+        assert_eq!(desk.shortcuts_done(), (true, false), "{first}");
+
+        // What is for the session or the app still waits, and comes after the answer.
+        desk.expect(&sent, &[], &[]);
+        desk.says(|report| report.keys = Some(normal()));
+        desk.expect(&sent, &[], &["key a"]);
+        assert_eq!(desk.shortcuts_done(), (false, false), "{first}");
+    }
+}
+
+/// A paste that waits takes what the clipboard has then.
+#[test]
+fn a_copy_does_not_overtake_a_paste() {
+    let mut desk = Desk::open(normal());
+    desk.focuses(false);
+    desk.move_to(2, 2);
+    desk.session();
+    desk.click();
+    desk.pastes();
+    let app = &mut desk.window.app;
+    // Selected after the paste, which leaves it alone.
+    app.paste_worker.selection += 1;
+    app.selection.start(&app.state, 0, 0);
+    app.selection.extend(0, 5);
+    app.key_pressed(&shortcut("C"), false).unwrap();
+    desk.session();
+    desk.answers();
+    desk.answers();
+    desk.expect("the old text", &["paste pasted"], &[]);
+    let text = desk.window.app.get_clipboard();
+    assert!(text.is_some_and(|text| text != "pasted"), "the copy");
+}
+
+#[test]
+fn each_wait_that_is_too_long_for_all_input_is_reported() {
+    let mut desk = Desk::open(normal());
+    for _ in 0..2 {
+        let reports = logged_during(log::Level::Warn, || {
+            desk.types(&["Alt Left"]);
+            for _ in 0..paste::MAX_HELD_INPUT + 2 {
+                desk.types(&["a"]);
+            }
+        });
+        let dropped = reports.iter().filter(|line| line.contains("was dropped"));
+        assert_eq!(dropped.count(), 1, "{reports:?}");
+        desk.session();
+        desk.answers();
     }
 }
 

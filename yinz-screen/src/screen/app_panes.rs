@@ -260,6 +260,33 @@ impl Screen {
         if owed || placed {
             self.request_render_pass();
         }
+        self.end_passthrough_into_apps();
+    }
+
+    /// The focus of a client can go from a nested session to an app in more ways than those that
+    /// report it. The window gets no keys for the app until the server hears of it.
+    fn end_passthrough_into_apps(&mut self) {
+        let clients = self.nested.passthrough_panes.iter();
+        let left: Vec<_> = clients
+            .filter_map(|(&client, &guest)| {
+                let (pane, _) = self.focused_app(client)?;
+                Some((client, guest, pane))
+            })
+            .collect();
+        for (client, guest, pane) in left {
+            self.report_key_passthrough_state(client, guest, pane);
+        }
+    }
+
+    /// The app whose pane has the focus of this client, and that pane.
+    pub(super) fn focused_app(&self, client: ClientId) -> Option<(PaneId, AppPaneId)> {
+        let pane = self.active_pane_id(client)?;
+        let app = self
+            .get_active_tab(client)
+            .ok()?
+            .get_terminal(pane)?
+            .app()?;
+        Some((pane, app.app()))
     }
 
     /// The pane of an app cannot move to another session: the window that runs the app would not

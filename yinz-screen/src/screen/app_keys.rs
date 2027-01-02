@@ -217,9 +217,7 @@ impl Screen {
             keys
         };
         let focused = self.active_pane_id(client);
-        let app = focused
-            .and_then(|pane| self.get_active_tab(client).ok()?.get_terminal(pane)?.app())
-            .map(|app| app.app());
+        let app = self.focused_app(client).map(|(_, app)| app);
         // Only a window that asked about the app may learn its ID. Until then it has to wait.
         rest.focus = app.filter(|app| self.app_panes.is_known_to(*app, client));
         let asks_first = app.is_some() && !self.app_panes.questions.contains_key(&client);

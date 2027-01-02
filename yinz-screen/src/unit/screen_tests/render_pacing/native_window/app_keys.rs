@@ -299,3 +299,83 @@ fn keys_that_are_about_to_change_are_not_settled() {
     let report = session.report(CLIENT);
     assert_eq!((report.keys, report.unsettled), (Some(keys('g')), false));
 }
+
+impl Session {
+    /// The client is in the nested session of the first terminal, which gets its keys.
+    fn enter_nested_session(&mut self) {
+        let guest = PaneId::Terminal(TerminalId::new(1));
+        let screen = &mut self.paced.screen;
+        let tab = screen.get_active_tab_mut(CLIENT).unwrap();
+        tab.focus_pane_with_id(guest, false, false, CLIENT).unwrap();
+        screen.handle_nested_session_message_from_pane(guest, guest_announce_message());
+        screen.focus_guest_session(CLIENT);
+        assert_eq!(self.passthrough(), [(guest, true)]);
+        self.taken(CLIENT, None);
+        self.catch_up(CLIENT);
+    }
+
+    /// The panes that the server heard of, and whether another session in them gets the keys.
+    fn passthrough(&self) -> Vec<(PaneId, bool)> {
+        let heard = self.paced.to_server.try_iter();
+        heard
+            .filter_map(|(instruction, _)| match instruction {
+                ServerInstruction::KeyPassthroughChanged(CLIENT, _, pane, passes, _, _) => {
+                    Some((pane, passes))
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The server hears that the nested session no longer gets the keys, and the window gets them.
+    #[track_caller]
+    fn expect_keys_for_the_app(&mut self, how: &str) {
+        assert_eq!(
+            self.passthrough(),
+            [(PaneId::Terminal(TERMINAL), false)],
+            "{how}"
+        );
+        self.taken(CLIENT, Some(keys('g')));
+        self.ask(CLIENT, 1, AppKeysRequest::Settle, false);
+        assert_eq!(self.serve(), [1], "{how}");
+        let sent = self.render().only(CLIENT);
+        self.ack(CLIENT, sent.seq);
+        let report = sent.app_keys.unwrap();
+        assert_eq!((report.handled, report.unsettled), (1, false), "{how}");
+        assert_eq!(
+            (report.focus, report.keys),
+            (Some(APP), Some(keys('g'))),
+            "{how}"
+        );
+    }
+}
+
+/// The focus can come from a nested session to an app without a key or a click in the session.
+#[test]
+fn an_app_that_gets_the_focus_takes_the_keys_from_a_nested_session() {
+    use yinz_bus::screen_target::TabTarget;
+    let app = PaneId::Terminal(TERMINAL);
+    let mut session = Session::with_app();
+    session.enter_nested_session();
+    session.instruct(ScreenInstruction::FocusPaneWithId(
+        app, false, false, CLIENT, None,
+    ));
+    session.expect_keys_for_the_app("a click of the window");
+
+    let mut session = Session::with_keys();
+    session.enter_nested_session();
+    session.open_app();
+    session.expect_keys_for_the_app("a new app");
+
+    let mut session = Session::with_app();
+    let tab = session.paced.screen.get_active_tab_mut(CLIENT).unwrap();
+    tab.toggle_pane_embed_or_floating(CLIENT).unwrap();
+    tab.toggle_floating_panes(Some(CLIENT), None, None).unwrap();
+    session.enter_nested_session();
+    session.instruct(ScreenInstruction::ToggleFloatingPanes {
+        tab: TabTarget::Focused(CLIENT),
+        default_shell: None,
+        completion: None,
+    });
+    session.expect_keys_for_the_app("floating panes that come back");
+}
