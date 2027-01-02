@@ -371,6 +371,10 @@ pub(crate) fn probe_wayland(connection: &wayland_client::Connection) -> Result<W
 }
 
 /// Bind reads to the window's own display connection.
+#[expect(
+    unsafe_code,
+    reason = "no crate borrows a connection from a raw display handle"
+)]
 pub(crate) fn bind_window(
     event_loop: &winit::event_loop::ActiveEventLoop,
     env: &DisplayEnv,
@@ -410,13 +414,9 @@ pub(crate) fn bind_window(
             let Some(display) = handle.display else {
                 return Binding::Refused("winit exposed no Xlib display".into());
             };
-            match xlib_fd(display) {
-                Ok(fd) => {
-                    // SAFETY: the descriptor stays open for as long as winit's display, which
-                    // outlives this synchronous inspection.
-                    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-                    derive(WindowBackend::X11, peer_of(fd), env, None)
-                },
+            // SAFETY: winit keeps its display open while the event loop is borrowed.
+            match unsafe { xlib_fd(display) } {
+                Ok(fd) => derive(WindowBackend::X11, peer_of(fd), env, None),
                 Err(error) => derive(WindowBackend::X11, Err(error), env, None),
             }
         },
@@ -424,15 +424,21 @@ pub(crate) fn bind_window(
     }
 }
 
-fn xlib_fd(display: std::ptr::NonNull<std::ffi::c_void>) -> Result<std::os::fd::RawFd> {
+/// The connection of an Xlib display.
+///
+/// # Safety
+/// `display` must be an Xlib display that stays open for `'a`.
+#[expect(unsafe_code, reason = "x11-dl only has the raw Xlib functions")]
+unsafe fn xlib_fd<'a>(display: std::ptr::NonNull<std::ffi::c_void>) -> Result<BorrowedFd<'a>> {
     let xlib = x11_dl::xlib::Xlib::open().context("load Xlib for the window's display")?;
-    // SAFETY: winit's live Xlib display; XConnectionNumber only reads its descriptor.
+    // SAFETY: the display is open, and XConnectionNumber only reads its descriptor.
     let fd = unsafe { (xlib.XConnectionNumber)(display.as_ptr().cast()) };
     anyhow::ensure!(
         fd >= 0,
         "the window's X11 display has no connection descriptor"
     );
-    Ok(fd)
+    // SAFETY: Xlib keeps the descriptor open for as long as the display.
+    Ok(unsafe { BorrowedFd::borrow_raw(fd) })
 }
 
 #[cfg(test)]

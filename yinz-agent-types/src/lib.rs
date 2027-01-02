@@ -8,6 +8,8 @@
 //! `yinz_types::agent` and this crate's `program_status` at `yinz_types::program_status`, so the
 //! old paths name the same items.
 
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;

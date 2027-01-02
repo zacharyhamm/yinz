@@ -1,4 +1,7 @@
 //! Decode plugin locations using host path expansion.
+
+#![forbid(unsafe_code)]
+
 use std::path::Path;
 use std::{collections::BTreeMap, path::PathBuf};
 use url::Url;

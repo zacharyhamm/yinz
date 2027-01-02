@@ -3,6 +3,8 @@ use super::*;
 use crate::render::atlas::GlyphAtlas;
 use crate::render::scene::test_helpers::Scene;
 use crate::text::font::CellChange;
+use anyhow::anyhow;
+use glow::HasContext;
 use glutin::prelude::*;
 use std::num::NonZeroU32;
 
@@ -23,18 +25,24 @@ fn first_usable_device<T>(attempts: impl Iterator<Item = Result<T>>) -> T {
     panic!("No usable EGL device:\n{}", failures.join("\n"));
 }
 
+#[expect(
+    unsafe_code,
+    reason = "glutin marks these calls unsafe for the sake of native windows, which are not used here"
+)]
 pub(crate) fn with_renderer(test: impl FnOnce(&mut Renderer)) {
     use anyhow::Context;
     use glutin::api::egl::{device::Device, display::Display};
 
     let devices = Device::query_devices().expect("enumerate EGL devices");
     let (display, context, _surface) = first_usable_device(devices.map(|device| {
+        // SAFETY: there is no native display handle that could be invalid.
         let display = unsafe { Display::with_device(&device, None) }
             .with_context(|| format!("initialize display ({:?})", device.name()))?;
         let template = glutin::config::ConfigTemplateBuilder::new()
             .with_surface_type(glutin::config::ConfigSurfaceTypes::PBUFFER)
             .with_api(glutin::config::Api::GLES3)
             .build();
+        // SAFETY: the template has no native window.
         let config = unsafe { display.find_configs(template) }
             .context("query EGL configs")?
             .next()
@@ -44,11 +52,13 @@ pub(crate) fn with_renderer(test: impl FnOnce(&mut Renderer)) {
                 glutin::context::Version::new(3, 0),
             )))
             .build(None);
+        // SAFETY: the attributes have no native window.
         let context = unsafe { display.create_context(&config, &attributes) }
             .context("create GLES 3 context")?;
         let attributes =
             glutin::surface::SurfaceAttributesBuilder::<glutin::surface::PbufferSurface>::new()
                 .build(NonZeroU32::new(768).unwrap(), NonZeroU32::new(384).unwrap());
+        // SAFETY: glutin documents this call as safe in general.
         let surface = unsafe { display.create_pbuffer_surface(&config, &attributes) }
             .context("create pbuffer")?;
         let context = context
@@ -56,11 +66,16 @@ pub(crate) fn with_renderer(test: impl FnOnce(&mut Renderer)) {
             .context("make context current")?;
         Ok((display, context, surface))
     }));
+    // SAFETY: this display created the context that is now current, so these are the addresses of
+    // its functions.
     let gl = unsafe {
         glow::Context::from_loader_function(|name| {
             display.get_proc_address(&std::ffi::CString::new(name).unwrap())
         })
     };
+    // SAFETY: nothing has used the new context yet. It stays current on this thread until after
+    // the renderer is dropped below.
+    let gl = unsafe { Gl::new(gl) };
     let mut renderer = Renderer::new(gl).unwrap();
     test(&mut renderer);
     drop(renderer);
@@ -139,19 +154,7 @@ fn pixels(renderer: &mut Renderer, scene: &Scene) -> Vec<u8> {
         },
         (2, 1),
     );
-    let mut pixels = vec![0; 8];
-    unsafe {
-        renderer.gl.read_pixels(
-            0,
-            0,
-            2,
-            1,
-            glow::RGBA,
-            glow::UNSIGNED_BYTE,
-            glow::PixelPackData::Slice(Some(&mut pixels)),
-        );
-    }
-    pixels
+    renderer.gl.read_pixels((2, 1))
 }
 
 #[test]
@@ -247,20 +250,8 @@ fn read_framebuffer(renderer: &Renderer) -> Vec<u8> {
     read_target(renderer, (768, 384))
 }
 
-pub(crate) fn read_target(renderer: &Renderer, (width, height): (u32, u32)) -> Vec<u8> {
-    let mut pixels = vec![0; (width * height * 4) as usize];
-    unsafe {
-        renderer.gl.read_pixels(
-            0,
-            0,
-            width as i32,
-            height as i32,
-            glow::RGBA,
-            glow::UNSIGNED_BYTE,
-            glow::PixelPackData::Slice(Some(&mut pixels)),
-        );
-    }
-    pixels
+pub(crate) fn read_target(renderer: &Renderer, size: (u32, u32)) -> Vec<u8> {
+    renderer.gl.read_pixels(size)
 }
 
 #[test]
@@ -316,7 +307,7 @@ fn a_swipe_shows_both_frames_side_by_side_and_leaves_the_next_draw_alone() {
             draw_and_read(renderer, &scenes[1], cache.atlases(), size),
             new
         );
-        assert_eq!(unsafe { renderer.gl.get_error() }, glow::NO_ERROR);
+        assert_eq!(renderer.gl.error(), glow::NO_ERROR);
     });
 }
 
@@ -5007,54 +4998,33 @@ fn tab_preview_preserves_indicator_and_media_without_pinning_the_image() {
             ("a", &[], live),
         ] {
             renderer.show_tab(id, indicator);
-            let mut shown = vec![0; 8];
-            unsafe {
-                renderer.gl.read_pixels(
-                    0,
-                    0,
-                    2,
-                    1,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelPackData::Slice(Some(&mut shown)),
-                );
-            }
-            assert_eq!(shown, wanted);
+            assert_eq!(renderer.gl.read_pixels((2, 1)), wanted);
         }
         renderer.retain_tabs(&["a".into()], size);
         assert_eq!(renderer.tabs.len(), 1);
         renderer.retain_tabs(&[], size);
         assert!(renderer.tabs.is_empty());
-        assert_eq!(unsafe { renderer.gl.get_error() }, glow::NO_ERROR);
+        assert_eq!(renderer.gl.error(), glow::NO_ERROR);
     });
 }
 
 pub(crate) fn check_status_pixels(size: (u32, u32), indicator: &[crate::render::scene::Rect]) {
     with_renderer(|renderer| {
         assert!(renderer.begin_tab("c", size));
-        unsafe {
-            renderer.gl.clear_color(1.0, 0.0, 1.0, 1.0);
-            renderer.gl.clear(glow::COLOR_BUFFER_BIT);
-        }
+        renderer.gl.clear_color(1.0, 0.0, 1.0, 1.0);
+        renderer.gl.clear(glow::COLOR_BUFFER_BIT);
         renderer.show_tab("c", indicator);
-        let mut row = vec![0; size.0 as usize * 4];
-        unsafe {
-            renderer.gl.read_pixels(
-                0,
-                0,
-                size.0 as i32,
-                1,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(Some(&mut row)),
-            );
-        }
+        let row = renderer.gl.read_pixels((size.0, 1));
         let (pixels, _) = row.as_chunks::<4>();
         assert!(pixels.iter().all(|pixel| *pixel == [255, 0, 255, 255]));
     });
 }
 
 #[test]
+#[expect(
+    unsafe_code,
+    reason = "the test breaks uploads, which `Gl` does not offer"
+)]
 fn background_upload_failure_drops_the_texture_and_allows_retry() {
     with_renderer(|renderer| {
         let image = crate::render::image_io::Image {
@@ -5064,23 +5034,26 @@ fn background_upload_failure_drops_the_texture_and_allows_retry() {
         };
         renderer.set_background(Some(&image)).unwrap();
         // With an empty unpack buffer bound, no offset can supply the required pixels.
-        let buffer = unsafe { renderer.gl.create_buffer().unwrap() };
+        // SAFETY: the context is current, and the call takes nothing.
+        let buffer = unsafe { renderer.gl.raw().create_buffer().unwrap() };
+        // SAFETY: the context is current. Until the buffer is deleted, GL takes the address of an
+        // upload as an offset into it, finds no pixels there and only reports an error.
         unsafe {
             renderer
                 .gl
+                .raw()
                 .bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(buffer))
         };
         let error = renderer.set_background(Some(&image)).unwrap_err();
         assert!(error.to_string().contains("GL error"), "{error}");
         assert!(renderer.background.is_none());
-        unsafe {
-            renderer.gl.delete_buffer(buffer);
-            // An unrelated earlier error must not poison the retry.
-            renderer.gl.enable(glow::TEXTURE_2D);
-        }
+        // SAFETY: the context is current. Deleting the buffer also unbinds it.
+        unsafe { renderer.gl.raw().delete_buffer(buffer) };
+        // An unrelated earlier error must not poison the retry.
+        renderer.gl.enable(glow::TEXTURE_2D);
         renderer.set_background(Some(&image)).unwrap();
         assert!(renderer.background.is_some());
-        assert_eq!(unsafe { renderer.gl.get_error() }, glow::NO_ERROR);
+        assert_eq!(renderer.gl.error(), glow::NO_ERROR);
     });
 }
 
@@ -5206,5 +5179,57 @@ fn background_image_fills_in_for_the_desktop_in_both_opacity_modes() {
                 assert!(channel.abs_diff(expected) <= 1, "{mode:?}: {center:?}");
             }
         }
+    });
+}
+
+#[test]
+fn an_image_with_too_few_pixels_never_reaches_the_driver() {
+    with_renderer(|renderer| {
+        let short = crate::render::image_io::Image {
+            width: 2,
+            height: 2,
+            pixels: vec![255; 15],
+        };
+        let error = renderer.set_background(Some(&short)).unwrap_err();
+        assert!(error.to_string().contains("needs 16"), "{error}");
+        assert!(renderer.background.is_none());
+        let gl = &renderer.gl;
+        assert!(gl.texture_rows(PixelFormat::Red, 4, 1..3, &[0; 7]).is_err());
+        assert!(gl
+            .texture_image(PixelFormat::Rgba, (u32::MAX, u32::MAX), Some(&[]))
+            .is_err());
+        assert_eq!(gl.error(), glow::NO_ERROR);
+    });
+}
+
+#[test]
+#[should_panic(expected = "drew 3 vertices from 1 of 3")]
+fn a_draw_cannot_read_past_its_vertices() {
+    with_renderer(|renderer| {
+        let bound = renderer.gl.bind_vertices(&renderer.solid.vertices);
+        bound.write(&[0.0; 3 * SOLID_STRIDE as usize / 4]);
+        bound.draw(0, 3);
+        assert_eq!(renderer.gl.error(), glow::NO_ERROR);
+        bound.draw(1, 3);
+    });
+}
+
+#[test]
+#[should_panic(expected = "vertices beyond the buffer: 2 at 4 of 5")]
+fn an_update_cannot_write_past_its_vertices() {
+    with_renderer(|renderer| {
+        let bound = renderer.gl.bind_vertices(&renderer.solid.vertices);
+        bound.write(&[0.0; 5]);
+        bound.update(4, &[0.0; 2]);
+    });
+}
+
+#[test]
+#[should_panic(expected = "another vertex buffer was bound")]
+fn vertices_cannot_be_used_after_others_are_bound() {
+    with_renderer(|renderer| {
+        let solid = renderer.gl.bind_vertices(&renderer.solid.vertices);
+        renderer.gl.bind_vertices(&renderer.glyph.vertices);
+        solid.write(&[0.0; 5]);
     });
 }

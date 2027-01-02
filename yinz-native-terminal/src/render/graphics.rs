@@ -5,7 +5,7 @@ use glutin::context::{
 };
 use glutin::display::Display;
 use glutin::prelude::*;
-use winit::raw_window_handle::RawWindowHandle;
+use winit::raw_window_handle::{RawWindowHandle, WindowHandle};
 
 use crate::platform::Platform;
 
@@ -50,15 +50,21 @@ pub fn context_attempts(platform: Platform) -> &'static [ContextRequest] {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "glutin leaves the validity of a window handle to its caller"
+)]
 pub fn create_context(
     display: &Display,
     config: &Config,
-    handle: RawWindowHandle,
+    window: WindowHandle<'_>,
     platform: Platform,
 ) -> Result<NotCurrentContext> {
     let mut refusals = Vec::new();
     for request in context_attempts(platform) {
-        match unsafe { display.create_context(config, &request.attributes(handle)) } {
+        let attributes = request.attributes(window.as_raw());
+        // SAFETY: the window behind a `WindowHandle` is valid for as long as it is borrowed.
+        match unsafe { display.create_context(config, &attributes) } {
             Ok(context) => {
                 // Every window and panel opening gets here, so only a fallback is worth saying
                 // out loud; the usual choice goes to the log.

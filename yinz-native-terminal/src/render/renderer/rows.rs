@@ -1,10 +1,9 @@
-use crate::render::renderer::bytemuck_cast;
+use crate::render::gl::Gl;
 use crate::render::renderer::Pass;
 use crate::render::renderer::SLOT_QUADS;
 use crate::render::renderer::VERTICES_PER_QUAD;
 use crate::render::renderer::WHOLE_BUFFER_DIVISOR;
 use crate::render::scene::RowScene;
-use glow::HasContext;
 use std::ops::Range;
 
 #[derive(Default)]
@@ -64,7 +63,7 @@ pub(super) struct RowChanges<'a> {
 }
 
 pub(super) fn sync_rows(
-    gl: &glow::Context,
+    gl: &Gl,
     pass: &Pass,
     buffer: &mut RowVertices,
     scratch: &mut Vec<f32>,
@@ -106,19 +105,12 @@ pub(super) fn sync_rows(
         upload_whole(gl, pass, buffer);
         return;
     }
-    unsafe {
-        gl.bind_vertex_array(Some(pass.vertex_array));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(pass.buffer));
-        for (offset, len) in ranges {
-            gl.buffer_sub_data_u8_slice(
-                glow::ARRAY_BUFFER,
-                (offset * 4) as i32,
-                bytemuck_cast(&buffer.data[offset..offset + len]),
-            );
-            #[cfg(test)]
-            {
-                buffer.sub_uploads += 1;
-            }
+    let bound = gl.bind_vertices(&pass.vertices);
+    for (offset, len) in ranges {
+        bound.update(offset, &buffer.data[offset..offset + len]);
+        #[cfg(test)]
+        {
+            buffer.sub_uploads += 1;
         }
     }
 }
@@ -166,29 +158,21 @@ pub(super) fn write_slot(
     Some((offset, changed))
 }
 
-pub(super) fn upload_whole(gl: &glow::Context, pass: &Pass, buffer: &mut RowVertices) {
+pub(super) fn upload_whole(gl: &Gl, pass: &Pass, buffer: &mut RowVertices) {
     buffer.uploaded = buffer.data.len();
     if buffer.data.is_empty() {
         return;
     }
-    unsafe {
-        gl.bind_vertex_array(Some(pass.vertex_array));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(pass.buffer));
-        gl.buffer_data_u8_slice(
-            glow::ARRAY_BUFFER,
-            bytemuck_cast(&buffer.data),
-            glow::DYNAMIC_DRAW,
-        );
-        #[cfg(test)]
-        {
-            buffer.whole_uploads += 1;
-        }
+    gl.bind_vertices(&pass.vertices).write(&buffer.data);
+    #[cfg(test)]
+    {
+        buffer.whole_uploads += 1;
     }
 }
 
 /// Draws these rows, as far as there are any.
-pub(super) unsafe fn draw_rows(
-    gl: &glow::Context,
+pub(super) fn draw_rows(
+    gl: &Gl,
     pass: &Pass,
     buffer: &RowVertices,
     rows: Range<usize>,
@@ -202,15 +186,8 @@ pub(super) unsafe fn draw_rows(
     };
     let first = vertex(rows.start);
     let count = vertex(rows.end) - first;
-    unsafe {
-        if count <= 0 {
-            return;
-        }
-        gl.use_program(Some(pass.program));
-        gl.uniform_2_f32(pass.viewport.as_ref(), viewport.0, viewport.1);
-        gl.uniform_2_f32(pass.origin.as_ref(), origin.0, origin.1);
-        gl.bind_vertex_array(Some(pass.vertex_array));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(pass.buffer));
-        gl.draw_arrays(glow::TRIANGLES, first, count);
+    if count <= 0 {
+        return;
     }
+    pass.select(gl, viewport, origin).draw(first, count);
 }

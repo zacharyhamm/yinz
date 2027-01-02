@@ -1,0 +1,31 @@
+# Looks for undefined behavior. Nothing waits for this: a new nightly can break it on its own.
+name: Miri
+on:
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: miri-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  miri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang cmake libssl-dev mold pkg-config protobuf-compiler zlib1g-dev
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup toolchain install nightly --profile minimal --component miri,rust-src
+          rustup default stable
+          cargo install --locked cargo-nextest
+      - name: Run Miri
+        run: cargo x ci miri

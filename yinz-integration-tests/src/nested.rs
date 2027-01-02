@@ -316,21 +316,25 @@ pub struct NestedHarness {
     _forwarders: Vec<JoinHandle<()>>,
 }
 
+/// Call before the test starts a session.
+#[expect(
+    unsafe_code,
+    reason = "the in-process servers read their nested timing from the environment"
+)]
 fn set_nested_timing_env() {
-    // FIXME: Audit that the environment access only happens in single-threaded code.
+    // SAFETY: no session has started, so the test has no other threads. Under nextest the
+    // process has no other test, and libtest's main thread waits for this one without reading
+    // the environment.
     unsafe {
         std::env::set_var(
             "YINZ_NESTED_PING_INTERVAL_MS",
             GUEST_PING_INTERVAL_MS.to_string(),
-        )
-    };
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe {
+        );
         std::env::set_var(
             "YINZ_NESTED_PONG_TIMEOUT_MS",
             GUEST_PONG_TIMEOUT_MS.to_string(),
-        )
-    };
+        );
+    }
 }
 
 struct GuestBridge {

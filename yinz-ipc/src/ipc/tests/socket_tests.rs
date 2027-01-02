@@ -1279,19 +1279,7 @@ struct FullBacklog {
 impl FullBacklog {
     /// Take one connection off the queue, freeing a backlog slot.
     fn accept_one(&self) {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        // Safety: an accept(2) on a listening socket this struct owns; the
-        // descriptor it yields is owned and closed here.
-        let accepted = unsafe {
-            libc::accept(
-                self.listener_fd.as_raw_fd(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        assert!(accepted >= 0, "accept() failed");
-        // Safety: a fresh descriptor from accept(2), owned solely here.
-        drop(unsafe { OwnedFd::from_raw_fd(accepted) });
+        drop(rustix::net::accept(&self.listener_fd).expect("accept() failed"));
     }
 }
 
@@ -1308,72 +1296,34 @@ fn backlog_is_full(err: &std::io::Error) -> bool {
 #[cfg(unix)]
 fn listener_with_a_full_backlog(path: &std::path::Path) -> FullBacklog {
     use crate::consts::{nonblocking_unix_stream_socket, unix_socket_address};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use rustix::net::{bind, connect, listen, socket, AddressFamily, SocketType};
 
-    // Safety for the block below: ordinary socket syscalls on fds this function
-    // creates and owns; every raw fd is wrapped in an `OwnedFd` before it can
-    // escape, and every return value is checked.
-    unsafe {
-        let listener = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
-        assert!(listener >= 0, "socket() failed");
-        let listener_fd = OwnedFd::from_raw_fd(listener);
-        let (addr, len) = unix_socket_address(path).expect("socket path too long for sockaddr_un");
-        assert_eq!(
-            libc::bind(listener, &addr as *const _ as *const libc::sockaddr, len),
-            0,
-            "bind() failed"
-        );
-        // The smallest backlog the kernel will take, so a couple of unaccepted
-        // connections are enough to fill it.
-        assert_eq!(libc::listen(listener, 1), 0, "listen() failed");
+    let listener_fd =
+        socket(AddressFamily::UNIX, SocketType::STREAM, None).expect("socket() failed");
+    let addr = unix_socket_address(path).expect("socket path too long for sockaddr_un");
+    bind(&listener_fd, &addr).expect("bind() failed");
+    // The smallest backlog the kernel will take, so a couple of unaccepted
+    // connections are enough to fill it.
+    listen(&listener_fd, 1).expect("listen() failed");
 
-        // Fill it. Non-blocking connects, because a blocking one is exactly the
-        // call this whole test exists to stop hanging on.
-        let mut pending = Vec::new();
-        for _ in 0..64 {
-            let client_fd = nonblocking_unix_stream_socket().expect("client socket() failed");
-            let client = client_fd.as_raw_fd();
-            let (addr, len) =
-                unix_socket_address(path).expect("socket path too long for sockaddr_un");
-            if libc::connect(client, &addr as *const _ as *const libc::sockaddr, len) == 0 {
-                pending.push(client_fd);
-                continue;
-            }
-            let err = std::io::Error::last_os_error();
-            if backlog_is_full(&err) {
-                // The backlog will take no more, which is the state we wanted.
+    // Fill it. Non-blocking connects, because a blocking one is exactly the
+    // call this whole test exists to stop hanging on.
+    let mut pending = Vec::new();
+    for _ in 0..64 {
+        let client_fd = nonblocking_unix_stream_socket().expect("client socket() failed");
+        match connect(&client_fd, &addr).map_err(std::io::Error::from) {
+            Ok(()) => pending.push(client_fd),
+            // The backlog will take no more, which is the state we wanted.
+            Err(err) if backlog_is_full(&err) => {
                 return FullBacklog {
                     listener_fd,
                     _pending: pending,
                 };
-            }
-            panic!("unexpected error filling the backlog: {err}");
+            },
+            Err(err) => panic!("unexpected error filling the backlog: {err}"),
         }
-        panic!("the backlog never filled after 64 connections");
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn unix_socket_addresses_use_the_initialized_path_length() {
-    use crate::consts::unix_socket_address;
-    use std::os::unix::ffi::OsStrExt;
-
-    let path = std::path::Path::new("/tmp/yinz-test.sock");
-    let (addr, len) = unix_socket_address(path).unwrap();
-    let expected =
-        std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.as_os_str().as_bytes().len() + 1;
-
-    assert_eq!(addr.sun_family, libc::AF_UNIX as libc::sa_family_t);
-    assert_eq!(len as usize, expected);
-    #[cfg(any(
-        target_vendor = "apple",
-        target_os = "dragonfly",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-    ))]
-    assert_eq!(addr.sun_len as usize, expected);
+    panic!("the backlog never filled after 64 connections");
 }
 
 /// `ipc_connect` builds its socket by hand, and must not hand back one with
@@ -1385,27 +1335,23 @@ fn unix_socket_addresses_use_the_initialized_path_length() {
 #[test]
 fn a_connected_stream_is_close_on_exec_and_blocking() {
     use crate::consts::ipc_connect;
-    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::fd::AsFd;
 
     let (_guard, path) = new_ipc();
     let _listener = bind_listener(&path);
 
     let stream = ipc_connect(&path).expect("connect to a listening socket failed");
-    let fd = match &stream {
-        interprocess::local_socket::Stream::UdSocket(uds) => uds.as_fd().as_raw_fd(),
-    };
-
-    // Safety: fcntl queries on a descriptor the stream above keeps alive.
-    let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    assert!(fd_flags >= 0, "F_GETFD failed");
+    let interprocess::local_socket::Stream::UdSocket(uds) = &stream;
     assert!(
-        fd_flags & libc::FD_CLOEXEC != 0,
+        rustix::io::fcntl_getfd(uds.as_fd())
+            .expect("F_GETFD failed")
+            .contains(rustix::io::FdFlags::CLOEXEC),
         "the connected socket must be close-on-exec, as std's would be"
     );
-    let status_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    assert!(status_flags >= 0, "F_GETFL failed");
     assert!(
-        status_flags & libc::O_NONBLOCK == 0,
+        !rustix::fs::fcntl_getfl(uds.as_fd())
+            .expect("F_GETFL failed")
+            .contains(rustix::fs::OFlags::NONBLOCK),
         "the connected socket must be blocking; non-blocking mode was only for the connect"
     );
 }

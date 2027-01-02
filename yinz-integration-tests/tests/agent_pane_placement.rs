@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 //! Where a spawned agent pane lands, seen from a real session.
 //!

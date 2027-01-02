@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 const BUNDLED_EMOJI: &str = "assets/fonts/NotoColorEmoji.ttf";
 
 fn main() {

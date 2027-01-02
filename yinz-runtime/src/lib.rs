@@ -1,5 +1,6 @@
 //! Environment, errors, and host runtime services.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![forbid(unsafe_code)]
 
 pub mod builtin_generation;
 pub mod channels;

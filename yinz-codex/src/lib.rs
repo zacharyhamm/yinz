@@ -1,4 +1,7 @@
 //! Bind a Codex UI's selected conversation to its pane while retaining the shared daemon.
+
+#![forbid(unsafe_code)]
+
 mod questions;
 mod usage;
 use futures_util::{future::OptionFuture, SinkExt, StreamExt};

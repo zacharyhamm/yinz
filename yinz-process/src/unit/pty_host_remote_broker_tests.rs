@@ -182,7 +182,6 @@ fn concurrent_startups_leave_one_listener_and_one_owner() {
 
 #[test]
 fn startup_and_wait_are_bounded_when_an_owned_backlog_is_full() {
-    use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
     use yinz_ipc::consts::{ipc_connect, IPC_CONNECT_TIMEOUT};
 
@@ -190,8 +189,8 @@ fn startup_and_wait_are_bounded_when_an_owned_backlog_is_full() {
     let socket = root.path().join("broker");
     let (_owner, listener) = bind_broker(&socket).unwrap().unwrap();
     let inode = std::fs::metadata(&socket).unwrap().ino();
-    // Safety: the listener owns this live socket; only its backlog limit changes.
-    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+    // Only the backlog limit changes.
+    rustix::net::listen(&listener, 1).unwrap();
     let mut queued = Vec::new();
     let mut refused = false;
     for _ in 0..8 {
@@ -2533,17 +2532,8 @@ mod silent_link_loss {
         );
     }
 
-    fn window_size(terminal: &std::fs::File) -> libc::winsize {
-        use std::os::fd::AsRawFd;
-        // SAFETY: the call only fills in `size`, for which all zeroes are a valid value.
-        unsafe {
-            let mut size: libc::winsize = std::mem::zeroed();
-            assert_eq!(
-                libc::ioctl(terminal.as_raw_fd(), libc::TIOCGWINSZ, &raw mut size),
-                0
-            );
-            size
-        }
+    fn window_size(terminal: &std::fs::File) -> rustix::termios::Winsize {
+        rustix::termios::tcgetwinsize(terminal).unwrap()
     }
 
     /// A session that reconnects while it is being asked has answered.

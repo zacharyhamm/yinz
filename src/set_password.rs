@@ -43,6 +43,11 @@ struct PromptRestore {
     handlers: Vec<signal_hook::SigId>,
 }
 impl PromptRestore {
+    #[expect(
+        unsafe_code,
+        reason = "a thread that waits for the signal leaves the prompt running, which can turn \
+                  ECHO off again after the thread has restored it"
+    )]
     fn new(original: nix::sys::termios::Termios) -> Result<Self> {
         let mut guard = Self {
             original,
@@ -52,6 +57,7 @@ impl PromptRestore {
             let raw: nix::libc::termios = guard.original.clone().into();
             // SAFETY: the handler uses only async-signal-safe POSIX operations with
             // captured immutable data, and exits before any password can be published.
+            // It interrupts the prompt, which is this process's only thread.
             let id = unsafe {
                 signal_hook::low_level::register(signal, move || {
                     nix::libc::tcsetattr(0, nix::libc::TCSANOW, &raw);

@@ -36,22 +36,12 @@ fn verify_linux_paths(installed: &Path, running: &Path) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 pub fn verify(binary: &Path) -> Result<()> {
-    unsafe extern "C" {
-        // A byte pointer avoids libc's deprecated historical Mach header types.
-        fn _dyld_get_image_header(index: u32) -> *const u8;
-    }
-    // SAFETY: dyld retains the main image and its validated load commands for
-    // the process lifetime. Yinz's supported macOS architectures are 64-bit.
-    let running = unsafe {
-        let header = _dyld_get_image_header(0);
-        anyhow::ensure!(
-            !header.is_null(),
-            "cannot inspect the executing Mach-O image"
-        );
-        let prefix = std::slice::from_raw_parts(header, 32);
-        let length = commands_length(prefix)?;
-        std::slice::from_raw_parts(header, length)
-    };
+    let running =
+        yinz_sys::macos::running_image().context("cannot inspect the executing Mach-O image")?;
+    // Checks the header's magic number and bounds too.
+    let running = running
+        .get(..commands_length(running)?)
+        .context("truncated Mach-O load commands")?;
     let cpu = number(running, 4)?;
     let subtype = number(running, 8)?;
     let installed = read_image(binary, cpu, subtype)?;

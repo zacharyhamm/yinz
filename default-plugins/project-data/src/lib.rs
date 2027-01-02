@@ -4,6 +4,8 @@
 //! The host links the registry directly; the Scheme model bridge exposes pure planners.
 //! Native model tests enable `test-support` for the SQLite backend, `store::Local`.
 
+#![forbid(unsafe_code)]
+
 pub mod agent_pane;
 pub mod git_probe;
 pub mod location;

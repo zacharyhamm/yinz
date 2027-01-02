@@ -7,6 +7,7 @@
 //! in-process whole-app tests use a fake, so beyond this crate's tests the backend runs only under
 //! tests that spawn the `yinz` binary, such as the root package's tests and the integration
 //! suite's plugin-test sessions.
+#![forbid(unsafe_code)]
 
 mod os_input_output;
 mod os_input_output_unix;

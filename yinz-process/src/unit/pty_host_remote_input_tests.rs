@@ -262,17 +262,9 @@ fn a_replaced_connection_writes_nothing_more() {
 #[test]
 fn waiting_for_a_terminal_that_nobody_has_open_costs_no_time() {
     fn cpu_time() -> Duration {
-        // SAFETY: the call only fills in `time`, for which all zeroes are a valid value.
-        let time = unsafe {
-            let mut time: libc::timespec = std::mem::zeroed();
-            assert_eq!(
-                libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &raw mut time),
-                0
-            );
-            time
-        };
-        Duration::from_secs(u64::try_from(time.tv_sec).unwrap())
-            + Duration::from_nanos(u64::try_from(time.tv_nsec).unwrap())
+        nix::time::clock_gettime(nix::time::ClockId::CLOCK_PROCESS_CPUTIME_ID)
+            .unwrap()
+            .into()
     }
 
     let pane = pane();

@@ -204,11 +204,8 @@ fn dead(pid: u32) -> bool {
     if pid <= 0 {
         return false;
     }
-    // SAFETY: signal zero only tests existence/permission; it sends no signal.
-    unsafe {
-        libc::kill(pid, 0) != 0
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-    }
+    // No signal only tests existence and permission.
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) == Err(nix::errno::Errno::ESRCH)
 }
 fn signature(m: &std::fs::Metadata) -> (u64, u64, i64, i64, u64) {
     (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len())
@@ -273,8 +270,7 @@ fn inspect_with(
         Err(e) => return Err(e).context("open web directory"),
     };
     let m = web.metadata().context("inspect web directory")?;
-    // SAFETY: geteuid has no preconditions.
-    if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+    if m.uid() != nix::unistd::geteuid().as_raw() || m.mode() & 0o077 != 0 {
         bail!("unsafe web directory");
     }
     let dir = data.join("web/listeners");
@@ -290,8 +286,7 @@ fn inspect_with(
     let m = directory
         .metadata()
         .context("inspect listeners directory")?;
-    // SAFETY: geteuid has no preconditions.
-    if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+    if m.uid() != nix::unistd::geteuid().as_raw() || m.mode() & 0o077 != 0 {
         bail!("unsafe listeners directory");
     }
     let mut result = vec![];

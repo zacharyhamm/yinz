@@ -1,4 +1,7 @@
 //! Rebuild the width table shipped with the web terminal after updating unicode-width.
+
+#![forbid(unsafe_code)]
+
 use unicode_width::UnicodeWidthChar;
 
 fn main() {

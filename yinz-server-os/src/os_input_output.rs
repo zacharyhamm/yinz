@@ -22,6 +22,7 @@ use yinz_bus::os_input_output::{
 use yinz_types::command::PaneTarget;
 use yinz_types::data::RemotePaneHandoff;
 
+use rustix::net::{shutdown, Shutdown};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tempfile::tempfile;
 use yinz_runtime::errors::prelude::*;
@@ -699,20 +700,18 @@ impl ClientSender {
     /// half: the writer thread still has a final `Exit { Disconnect }` to
     /// deliver, and closing writes here would lose it.
     fn shutdown_reads(&self) {
-        // Safety: a plain syscall on a fd this struct owns for its whole life.
         // A failure means the peer already went away, which is the outcome we
         // wanted anyway.
-        use std::os::fd::AsRawFd;
         let abandoned = {
             let state = self.queue.recover_state(self.queue.state.lock());
             state.provisional || state.drain.is_some()
         };
         let how = if abandoned {
-            libc::SHUT_RDWR
+            Shutdown::Both
         } else {
-            libc::SHUT_RD
+            Shutdown::Read
         };
-        let _ = unsafe { libc::shutdown(self.stream_fd.as_raw_fd(), how) };
+        let _ = shutdown(&self.stream_fd, how);
     }
 }
 
@@ -757,8 +756,8 @@ impl ClientSender {
             let mut first_message = true;
             let mut first_render = true;
             let mut slow_warnings = SlowWarnings::default();
-            use std::os::fd::AsRawFd;
-            let shutdown = |how| { unsafe { libc::shutdown(writer_fd.as_raw_fd(), how) }; };
+            // The peer may already have gone.
+            let shutdown = |how| { let _ = shutdown(&writer_fd, how); };
             let mut written_prefix = 0;
             let mut broken = false;
             while let Some(work) = writer_queue.next() {
@@ -889,7 +888,7 @@ impl ClientSender {
                     } else {
                         log::warn!("client {client_id} transport failed: {error:#}");
                         broken = true;
-                        shutdown(libc::SHUT_RDWR);
+                        shutdown(Shutdown::Both);
                     }
                     break;
                 }
@@ -901,7 +900,7 @@ impl ClientSender {
                 let reason = writer_queue.recover_state(writer_queue.state.lock()).terminal_reason.take();
                 let draining = reason.is_some();
                 let result = sender.send_server_msg_observing(ServerToClientMsg::Exit { exit_reason: reason.map_or(ExitReason::Disconnect, ExitReason::Error) }, yinz_ipc::MAX_IPC_FRAME_LEN, || {}, || {});
-                if draining { shutdown(if result.is_ok() { libc::SHUT_WR } else { libc::SHUT_RDWR }); }
+                if draining { shutdown(if result.is_ok() { Shutdown::Write } else { Shutdown::Both }); }
             }
             let elapsed = started_at.elapsed();
             if let Some((suppressed, max_suppressed)) = slow_warnings.record(Instant::now(), elapsed) {
@@ -1998,7 +1997,6 @@ impl ClientTransport for ServerOsInputOutput {
         true
     }
     fn abort_native_drain(&self, client: ClientId, observed: Option<Instant>) -> bool {
-        use std::os::fd::AsRawFd;
         let senders = self.write_client_senders();
         let Some(sender) = senders.get(&client) else {
             return true;
@@ -2008,15 +2006,13 @@ impl ClientTransport for ServerOsInputOutput {
             .drain
             .is_some_and(|(_, at)| observed.is_none_or(|t| t == at))
         {
-            unsafe {
-                libc::shutdown(sender.stream_fd.as_raw_fd(), libc::SHUT_RDWR);
-            }
+            // The peer may already have gone.
+            let _ = shutdown(&sender.stream_fd, Shutdown::Both);
             return true;
         }
         false
     }
     fn classify_provisional(&self, client: ClientId) -> Result<yinz_bus::native_update::Transport> {
-        use std::os::fd::AsRawFd;
         let senders = self.write_client_senders();
         let sender = senders.get(&client).context("no provisional writer")?;
         let fd = sender.stream_fd.try_clone();
@@ -2045,7 +2041,7 @@ impl ClientTransport for ServerOsInputOutput {
         let fd = fd.context("duplicate provisional socket")?;
         Ok(yinz_bus::native_update::Transport::new(move || {
             // The descriptor is owned by this transport and can never designate a retry.
-            unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
+            let _ = shutdown(&fd, Shutdown::Both);
             queue.close();
         }))
     }

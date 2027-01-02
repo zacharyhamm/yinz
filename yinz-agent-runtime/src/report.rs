@@ -263,7 +263,7 @@ pub fn reporting_watchdog(trace: Arc<Mutex<ReportTrace>>) -> Result<()> {
         .spawn(move || {
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
             // No destructors, logger flushing, or atexit handlers on the failure bound.
-            unsafe { libc::_exit(1) }
+            yinz_sys::process::exit_immediately(1)
         })
         .context("start hook deadline")?;
     // A separate observer records a stalled stage at the slow threshold, without delaying
@@ -296,7 +296,7 @@ pub fn reporting_watchdog(trace: Arc<Mutex<ReportTrace>>) -> Result<()> {
                 t.record(t.stage, t.stage_started.elapsed(), "timeout");
                 t.record_outcome(false);
             }
-            unsafe { libc::_exit(1) }
+            yinz_sys::process::exit_immediately(1)
         })
         .context("start hook observer")?;
     Ok(())

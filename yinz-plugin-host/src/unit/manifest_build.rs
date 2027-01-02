@@ -1,4 +1,5 @@
 use super::*;
+use rustix::process::{test_kill_process, waitpid, Pid, WaitOptions};
 use std::{fs, os::unix::net::UnixStream};
 use yinz_test_support::{default_timeout, write_warm_script};
 
@@ -62,10 +63,7 @@ fn manifest_build_inheritable_resource_closes_before_compiler_finishes() {
     let (mut reader, writer) = UnixStream::pair().unwrap();
     reader.set_read_timeout(Some(default_timeout())).unwrap();
     // Deliberately reproduce an inheritable descriptor during a handoff.
-    assert_eq!(
-        unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFD, 0) },
-        0
-    );
+    rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::empty()).unwrap();
     let job = yinz_bus::global_async_runtime::get_tokio_runtime().spawn_blocking({
         let root = root.clone();
         move || run(&root, &command(), "source", None, || false, TIMEOUT)
@@ -114,24 +112,17 @@ echo $! > descendant
             result.unwrap();
         }
         let pid = |file| {
-            fs::read_to_string(root.join(file))
-                .unwrap()
-                .trim()
-                .parse::<i32>()
-                .unwrap()
+            let pid = fs::read_to_string(root.join(file)).unwrap();
+            Pid::from_raw(pid.trim().parse().unwrap()).unwrap()
         };
         let leader = pid("pid");
         assert_eq!(
-            unsafe { libc::waitpid(leader, std::ptr::null_mut(), libc::WNOHANG) },
-            -1
-        );
-        assert_eq!(
-            io::Error::last_os_error().raw_os_error(),
-            Some(libc::ECHILD)
+            waitpid(Some(leader), WaitOptions::NOHANG).unwrap_err(),
+            rustix::io::Errno::CHILD
         );
         let child = pid("descendant");
         let deadline = Instant::now() + default_timeout();
-        while unsafe { libc::kill(child, 0) } == 0 {
+        while test_kill_process(child).is_ok() {
             #[cfg(target_os = "linux")]
             if fs::read_to_string(format!("/proc/{child}/stat")).is_ok_and(|s| s.contains(") Z ")) {
                 break;

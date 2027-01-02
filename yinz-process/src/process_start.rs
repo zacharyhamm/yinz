@@ -29,9 +29,8 @@ pub fn started_unix_ms(token: u64) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let stat = std::fs::read_to_string("/proc/stat").ok()?;
-        // SAFETY: sysconf has no preconditions and only reads a configuration value.
-        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        unix_ms_from_ticks(parse_btime(&stat)?, token, u64::try_from(ticks).ok()?)
+        let ticks = rustix::param::clock_ticks_per_second();
+        unix_ms_from_ticks(parse_btime(&stat)?, token, ticks)
     }
     #[cfg(not(target_os = "linux"))]
     {

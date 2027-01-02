@@ -32,7 +32,7 @@ impl Window {
 
     fn draw(&self, renderer: &mut Renderer, frame: Frame<'_>) -> Vec<u8> {
         renderer.draw_retained(&self.retained, self.cache.atlases(), TARGET, frame);
-        assert_eq!(unsafe { renderer.gl.get_error() }, glow::NO_ERROR);
+        assert_eq!(renderer.gl.error(), glow::NO_ERROR);
         read_framebuffer(renderer)
     }
 
@@ -321,6 +321,10 @@ fn a_picture_is_over_the_cells_and_under_what_the_window_puts_over_them() {
 }
 
 #[test]
+#[expect(
+    unsafe_code,
+    reason = "only this test asks GL whether a texture exists"
+)]
 fn a_picture_has_one_texture_until_its_app_is_not_drawn() {
     with_renderer(|renderer| {
         let window = Window::new();
@@ -360,7 +364,8 @@ fn a_picture_has_one_texture_until_its_app_is_not_drawn() {
         let gone = texture(renderer, 1).unwrap();
         window.pictures(renderer, &[other()]);
         assert_eq!(renderer.pictures.len(), 1);
-        assert!(!unsafe { renderer.gl.is_texture(gone) });
+        // SAFETY: the context is current, and the call only takes a name.
+        assert!(!unsafe { renderer.gl.raw().is_texture(gone) });
         assert_eq!(window.pictures(renderer, &[]), text);
         assert!(renderer.pictures.is_empty());
         // It comes back with the picture that it had.
@@ -374,7 +379,7 @@ fn a_picture_that_no_texture_can_hold_leaves_the_text() {
     with_renderer(|renderer| {
         let window = Window::new();
         let text = window.pictures(renderer, &[]);
-        let width = unsafe { renderer.gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) } as u32 + 1;
+        let width = renderer.gl.max_texture_size() as u32 + 1;
         let pixels = vec![COLOR; width as usize];
         let wide = || picture(&pixels, (width, 1), (0, 0));
         assert_eq!(window.pictures(renderer, &[wide()]), text);

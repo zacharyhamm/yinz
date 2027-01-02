@@ -6,6 +6,8 @@
 //! [`Runs`] owns the runs this server holds and which pane each one is on. It records agent events on
 //! them, writes them to the store, and repairs stored history.
 
+#![forbid(unsafe_code)]
+
 mod plugin;
 pub use plugin::AgentService;
 mod capture;

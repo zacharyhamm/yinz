@@ -1,8 +1,16 @@
 //! Existing transport for Unix targets without the shared process supervisor.
 use super::*;
+use nix::{
+    errno::Errno,
+    poll::{poll, PollFd, PollFlags, PollTimeout},
+};
+use rustix::{
+    fs::{fcntl_getfl, fcntl_setfl, OFlags},
+    process::{kill_process_group, Pid, Signal},
+};
 use std::{
     io::{self, Write},
-    os::{fd::AsRawFd, unix::process::CommandExt},
+    os::{fd::AsFd, unix::process::CommandExt},
     process::{Child, ChildStdin, ChildStdout, Stdio},
     sync::Mutex,
     time::Duration,
@@ -12,7 +20,7 @@ pub(crate) struct Process(Mutex<Owner>);
 
 struct Owner {
     child: Child,
-    group: libc::pid_t,
+    group: Pid,
     phase: Retirement,
     #[cfg(test)]
     history: Arc<Mutex<Vec<&'static str>>>,
@@ -35,26 +43,14 @@ enum Retirement {
     target_os = "solaris",
     target_os = "android"
 ))]
-fn exited(pid: libc::pid_t) -> io::Result<Option<bool>> {
-    loop {
-        // SAFETY: waitid fills the zeroed result for the specified child only.
-        let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
-        if unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as _,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-            )
-        } == 0
-        {
-            return Ok(Some(info.si_signo != 0 && unsafe { info.si_pid() } == pid));
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
+fn exited(pid: Pid) -> io::Result<Option<bool>> {
+    use rustix::{
+        io::retry_on_intr,
+        process::{waitid, WaitId, WaitIdOptions},
+    };
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    let event = retry_on_intr(|| waitid(WaitId::Pid(pid), options))?;
+    Ok(Some(event.is_some()))
 }
 
 #[cfg(not(any(
@@ -66,7 +62,7 @@ fn exited(pid: libc::pid_t) -> io::Result<Option<bool>> {
     target_os = "solaris",
     target_os = "android"
 )))]
-fn exited(_: libc::pid_t) -> io::Result<Option<bool>> {
+fn exited(_: Pid) -> io::Result<Option<bool>> {
     Ok(None)
 }
 
@@ -82,8 +78,8 @@ impl Owner {
                     return Ok(None);
                 }
                 if observed != Some(true) {
-                    // SAFETY: group is our unreaped process-group leader.
-                    let _ = unsafe { libc::kill(-group, libc::SIGKILL) };
+                    // The group's leader is our unreaped child.
+                    let _ = kill_process_group(group, Signal::KILL);
                     let _ = self.child.kill();
                     if observed.is_some() {
                         let until = Instant::now() + Duration::from_secs(2);
@@ -97,7 +93,7 @@ impl Owner {
                 }
                 // A natural exit leaves the rest of the group alive. Never signal
                 // after initiating the first consuming wait, even on retry.
-                let _ = unsafe { libc::kill(-group, libc::SIGKILL) };
+                let _ = kill_process_group(group, Signal::KILL);
                 #[cfg(test)]
                 self.history.lock().unwrap().push("group");
                 self.phase = Retirement::Reaping;
@@ -151,8 +147,8 @@ impl Process {
         self.poll(true).context("check worker exit")
     }
     #[cfg(test)]
-    pub(super) fn pid(&self) -> u32 {
-        self.0.lock().unwrap().child.id()
+    fn group(&self) -> Pid {
+        self.0.lock().unwrap().group
     }
     #[cfg(test)]
     pub(super) fn history(&self) -> Arc<Mutex<Vec<&'static str>>> {
@@ -206,7 +202,7 @@ impl Transport {
             .process_group(0)
             .spawn()
             .with_context(|| format!("spawn {label}"))?;
-        let group = child.id() as libc::pid_t;
+        let group = Pid::from_child(&child);
         let process = Arc::new(Process(Mutex::new(Owner {
             child,
             group,
@@ -384,53 +380,29 @@ impl Transport {
         deadline: Instant,
         writing: bool,
     ) -> Result<()> {
-        let mut descriptors = [
-            libc::pollfd {
-                fd: if writing { self.input.as_raw_fd() } else { -1 },
-                events: libc::POLLOUT,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: self.output.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: self.errors.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
+        let mut descriptors = vec![
+            PollFd::new(self.output.as_fd(), PollFlags::POLLIN),
+            PollFd::new(self.errors.as_fd(), PollFlags::POLLIN),
         ];
+        if writing {
+            descriptors.push(PollFd::new(self.input.as_fd(), PollFlags::POLLOUT));
+        }
         let wait = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(10));
-        let timeout = wait.as_millis() as libc::c_int;
-        let result = unsafe {
-            libc::poll(
-                descriptors.as_mut_ptr(),
-                descriptors.len() as libc::nfds_t,
-                timeout,
-            )
-        };
-        let error = (result < 0).then(io::Error::last_os_error);
-
-        if let Some(error) = error
-            && error.kind() != io::ErrorKind::Interrupted
-        {
-            return Err(error).context("poll runner pipes");
+        let timeout = PollTimeout::try_from(wait).context("limit runner poll")?;
+        match poll(&mut descriptors, timeout) {
+            Ok(_) | Err(Errno::EINTR) => Ok(()),
+            Err(error) => Err(io::Error::from(error)).context("poll runner pipes"),
         }
-        Ok(())
     }
 }
 
-pub(super) fn nonblocking(pipe: &impl AsRawFd) -> Result<()> {
-    let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0
-        || unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-    {
-        return Err(io::Error::last_os_error()).context("set runner pipe nonblocking");
-    }
-    Ok(())
+pub(super) fn nonblocking(pipe: &impl AsFd) -> Result<()> {
+    fcntl_getfl(pipe)
+        .and_then(|flags| fcntl_setfl(pipe, flags | OFlags::NONBLOCK))
+        .map_err(io::Error::from)
+        .context("set runner pipe nonblocking")
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -458,26 +430,22 @@ fn plugin_runners_unix_group_after_exit() {
         let mut command = Command::new(&peer);
         command.arg("registry-leader");
         let (process, mut transport) = Transport::spawn_mode(command).unwrap();
-        let group = process.pid() as i32;
-        assert_ne!(group, unsafe { libc::getpgrp() });
+        let leader = process.group();
+        let group = leader.as_raw_pid();
+        assert_ne!(leader, rustix::process::getpgrp());
         let ack = |pipe: &mut ChildStdout| {
             let mut line = String::new();
             let deadline = Instant::now() + Duration::from_secs(15);
             let mut reader = io::BufReader::new(pipe);
             loop {
-                let mut fd = libc::pollfd {
-                    fd: reader.get_ref().as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let timeout = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis() as i32;
-                let result = unsafe { libc::poll(&mut fd, 1, timeout) };
-                if result < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
+                let timeout =
+                    PollTimeout::try_from(deadline.saturating_duration_since(Instant::now()))
+                        .unwrap();
+                let pipe = PollFd::new(reader.get_ref().as_fd(), PollFlags::POLLIN);
+                match poll(&mut [pipe], timeout) {
+                    Err(Errno::EINTR) => continue,
+                    ready => assert!(ready.unwrap() > 0, "timed out waiting for group membership"),
                 }
-                assert!(result > 0, "timed out waiting for group membership");
                 match reader.read_line(&mut line) {
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                     result => {
@@ -503,7 +471,7 @@ fn plugin_runners_unix_group_after_exit() {
         if !matches!(case, "live") {
             transport.input.write_all(b"x").unwrap();
             let deadline = Instant::now() + Duration::from_secs(15);
-            while exited(group).unwrap() != Some(true) {
+            while exited(leader).unwrap() != Some(true) {
                 assert!(Instant::now() < deadline);
                 std::thread::yield_now();
             }

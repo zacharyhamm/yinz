@@ -30,6 +30,7 @@ use yinz_agent_runtime::report::ReportLog;
 use yinz_runtime::consts::VERSION;
 use yinz_runtime::errors::prelude::*;
 use yinz_runtime::shared::ensure_secure_dir;
+use yinz_sys::child::{ChildSetup, Step};
 
 use super::input::{InputWriter, Queued, FAREWELL};
 use super::protocol::{
@@ -155,12 +156,6 @@ fn write_wire(wire: &Wire, write: impl FnOnce(&mut WireWriter<'_>) -> Result<()>
             .non_fatal();
     }
     result
-}
-
-/// A `File` view of a descriptor owned by someone else. Never closes it.
-pub(super) fn borrow_fd(fd: std::os::unix::io::RawFd) -> std::mem::ManuallyDrop<std::fs::File> {
-    use std::os::unix::io::FromRawFd;
-    std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
 fn read_control(reader: &mut UnixStream) -> Result<Option<ServerToBrokerMsg>> {
@@ -975,7 +970,7 @@ fn catch_up_and_attach(
     // `RemoteConn`. The ticker only reports changes, so without this a pane
     // whose cwd and command are steady would look unknown until something about
     // it happened to change.
-    let mut probe = super::status::probe(session.master_fd(), session.child_pid);
+    let mut probe = super::status::probe(session.master(), session.child_pid);
     probe.detected_theme = session
         .detected_theme
         .lock()
@@ -1154,7 +1149,7 @@ pub(super) fn start_status_pump(session: Arc<PaneSession>) -> Result<()> {
                 {
                     return;
                 }
-                let pid = super::status::foreground_pid(session.master_fd(), session.child_pid)
+                let pid = super::status::foreground_pid(session.master(), session.child_pid)
                     .unwrap_or(session.child_pid)
                     .get();
                 let full_scan = std::time::Instant::now() >= next_scan;
@@ -1168,7 +1163,7 @@ pub(super) fn start_status_pump(session: Arc<PaneSession>) -> Result<()> {
                 if full_scan {
                     next_scan = std::time::Instant::now() + STATUS_INTERVAL;
                 }
-                let mut probe = super::status::probe(session.master_fd(), session.child_pid);
+                let mut probe = super::status::probe(session.master(), session.child_pid);
                 // A queued reply may belong to a job that exited before this
                 // poll. Never attach it to the newly sampled process group.
                 probe.detected_theme =
@@ -1250,10 +1245,9 @@ pub(super) fn start_output_pump(session: Arc<PaneSession>) -> Result<()> {
     thread::Builder::new()
         .name("remote-pane-output".to_owned())
         .spawn(move || {
-            let mut master = borrow_fd(session.master_fd());
             let mut buf = [0u8; MAX_STREAM_PAYLOAD];
             loop {
-                match master.read(&mut buf) {
+                match nix::unistd::read(session.master(), &mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
                         let chunk = &buf[..n];
@@ -1268,10 +1262,10 @@ pub(super) fn start_output_pump(session: Arc<PaneSession>) -> Result<()> {
                             session.detach_if(generation);
                         }
                     },
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(nix::errno::Errno::EINTR) => continue,
                     // The master does not block: see `PaneSession::make_master_nonblocking`.
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        wait_for_output(session.master_fd());
+                    Err(nix::errno::Errno::EAGAIN) => {
+                        wait_for_output(session.master());
                     },
                     // `EIO` rather than EOF is what a master gives once the last
                     // slave is closed, so this is the ordinary end, not a fault.
@@ -1289,10 +1283,8 @@ pub(super) fn start_output_pump(session: Arc<PaneSession>) -> Result<()> {
 }
 
 /// Return once a pty has something to read, or has come to its end.
-fn wait_for_output(master_fd: std::os::fd::RawFd) {
+fn wait_for_output(master: std::os::fd::BorrowedFd<'_>) {
     use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
-    // SAFETY: the caller's session keeps the descriptor open.
-    let master = unsafe { std::os::fd::BorrowedFd::borrow_raw(master_fd) };
     let mut ready = [PollFd::new(master, PollFlags::POLLIN)];
     match poll(&mut ready, PollTimeout::NONE) {
         Ok(_) | Err(nix::errno::Errno::EINTR) => {},
@@ -1795,17 +1787,11 @@ fn spawn_detached_broker(socket: &std::path::Path) -> Result<()> {
         .arg("serve")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    unsafe {
-        use std::os::unix::process::CommandExt;
+        .stderr(std::process::Stdio::null())
         // Its own session, so it outlives the ssh that started it. Without this
         // the broker — and every pane on this machine — would die with the
         // bootstrap connection.
-        command.pre_exec(|| {
-            let _ = nix::unistd::setsid();
-            Ok(())
-        });
-    }
+        .child_setup([Step::NewSession]);
     command
         .spawn()
         .with_context(|| format!("failed to start a broker listening on {}", socket.display()))?;

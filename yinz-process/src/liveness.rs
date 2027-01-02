@@ -47,15 +47,11 @@ fn probe_pid(raw: i32) -> Result<bool> {
 #[cfg(target_os = "linux")]
 fn pidfd_exited(pid: i32) -> Option<bool> {
     use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
-    use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+    use rustix::process::{pidfd_open, Pid, PidfdFlags};
+    use std::os::fd::AsFd;
 
-    // SAFETY: pidfd_open takes only scalar arguments. Zero flags select the whole process.
-    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
-    if raw < 0 {
-        return None;
-    }
-    // SAFETY: a successful pidfd_open returns a new descriptor owned by this caller.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+    // Empty flags select the whole process.
+    let fd = pidfd_open(Pid::from_raw(pid)?, PidfdFlags::empty()).ok()?;
     let mut fds = [PollFd::new(fd.as_fd(), PollFlags::POLLIN)];
     match poll(&mut fds, PollTimeout::ZERO).ok()? {
         0 => Some(false),
@@ -147,24 +143,10 @@ fn terminated(pid: i32) -> Option<bool> {
 }
 
 /// Whether the process has terminated and only waits to be reaped, or `None` when it could not
-/// be read. sysinfo cannot tell here: XNU finds a zombie only when this query's argument is
-/// nonzero, and sysinfo passes zero.
+/// be read. sysinfo cannot tell here.
 #[cfg(target_os = "macos")]
 fn terminated(pid: i32) -> Option<bool> {
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-    let size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
-    // SAFETY: the buffer is writable for the size passed with it.
-    let read = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDTBSDINFO,
-            1,
-            info.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    // SAFETY: the kernel filled the whole structure, and zeroes are valid for it anyway.
-    (read == size).then(|| unsafe { info.assume_init() }.pbi_status == libc::SZOMB)
+    yinz_sys::macos::is_zombie(pid)
 }
 
 /// While its parent reaps it, a zombie is briefly `Dead` (`X`) and still

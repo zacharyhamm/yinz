@@ -247,7 +247,7 @@ impl Update {
         );
         let (width, height) = (width as usize, height as usize);
         let mut pixels = vec![0_u32; width * height];
-        let bytes = bytes_mut(&mut pixels);
+        let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut pixels);
         let length = file.metadata().context("read the size of a picture")?.len();
         ensure!(
             length >= bytes.len() as u64,
@@ -282,7 +282,7 @@ impl Outbox {
             return send(socket, &message(2, [0; 3]), None)
                 .context("send that there is no picture");
         };
-        let bytes = bytes(picture.pixels());
+        let bytes: &[u8] = bytemuck::cast_slice(picture.pixels());
         let file = &mut self.files[self.next];
         // Sealed memory keeps its size.
         let fits = match file {
@@ -313,16 +313,6 @@ fn memory(contents: &[u8]) -> anyhow::Result<File> {
     fcntl_add_seals(&file, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)
         .context("seal a picture's memory")?;
     Ok(file)
-}
-
-fn bytes(pixels: &[u32]) -> &[u8] {
-    // SAFETY: the bytes are the same memory, and every byte of a `u32` is initialized.
-    unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast(), size_of_val(pixels)) }
-}
-
-fn bytes_mut(pixels: &mut [u32]) -> &mut [u8] {
-    // SAFETY: the bytes are the same memory, and any four bytes are a `u32`.
-    unsafe { std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast(), size_of_val(pixels)) }
 }
 
 #[cfg(test)]

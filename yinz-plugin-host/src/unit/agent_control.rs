@@ -1217,8 +1217,7 @@ fn bubblewrap_preparation_validates_each_distinct_checkout_once() {
             &crate::test_env::test_paths(),
         );
         for malformed in ["", "/tmp", "/tmp\n/tmp\n/tmp", "relative\nrelative"] {
-            // FIXME: Audit that the environment access only happens in single-threaded code.
-            unsafe { std::env::set_var("YINZ_TEST_GIT_OUTPUT", malformed) };
+            std::fs::write(directory.join("git-output"), malformed).unwrap();
             assert!(environment.validate_cwd(&root).is_err());
         }
         return;
@@ -1255,8 +1254,9 @@ fn bubblewrap_preparation_validates_each_distinct_checkout_once() {
 case "$*" in
     *"rev-parse --path-format=absolute --absolute-git-dir --git-common-dir")
         printf 'metadata\n' >> "$YINZ_TEST_BWRAP_VALIDATION/calls"
-        if [ "${YINZ_TEST_GIT_OUTPUT+x}" = x ]; then
-            printf '%s\n' "$YINZ_TEST_GIT_OUTPUT"
+        if [ -e "$YINZ_TEST_BWRAP_VALIDATION/git-output" ]; then
+            cat "$YINZ_TEST_BWRAP_VALIDATION/git-output"
+            echo
             exit 0
         fi
         ;;

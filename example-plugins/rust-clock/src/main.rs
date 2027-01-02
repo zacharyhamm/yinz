@@ -1,5 +1,7 @@
 //! Stage the binary beside plugin.kdl after each build. The fixed probe uses RunCommands.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use yinz_plugin_sdk::{
     run,

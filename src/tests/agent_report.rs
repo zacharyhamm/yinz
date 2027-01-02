@@ -1,4 +1,7 @@
 //! Real reporter processes and fake peers. No sleeps: sockets and gates synchronize the tests.
+
+#![forbid(unsafe_code)]
+
 use interprocess::local_socket::{prelude::*, GenericFilePath, ListenerOptions};
 use interprocess::TryClone;
 use std::{
@@ -543,7 +546,8 @@ fn check_standalone_hook(case: &str, output: std::process::Output) -> Result<(),
 #[test]
 fn standalone_codex_hooks_reject_reference_less_panes() {
     use std::io::{BufRead, BufReader, Read};
-    use std::os::unix::{net::UnixStream, process::CommandExt};
+    use std::os::unix::net::UnixStream;
+    use yinz_sys::child::{ChildSetup, Step};
 
     const CHILD_ENV: &str = "YINZ_TEST_CODEX_PANE";
     if let Some(root) = std::env::var_os(CHILD_ENV) {
@@ -608,9 +612,9 @@ fn standalone_codex_hooks_reject_reference_less_panes() {
                     "empty-remote-token" => {
                         reporter.env("YINZ_REMOTE_PANE_TOKEN", "");
                     },
-                    "detached-daemon" => unsafe {
+                    "detached-daemon" => {
                         // Keep the live pane and its environment, but leave its Unix session.
-                        reporter.pre_exec(|| nix::unistd::setsid().map(|_| ()).map_err(Into::into));
+                        reporter.child_setup([Step::NewSession]);
                     },
                     _ => {},
                 }

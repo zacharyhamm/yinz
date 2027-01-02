@@ -210,6 +210,8 @@
 //! Zig. That has not been tried, because no Zig toolchain was available. If it fails, source updates
 //! do not work until it is fixed.
 
+#![forbid(unsafe_code)]
+
 mod bridge;
 mod endpoint;
 mod helper;

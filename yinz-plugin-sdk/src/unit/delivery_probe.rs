@@ -1,39 +1,23 @@
 //! Process-local instrumentation for the host's opt-in delivery test.
 //! Only the test binary and sdk_runner install the counting allocator.
+use rustix::time::{clock_gettime, ClockId};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
-    ffi::c_long,
     sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed},
 };
 
-// The SDK has no libc dependency. Both processes need the same monotonic epoch.
-#[repr(C)]
-struct Timespec {
-    seconds: c_long,
-    nanos: c_long,
-}
-unsafe extern "C" {
-    fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+fn nanos(clock: ClockId) -> u64 {
+    let time = clock_gettime(clock);
+    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }
 
-fn nanos(clock: i32) -> u64 {
-    let mut time = Timespec {
-        seconds: 0,
-        nanos: 0,
-    };
-    // SAFETY: time is a writable native timespec on Linux and macOS.
-    assert_eq!(unsafe { clock_gettime(clock, &mut time) }, 0);
-    time.seconds as u64 * 1_000_000_000 + time.nanos as u64
-}
-
+// Both processes need the same epoch, which Instant does not expose.
 pub fn wall() -> u64 {
-    // CLOCK_MONOTONIC
-    nanos(if cfg!(target_os = "linux") { 1 } else { 6 })
+    nanos(ClockId::Monotonic)
 }
 
 fn cpu() -> u64 {
-    // CLOCK_THREAD_CPUTIME_ID
-    nanos(if cfg!(target_os = "linux") { 3 } else { 16 })
+    nanos(ClockId::ThreadCPUTime)
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -56,10 +40,12 @@ fn record(old: usize, new: usize) {
     }
 }
 
+#[expect(unsafe_code, reason = "a global allocator is an unsafe trait")]
 // SAFETY: all pointers and layouts pass through unchanged to System. The
-// counters only use atomics, including during allocator initialization.
+// counters only use atomics, so they never allocate or unwind.
 unsafe impl GlobalAlloc for Counter {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's layout has a nonzero size, as System requires.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
             record(0, layout.size());
@@ -67,6 +53,7 @@ unsafe impl GlobalAlloc for Counter {
         ptr
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's layout has a nonzero size, as System requires.
         let ptr = unsafe { System.alloc_zeroed(layout) };
         if !ptr.is_null() {
             record(0, layout.size());
@@ -74,6 +61,8 @@ unsafe impl GlobalAlloc for Counter {
         ptr
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: `ptr` came from System through this allocator, with this layout.
+        // The caller guarantees a valid new size.
         let next = unsafe { System.realloc(ptr, layout, size) };
         if !next.is_null() {
             record(layout.size(), size);
@@ -84,6 +73,7 @@ unsafe impl GlobalAlloc for Counter {
         if ACTIVE.load(Relaxed) {
             LIVE.fetch_sub(layout.size() as i64, Relaxed);
         }
+        // SAFETY: `ptr` came from System through this allocator, with this layout.
         unsafe { System.dealloc(ptr, layout) }
     }
 }

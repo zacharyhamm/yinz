@@ -1,5 +1,8 @@
 //! One instance per client. Press s to subscribe, a to activate the first
 //! button, or p to try the previous button after a replacement.
+
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use yinz_plugin_sdk::{
     types::{data::EventType, keys::BareKey},

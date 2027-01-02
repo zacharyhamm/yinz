@@ -6,15 +6,8 @@ use super::{
 };
 use std::{
     error::Error,
-    ffi::CString,
     fs::{self, File, Metadata, Permissions},
-    os::{
-        fd::AsRawFd,
-        unix::{
-            ffi::OsStrExt,
-            fs::{symlink, MetadataExt, PermissionsExt},
-        },
-    },
+    os::unix::fs::{symlink, MetadataExt, PermissionsExt},
     process::Command,
 };
 use tempfile::tempdir;
@@ -245,9 +238,7 @@ fn selection_and_descriptor_rules() {
     }
     refused(root, None, "regular file");
     let fifo = root.join("fifo");
-    let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-    // SAFETY: live NUL-terminated name in the owned fixture.
-    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
     refused(&fifo, None, "regular file");
 }
 
@@ -496,8 +487,9 @@ fn native_byte_limits() {
     let Some(t) = reader_fixture() else { return };
     let path = t.path().join("plugin.kdl");
     let parent = File::open(t.path()).unwrap();
-    // SAFETY: the directory stays open throughout the query.
-    let limit = unsafe { libc::fpathconf(parent.as_raw_fd(), libc::_PC_NAME_MAX) };
+    let limit = nix::unistd::fpathconf(&parent, nix::unistd::PathconfVar::NAME_MAX)
+        .unwrap()
+        .unwrap();
     assert!(limit > 0);
     let limit = limit as usize;
     let exact = "é".repeat(limit / 2) + &"x".repeat(limit % 2);
@@ -692,7 +684,7 @@ impl Restore {
     fn new(path: &Path) -> Self {
         let ancestor = File::open(path).unwrap();
         let meta = ancestor.metadata().unwrap();
-        assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+        assert_eq!(meta.uid(), nix::unistd::geteuid().as_raw());
         Self {
             ancestor,
             mode: meta.permissions(),

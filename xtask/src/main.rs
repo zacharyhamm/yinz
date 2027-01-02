@@ -6,6 +6,8 @@
 //!
 //! This binary is integrated into the `cargo` command line by using an alias in `.cargo/config`.
 
+#![forbid(unsafe_code)]
+
 mod bench;
 mod build;
 mod ci;

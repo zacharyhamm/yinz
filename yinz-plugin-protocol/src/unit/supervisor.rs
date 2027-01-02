@@ -127,16 +127,13 @@ fi
             ProcessStatus::Running
         ));
         for fd in [
-            pipes.stdin.as_raw_fd(),
-            pipes.stdout.as_raw_fd(),
-            pipes.stderr.as_raw_fd(),
+            pipes.stdin.as_fd(),
+            pipes.stdout.as_fd(),
+            pipes.stderr.as_fd(),
         ] {
             assert_ne!(descriptor_flags(fd).unwrap() & libc::O_NONBLOCK, 0);
         }
-        assert_ne!(
-            descriptor_flags(pipes.stdout.as_raw_fd()).unwrap() & libc::O_APPEND,
-            0
-        );
+        assert_ne!(descriptor_flags(&pipes.stdout).unwrap() & libc::O_APPEND, 0);
         pipes.stdin.write_all(b"message through stdin\n").unwrap();
         let expected = [
             path.as_os_str().as_bytes(),
@@ -187,9 +184,9 @@ fi
             );
         });
         for fd in [
-            pipes.stdin.as_raw_fd(),
-            pipes.stdout.as_raw_fd(),
-            pipes.stderr.as_raw_fd(),
+            pipes.stdin.as_fd(),
+            pipes.stdout.as_fd(),
+            pipes.stderr.as_fd(),
         ] {
             assert_ne!(descriptor_flags(fd).unwrap() & libc::O_NONBLOCK, 0);
         }
@@ -207,6 +204,26 @@ mod process {
             .err()
             .expect("the missing executable must fail during spawn");
         assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
+    }
+
+    // nix observes the exit first and cannot name this signal.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn death_by_realtime_signal_is_observed_and_stays_waitable() {
+        let signal = libc::SIGRTMIN();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &format!("kill -{signal} $$")])
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        for blocking in [true, false] {
+            let event = wait_event(pid, blocking).unwrap();
+            assert_eq!(
+                event.terminal_exit(pid).unwrap(),
+                Some(NativeExit::Signaled(signal))
+            );
+        }
+        assert_eq!(child.wait().unwrap().signal(), Some(signal));
     }
 
     #[test]

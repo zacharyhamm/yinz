@@ -13,6 +13,8 @@
 //! good helpers of this shape, but it depends on `yinz-server`, so `yinz-server`'s own unit
 //! tests cannot reach them.
 
+#![forbid(unsafe_code)]
+
 use std::fmt;
 use std::io::Write;
 use std::ops::{Deref, DerefMut};

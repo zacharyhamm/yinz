@@ -1,6 +1,8 @@
 //! The plugin host: runs SDK builtins and manifest plugins on pinned executors and turns their
 //! commands into instructions for the other server threads. It talks to the rest of the server
 //! over [`yinz_bus`], using [`yinz_routing`] to dispatch actions. It owns plugin job queues.
+#![forbid(unsafe_code)]
+
 mod agent_provider;
 mod project_provider;
 mod provider_usage;

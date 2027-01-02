@@ -17,7 +17,6 @@ yinz-core = { workspace = true }
 base64-simd = "0.8"
 bytes = { workspace = true }
 flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"] }
-libc = { workspace = true }
 memchr = { workspace = true }
 png = { version = "0.17.16", default-features = false }
 simd-adler32 = "0.3.10"
@@ -25,6 +24,9 @@ sixel-image = { version = "0.2.1", default-features = false }
 sixel-tokenizer = { version = "0.1.0", default-features = false }
 # The file-transmission fixtures in `kitty_graphics::test_support`.
 tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["fs", "mman"] }
 
 [dev-dependencies]
 # Independent reference encoder for the parser's conformance cases.

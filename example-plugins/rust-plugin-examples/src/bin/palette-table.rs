@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use yinz_plugin_sdk::{
     palette::{self, ActionList, Choice, Column, Outcome, Page, Root},
     Capabilities, Host, Plugin,

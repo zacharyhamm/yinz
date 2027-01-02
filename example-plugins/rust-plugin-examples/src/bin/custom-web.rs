@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use yinz_plugin_sdk::{json, Capabilities, Error, Host, Json, Plugin};
 
 struct Web;

@@ -1,5 +1,7 @@
 //! Supported builtin tags, pane policies and shared UI helpers.
 
+#![forbid(unsafe_code)]
+
 pub mod agent_exit;
 pub mod agent_policy;
 pub mod bar_hints;

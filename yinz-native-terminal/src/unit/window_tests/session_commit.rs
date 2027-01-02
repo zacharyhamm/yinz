@@ -2971,7 +2971,7 @@ impl Blocked {
             bytes,
             tx: Some(tx),
             _old: (
-                pending.sender.replace(AttachedSender(writer)),
+                pending.sender.replace(AttachedSender::new(writer)),
                 std::mem::replace(&mut pending.messages, messages),
             ),
         }

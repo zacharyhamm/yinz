@@ -5,10 +5,11 @@ use super::{
     reader, Excerpt, ManifestPathDeclaration as Declaration, ManifestPathField as Field,
     ManifestTextError, NativePathMetadata, PluginManifest,
 };
+use nix::fcntl::AtFlags;
 use std::{
     ffi::{CString, OsStr},
     fmt, io,
-    os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
@@ -448,7 +449,7 @@ fn validate(binding: &Binding<'_>, declaration: Declaration<'_>) -> Result<Valid
         .expect("bound root has a physical path");
     let base = binding.parent();
     // Let the kernel apply path and symlink limits to the declaration alone.
-    match file_type_at(base, relative, 0) {
+    match file_type_at(base, relative, AtFlags::empty()) {
         Ok(kind) if kind != libc::S_IFREG => return Err(refuse(&"not a regular file")),
         Ok(_) => {},
         Err(error) if error.kind() == io::ErrorKind::NotFound && declaration.pre_build => {
@@ -471,14 +472,8 @@ fn validate(binding: &Binding<'_>, declaration: Declaration<'_>) -> Result<Valid
     Ok(Validated::Ready)
 }
 
-fn file_type_at(base: BorrowedFd<'_>, path: &Path, flags: i32) -> io::Result<libc::mode_t> {
-    let name = CString::new(path.as_os_str().as_bytes())?;
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: the name is terminated and fstatat initializes stat on success.
-    if unsafe { libc::fstatat(base.as_raw_fd(), name.as_ptr(), stat.as_mut_ptr(), flags) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { stat.assume_init() }.st_mode & libc::S_IFMT)
+fn file_type_at(base: BorrowedFd<'_>, path: &Path, flags: AtFlags) -> io::Result<libc::mode_t> {
+    Ok(nix::sys::stat::fstatat(base, path, flags)?.st_mode & libc::S_IFMT)
 }
 
 // Open only directories so checking a command never requires read access to it.
@@ -487,29 +482,17 @@ fn file_parent(base: BorrowedFd<'_>, path: &Path) -> io::Result<OwnedFd> {
     let mut leaf = path.file_name().expect("declared filename").to_owned();
     // The full lookup already succeeded. Bound retries if a link changes.
     for _ in 0..=40 {
-        match file_type_at(parent.as_fd(), Path::new(&leaf), libc::AT_SYMLINK_NOFOLLOW)? {
+        match file_type_at(
+            parent.as_fd(),
+            Path::new(&leaf),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        )? {
             libc::S_IFREG => return Ok(parent),
             libc::S_IFLNK => {},
             _ => return Err(io::Error::other("not a regular file")),
         }
-        let name = CString::new(leaf.as_bytes())?;
-        let mut bytes = [0u8; libc::PATH_MAX as usize];
-        // SAFETY: readlinkat writes at most the supplied capacity, without a NUL.
-        let len = unsafe {
-            libc::readlinkat(
-                parent.as_raw_fd(),
-                name.as_ptr(),
-                bytes.as_mut_ptr().cast(),
-                bytes.len(),
-            )
-        };
-        if len < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if len as usize == bytes.len() {
-            return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
-        }
-        let target = Path::new(OsStr::from_bytes(&bytes[..len as usize]));
+        let target = nix::fcntl::readlinkat(&parent, leaf.as_os_str())?;
+        let target = Path::new(&target);
         leaf = target
             .file_name()
             .ok_or_else(|| io::Error::other("not a regular file"))?
@@ -536,7 +519,7 @@ fn check_output(binding: &Binding<'_>, mut path: &Path, root: &Path) -> io::Resu
     let mut longest = 0;
     let parent = loop {
         // A missing target does not make the symlink itself a build output.
-        match file_type_at(binding.parent(), path, libc::AT_SYMLINK_NOFOLLOW) {
+        match file_type_at(binding.parent(), path, AtFlags::AT_SYMLINK_NOFOLLOW) {
             Ok(_) => return Err(io::Error::other("dangling symlink")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {},
             Err(e) => return Err(e),
@@ -553,13 +536,9 @@ fn check_output(binding: &Binding<'_>, mut path: &Path, root: &Path) -> io::Resu
         }
     };
     check_containment(binding, parent.as_fd(), root)?;
-    // SAFETY: the parent directory stays open throughout the query.
-    let limit = unsafe { libc::fpathconf(parent.as_raw_fd(), libc::_PC_NAME_MAX) };
-    if limit <= 0 {
-        return Err(io::Error::other(
-            "cannot determine the maximum filename length",
-        ));
-    }
+    let limit = nix::unistd::fpathconf(parent, nix::unistd::PathconfVar::NAME_MAX)?
+        .filter(|&limit| limit > 0)
+        .ok_or_else(|| io::Error::other("cannot determine the maximum filename length"))?;
     if longest > limit as usize {
         return Err(io::Error::other(format!(
             "filename is {longest} bytes, limit {limit}"

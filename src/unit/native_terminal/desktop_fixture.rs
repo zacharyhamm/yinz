@@ -5,14 +5,13 @@
 //! Shared by the `native_terminal` clipboard suites and the `yinz` binary's restart and SSH tests.
 use std::{
     fs,
-    os::{
-        fd::{AsRawFd, OwnedFd},
-        unix::process::CommandExt,
-    },
+    os::{fd::OwnedFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
+    sync::Arc,
     time::{Duration, Instant},
 };
+use yinz_sys::child::{ChildSetup, Step};
 
 pub(super) struct Desktop {
     pub(super) runtime: PathBuf,
@@ -138,20 +137,12 @@ impl Desktop {
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .process_group(0);
-        let fd = write.as_raw_fd();
-        // SAFETY: dup2 is async-signal-safe and touches only the forked child.
-        unsafe {
-            command.pre_exec(move || {
-                if nix::libc::dup2(fd, 3) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        command.child_setup([Step::Place(Arc::new(write), 3)]);
         self.processes
             .push(command.spawn().expect("start Xwayland"));
         let xwayland = self.processes.len() - 1;
-        drop(write);
+        // The pipe ends when Xwayland does only if this process has no write end.
+        drop(command);
         let mut pipe = fs::File::from(read);
         let flags = nix::fcntl::fcntl(&pipe, nix::fcntl::FcntlArg::F_GETFL).unwrap();
         nix::fcntl::fcntl(

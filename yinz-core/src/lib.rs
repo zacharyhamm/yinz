@@ -11,6 +11,8 @@
 //! `yinz_types::keys::KeyWithModifier` and `yinz_core::keys::KeyWithModifier`, or
 //! `yinz_types::style::Palette` and `yinz_core::style::Palette`, name the same type.
 
+#![forbid(unsafe_code)]
+
 pub mod agent_theme;
 pub mod colors;
 pub mod command;

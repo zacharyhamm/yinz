@@ -50,10 +50,13 @@ fn connect_retries_distinguish_bsd_refusals_from_linux_backpressure() {
 
 #[test]
 fn socket_addresses_reject_nul_and_reserve_the_terminator() {
-    let fits = "x".repeat(YINZ_SOCK_MAX_LENGTH - 3) + "é";
-    let (addr, _) = unix_socket_address(Path::new(&fits)).unwrap();
-    assert_eq!(addr.sun_path.len(), YINZ_SOCK_MAX_LENGTH);
-    assert_eq!(addr.sun_path.last(), Some(&0));
+    let directory = tempfile::tempdir().unwrap();
+    let mut fits = format!("{}/", directory.path().display());
+    fits += &"x".repeat(YINZ_SOCK_MAX_LENGTH - 3 - fits.len());
+    fits.push('é');
+    let socket = nonblocking_unix_stream_socket().unwrap();
+    rustix::net::bind(&socket, &unix_socket_address(Path::new(&fits)).unwrap()).unwrap();
+    std::fs::symlink_metadata(&fits).expect("the whole path names the socket");
     for path in ["session\0other", "\0abstract", &(fits + "x")] {
         let Err(err) = unix_socket_address(Path::new(path)) else {
             panic!("accepted {path:?}");

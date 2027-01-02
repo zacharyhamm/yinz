@@ -96,7 +96,7 @@ esac"#,
             .env("YINZ_TEST_PYTHON", yinz_test_support::python_executable())
             .args(["terminal", "--remote", "loopback"])
             .args(args);
-        let stderr = without_tty(&mut command, &self.native.fixture.path().join(label));
+        let stderr = without_tty(&mut command, &self.native.fixture, label);
         (command, stderr)
     }
 

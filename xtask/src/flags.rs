@@ -44,6 +44,10 @@ xflags::xflags! {
                 optional --run
             }
 
+            /// Look for undefined behavior with Miri. `check` does not run this.
+            cmd miri {
+            }
+
             /// Verify compatibility with the latest stable GitHub release.
             cmd previous-release {
                 /// Use release builds of the local binary and test.
@@ -215,6 +219,7 @@ pub enum CiCmd {
     Check(Check),
     Packages(Packages),
     Regressions(Regressions),
+    Miri(Miri),
     PreviousRelease(PreviousRelease),
     BuildRelease(BuildRelease),
 }
@@ -242,6 +247,9 @@ pub struct Packages;
 pub struct Regressions {
     pub run: bool,
 }
+
+#[derive(Debug)]
+pub struct Miri;
 
 #[derive(Debug)]
 pub struct PreviousRelease {

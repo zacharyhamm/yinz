@@ -7,8 +7,9 @@
 //! dropped if a plain `read` gets there first — so the control socket is always
 //! read with exact-sized reads and never wrapped in a `BufReader`.
 
-use std::io::IoSlice;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::io::{IoSlice, IoSliceMut};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
 use nix::{
@@ -16,6 +17,7 @@ use nix::{
     fcntl::{fcntl, FcntlArg, FdFlag},
     sys::socket::{sendmsg, ControlMessage, MsgFlags},
 };
+use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags};
 use yinz_runtime::errors::prelude::*;
 
 /// Payload byte carrying the descriptor. The value is arbitrary; `sendmsg` needs
@@ -31,14 +33,15 @@ const MAX_HANDOFF_FDS: usize = 4;
 // close the ones hidden by MSG_CTRUNC. Its sockargs(MT_CONTROL) rejects buffers
 // larger than MCLBYTES (2048), so receive that full bound on Apple platforms.
 // https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_syscalls.c
+// rustix skips up to one word to align the buffer, so leave room for that.
 #[cfg(target_vendor = "apple")]
-const HANDOFF_CONTROL_BYTES: usize = 2048;
+const HANDOFF_CONTROL_BYTES: usize = 2048 + std::mem::size_of::<usize>();
 #[cfg(not(target_vendor = "apple"))]
-const HANDOFF_CONTROL_BYTES: usize = nix::sys::socket::cmsg_space::<[RawFd; MAX_HANDOFF_FDS]>();
+const HANDOFF_CONTROL_BYTES: usize = rustix::cmsg_space!(ScmRights(MAX_HANDOFF_FDS));
 
-pub fn send_fd(sock: &UnixStream, fd: RawFd) -> Result<()> {
+pub fn send_fd(sock: &UnixStream, fd: impl AsFd) -> Result<()> {
     let err_context = || "failed to hand off pty descriptor".to_string();
-    let fds = [fd];
+    let fds = [fd.as_fd().as_raw_fd()];
     let cmsgs = [ControlMessage::ScmRights(&fds)];
     let payload = [FD_SENTINEL];
     let iov = [IoSlice::new(&payload)];
@@ -66,114 +69,73 @@ pub fn recv_fd(sock: &UnixStream) -> Result<OwnedFd> {
         target_os = "freebsd",
         target_os = "netbsd"
     ))]
-    let flags = MsgFlags::MSG_CMSG_CLOEXEC;
+    let flags = RecvFlags::CMSG_CLOEXEC;
     #[cfg(not(any(
         target_os = "linux",
         target_os = "android",
         target_os = "freebsd",
         target_os = "netbsd"
     )))]
-    let flags = MsgFlags::empty();
+    let flags = RecvFlags::empty();
 
-    loop {
-        let mut buf = [0u8; 1];
-        let mut iov = libc::iovec {
-            iov_base: buf.as_mut_ptr().cast(),
-            iov_len: buf.len(),
-        };
-        // nix refuses to iterate any SCM_RIGHTS after MSG_CTRUNC, but the kernel
-        // has already installed the descriptors that fit. Receive directly so
-        // they acquire owners even on that error path. usize supplies alignment.
-        let mut cmsg_buffer =
-            [0usize; HANDOFF_CONTROL_BYTES.div_ceil(std::mem::size_of::<usize>())];
-        // SAFETY: msghdr is a C struct valid when zeroed; all buffers below stay
-        // alive for the syscall and the subsequent ancillary-data iteration.
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cmsg_buffer.as_mut_ptr().cast();
-        msg.msg_controllen = std::mem::size_of_val(&cmsg_buffer) as _;
-        let bytes = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, flags.bits()) };
-        if bytes < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error).with_context(err_context);
-        }
-        let mut received: Option<OwnedFd> = None;
-        let mut received_count = 0;
-        // SAFETY: recvmsg populated msg and its aligned control buffer. Bound
-        // each payload by the returned buffer length even on truncation; only
-        // complete RawFds supplied by the kernel become owned descriptors.
-        unsafe {
-            let mut header = libc::CMSG_FIRSTHDR(&msg);
-            while !header.is_null() {
-                let offset = header.cast::<u8>().offset_from(msg.msg_control.cast()) as usize;
-                let len = ((*header).cmsg_len as usize)
-                    .min(msg.msg_controllen as usize - offset)
-                    .saturating_sub(libc::CMSG_LEN(0) as usize);
-                if (*header).cmsg_level == libc::SOL_SOCKET
-                    && (*header).cmsg_type == libc::SCM_RIGHTS
-                {
-                    let data = libc::CMSG_DATA(header).cast::<RawFd>();
-                    for index in 0..len / std::mem::size_of::<RawFd>() {
-                        let owned = OwnedFd::from_raw_fd(data.add(index).read_unaligned());
-                        received_count += 1;
-                        if received.is_none() {
-                            received = Some(owned);
-                        }
-                    }
-                }
-                header = libc::CMSG_NXTHDR(&msg, header);
+    let mut byte = [0u8; 1];
+    let mut space = [MaybeUninit::uninit(); HANDOFF_CONTROL_BYTES];
+    // nix refuses to iterate any SCM_RIGHTS after MSG_CTRUNC, but the kernel has
+    // already installed the descriptors that fit. rustix yields an owner for each
+    // one even then, and the buffer closes those nobody took when it drops.
+    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+    let message = rustix::io::retry_on_intr(|| {
+        recvmsg(
+            sock,
+            &mut [IoSliceMut::new(&mut byte)],
+            &mut ancillary,
+            flags,
+        )
+    })
+    .with_context(err_context)?;
+    let mut received: Option<OwnedFd> = None;
+    let mut received_count = 0;
+    for control in ancillary.drain() {
+        if let RecvAncillaryMessage::ScmRights(descriptors) = control {
+            for descriptor in descriptors {
+                received_count += 1;
+                received.get_or_insert(descriptor);
             }
         }
-        if bytes == 0 {
-            return Err(anyhow!(
-                "control channel closed before the pty descriptor arrived"
-            ))
-            .with_context(err_context);
-        }
-        if msg.msg_flags & libc::MSG_CTRUNC != 0 {
-            return Err(anyhow!("descriptor handoff was truncated")).with_context(err_context);
-        }
-        if received_count > MAX_HANDOFF_FDS {
-            return Err(anyhow!("descriptor handoff carried too many descriptors"))
-                .with_context(err_context);
-        }
-        if buf[0] != FD_SENTINEL {
-            return Err(anyhow!("invalid descriptor handoff sentinel")).with_context(err_context);
-        }
-        let received = received
-            .ok_or_else(|| anyhow!("handoff carried no descriptor"))
-            .with_context(err_context)?;
-        set_cloexec(received.as_raw_fd()).with_context(err_context)?;
-        return Ok(received);
     }
+    if message.bytes == 0 {
+        return Err(anyhow!(
+            "control channel closed before the pty descriptor arrived"
+        ))
+        .with_context(err_context);
+    }
+    if message.flags.contains(ReturnFlags::CTRUNC) {
+        return Err(anyhow!("descriptor handoff was truncated")).with_context(err_context);
+    }
+    if received_count > MAX_HANDOFF_FDS {
+        return Err(anyhow!("descriptor handoff carried too many descriptors"))
+            .with_context(err_context);
+    }
+    if byte[0] != FD_SENTINEL {
+        return Err(anyhow!("invalid descriptor handoff sentinel")).with_context(err_context);
+    }
+    let received = received
+        .ok_or_else(|| anyhow!("handoff carried no descriptor"))
+        .with_context(err_context)?;
+    set_cloexec(&received).with_context(err_context)?;
+    Ok(received)
 }
 
 /// No-op where `MSG_CMSG_CLOEXEC` already did the job, and the close-the-window
 /// fallback where it does not exist.
-pub fn set_cloexec(fd: RawFd) -> Result<()> {
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    let current = fcntl(borrowed, FcntlArg::F_GETFD).context("failed to read fd flags")?;
+pub fn set_cloexec(fd: impl AsFd) -> Result<()> {
+    let current = fcntl(&fd, FcntlArg::F_GETFD).context("failed to read fd flags")?;
     let mut flags = FdFlag::from_bits_truncate(current);
     if flags.contains(FdFlag::FD_CLOEXEC) {
         return Ok(());
     }
     flags.insert(FdFlag::FD_CLOEXEC);
-    fcntl(borrowed, FcntlArg::F_SETFD(flags)).context("failed to set FD_CLOEXEC")?;
-    Ok(())
-}
-
-/// Clear `FD_CLOEXEC` so a descriptor survives `exec`. Used to hand the control
-/// socket to the supervisor on fd 3.
-pub fn clear_cloexec(fd: RawFd) -> Result<()> {
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    let current = fcntl(borrowed, FcntlArg::F_GETFD).context("failed to read fd flags")?;
-    let mut flags = FdFlag::from_bits_truncate(current);
-    flags.remove(FdFlag::FD_CLOEXEC);
-    fcntl(borrowed, FcntlArg::F_SETFD(flags)).context("failed to clear FD_CLOEXEC")?;
+    fcntl(&fd, FcntlArg::F_SETFD(flags)).context("failed to set FD_CLOEXEC")?;
     Ok(())
 }
 

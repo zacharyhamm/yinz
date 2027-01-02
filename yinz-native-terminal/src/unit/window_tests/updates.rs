@@ -776,7 +776,7 @@ fn native_update_progress_unread_active_reply_has_a_bounded_write() {
     assert!(app.recoverable());
     let (mut raw, remote) = UnixStream::pair().unwrap();
     let sender = IpcSenderWithContext::new(Stream::from(raw.try_clone().unwrap()).into());
-    app.sender = Some(AttachedSender(Arc::new(Mutex::new(sender))));
+    app.sender = Some(AttachedSender::new(Arc::new(Mutex::new(sender))));
     let mut peer = Peer {
         rx: IpcReceiverWithContext::new(Stream::from(remote.try_clone().unwrap()).into()),
         staged: None,

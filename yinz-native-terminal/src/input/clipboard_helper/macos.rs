@@ -8,6 +8,7 @@ use yinz_client::update::resume::MAX_RESUME_BYTES;
 
 /// Read text from `pasteboard`. Production passes the general pasteboard; tests
 /// pass a uniquely named one.
+#[expect(unsafe_code, reason = "objc2 leaves every foreign constant unsafe")]
 pub(super) fn read_text(pasteboard: &NSPasteboard) -> ClipboardText {
     autoreleasepool(|_| {
         // AppKit returns complete objects. This call runs in the disposable reader,
@@ -28,6 +29,10 @@ pub(super) fn read_text(pasteboard: &NSPasteboard) -> ClipboardText {
     })
 }
 
+#[expect(
+    unsafe_code,
+    reason = "objc2 leaves calls that write through raw pointers unsafe"
+)]
 fn bounded_utf8(text: &NSString, limit: usize) -> ClipboardText {
     let units = text.len_utf16();
     if units > limit {

@@ -1,5 +1,6 @@
 //! Terminal key protocols: the kitty and legacy key encodings with their byte-level decode
 //! helpers, and the input parser vendored from termwiz.
+#![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
     deny(

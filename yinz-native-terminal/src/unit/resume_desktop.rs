@@ -90,9 +90,9 @@ fn scenario_state(scenario: &str, target: &Monitor) -> WindowState {
 }
 
 struct Opened {
-    window: Arc<Window>,
     surface: glutin::surface::Surface<WindowSurface>,
     context: glutin::context::PossiblyCurrentContext,
+    window: Arc<Window>,
     planned: serde_json::Value,
     last: Option<serde_json::Value>,
 }
@@ -104,6 +104,10 @@ struct Probe {
 }
 
 impl Probe {
+    #[expect(
+        unsafe_code,
+        reason = "glutin leaves the validity of a window handle to its caller"
+    )]
     fn open(&self, event_loop: &ActiveEventLoop) -> Opened {
         let backend = if winit::platform::x11::ActiveEventLoopExtX11::is_x11(event_loop) {
             WindowBackend::X11
@@ -168,17 +172,18 @@ impl Probe {
             )
             .expect("create the reopened window");
         let window = Arc::new(window.expect("a window"));
-        let raw = window.window_handle().unwrap().as_raw();
+        let handle = window.window_handle().unwrap();
         let display = config.display();
         let context =
-            crate::render::graphics::create_context(&display, &config, raw, Platform::current())
+            crate::render::graphics::create_context(&display, &config, handle, Platform::current())
                 .unwrap();
         let size = window.inner_size();
         let attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(
-            raw,
+            handle.as_raw(),
             NonZeroU32::new(size.width).unwrap(),
             NonZeroU32::new(size.height).unwrap(),
         );
+        // SAFETY: the handle borrows the window. `Opened` takes both and drops the surface first.
         let surface = unsafe { display.create_window_surface(&config, &attrs) }.unwrap();
         let context = context.make_current(&surface).unwrap();
         // A Wayland surface maps only with a buffer attached.

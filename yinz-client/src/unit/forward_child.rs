@@ -90,7 +90,7 @@ fn tunnel(root: &Path) {
 
 fn own_children(root: &Path) -> ! {
     // atexit runs in reverse registration order, after the production cleanup callback.
-    assert_eq!(unsafe { nix::libc::atexit(check_cleanup) }, 0);
+    crate::test_support::at_exit(check_cleanup);
     let control = UnixListener::bind(root.join("control")).unwrap();
     // Each child binds its socket before connecting here, so this waits for readiness.
     let ready = |socket: &Path| {

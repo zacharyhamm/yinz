@@ -232,9 +232,11 @@ impl Drop for ProbeChild {
         // An unreaped child reserves its pid. Never signal a reused group
         // after a successful wait, or the launcher's own process group.
         if let Some(pid) = self.0.id() {
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
+            // The group may have exited already.
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pid as i32),
+                nix::sys::signal::Signal::SIGKILL,
+            );
         }
     }
 }

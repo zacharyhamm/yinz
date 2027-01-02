@@ -1,6 +1,8 @@
 //! Process contracts shared by the server bus and its local and remote backends.
 //! This crate contains no spawning, transport, or supervisor implementations.
 
+#![forbid(unsafe_code)]
+
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

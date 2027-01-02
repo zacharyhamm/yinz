@@ -65,15 +65,6 @@ pub(super) fn push_glyph_vertices(
     }
 }
 
-pub(super) fn bytemuck_cast(vertices: &[f32]) -> &[u8] {
-    unsafe {
-        std::slice::from_raw_parts(
-            vertices.as_ptr() as *const u8,
-            std::mem::size_of_val(vertices),
-        )
-    }
-}
-
 pub(super) fn quad_corners(x0: f32, y0: f32, x1: f32, y1: f32) -> [(f32, f32); 6] {
     [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)]
 }

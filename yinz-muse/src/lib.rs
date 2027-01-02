@@ -9,6 +9,9 @@
 //! binding. A session the pane did not start - a subagent's, an observer's, a manual
 //! run's - matches no live binding and is dropped, so a child turn can never flip its
 //! pane's record.
+
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};

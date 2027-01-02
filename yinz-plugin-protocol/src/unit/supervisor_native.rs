@@ -1,3 +1,4 @@
+//! Checks the supervisor's system calls by defining the libc functions it uses.
 #![cfg(all(
     feature = "process-supervisor",
     feature = "test-support",
@@ -6,6 +7,8 @@
 
 #[path = "supervisor_native/fixture.rs"]
 mod fixture;
+#[path = "lifetime.rs"]
+mod lifetime;
 #[path = "supervisor_native/observe.rs"]
 mod observe;
 
@@ -100,7 +103,6 @@ fn exercise(entry: Entry, start: Start) -> Result<()> {
     let mut sentinel;
     let guard = Guard::arm();
     let spawned = ProcessSupervisor::spawn(command);
-    leader.spawn_returned();
     let SpawnedRunner {
         mut supervisor,
         mut pipes,

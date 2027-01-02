@@ -70,14 +70,12 @@ pub trait IpcStream: Read + Write + Send + 'static {
 
 impl IpcStream for LocalSocketStream {
     fn shutdown(&self) -> io::Result<()> {
-        use std::os::fd::{AsFd, AsRawFd};
+        use std::os::fd::AsFd;
         let LocalSocketStream::UdSocket(stream) = self;
-        // SAFETY: `stream` owns a live socket descriptor for the duration of this call.
-        if unsafe { libc::shutdown(stream.as_fd().as_raw_fd(), libc::SHUT_RDWR) } == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        Ok(rustix::net::shutdown(
+            stream.as_fd(),
+            rustix::net::Shutdown::Both,
+        )?)
     }
     fn try_clone_stream(&self) -> io::Result<Box<dyn IpcStream>> {
         use interprocess::TryClone;
@@ -1465,28 +1463,10 @@ fn write_protobuf_message<T: Message>(
     msg.encode(&mut frame)?;
     let result = writer.write_all(&frame);
     if release_pages {
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        discard_frame(frame);
+        // A short-lived CLI writer can leave a full screen dump resident in each glibc arena.
+        yinz_sys::heap::discard(frame);
     }
     result.context("write IPC frame")
-}
-
-/// A short-lived CLI writer can leave a full screen dump resident in each glibc arena.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn discard_frame(mut frame: Vec<u8>) {
-    // SAFETY: sysconf reads a constant system limit.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if page <= 0 {
-        return;
-    }
-    let page = page as usize;
-    let start = frame.as_ptr().align_offset(page);
-    let len = frame.len().saturating_sub(start) / page * page;
-    if len > 0 {
-        // SAFETY: only whole pages inside this exclusively owned byte buffer are discarded.
-        // The write has finished. If the kernel declines, the Vec is freed as usual.
-        unsafe { libc::madvise(frame[start..].as_mut_ptr().cast(), len, libc::MADV_DONTNEED) };
-    }
 }
 
 // Protobuf helper functions

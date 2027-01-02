@@ -5,8 +5,7 @@ use super::{
 use std::{
     ffi::{CStr, CString},
     fmt, io,
-    mem::MaybeUninit,
-    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::Path,
 };
 
@@ -209,7 +208,7 @@ const SEARCH_ACCESS: i32 = libc::O_SEARCH;
 pub(super) fn directory_at(base: BorrowedFd<'_>, path: &Path) -> io::Result<OwnedFd> {
     let name = CString::new(path.as_os_str().as_encoded_bytes())?;
     native::dispatch(Request {
-        fd: base.as_raw_fd(),
+        fd: base,
         call: Call::OpenAt {
             name: if name.is_empty() { c"." } else { &name },
             flags: SEARCH_ACCESS | libc::O_DIRECTORY | libc::O_CLOEXEC,
@@ -242,9 +241,9 @@ pub(super) enum Call<'a> {
     Filesystem,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct Request<'a> {
-    pub fd: RawFd,
+    pub fd: BorrowedFd<'a>,
     pub call: Call<'a>,
 }
 
@@ -296,8 +295,6 @@ impl Reply {
 
 pub(super) type NativeResult = Result<Reply, i32>;
 
-fn errno() -> i32 {
-    io::Error::last_os_error()
-        .raw_os_error()
-        .expect("native error has an errno")
+fn errno(error: nix::errno::Errno) -> i32 {
+    error as i32
 }

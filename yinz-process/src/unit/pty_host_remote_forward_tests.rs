@@ -66,8 +66,12 @@ echo '{endpoint}'"#,
         );
         let mut path = vec![dir.path().to_path_buf()];
         path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-        // Only this isolated test process reads the overridden environment.
-        unsafe { std::env::set_var("PATH", std::env::join_paths(path).unwrap()) };
+        #[expect(unsafe_code, reason = "the code under test looks ssh up on PATH")]
+        // SAFETY: std's own lock covers every other Rust access, and no C code in these tests
+        // reads the environment. The fixture's ssh is a separate process.
+        unsafe {
+            std::env::set_var("PATH", std::env::join_paths(path).unwrap())
+        };
 
         let (started_tx, started) = mpsc::channel();
         // Open for writing as well, so the end of one writer is not the end of the fifo.

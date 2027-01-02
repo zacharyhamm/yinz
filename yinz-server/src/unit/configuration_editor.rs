@@ -161,7 +161,6 @@ fn assert_stale_revision(session: &mut SessionMetaData, revision: String) {
 #[cfg(unix)]
 #[test]
 fn inspecting_either_theme_directory_refuses_a_fifo_without_waiting_for_a_writer() {
-    use std::os::unix::ffi::OsStrExt;
     for folder in ["primary", "layout"] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -179,8 +178,7 @@ fn inspecting_either_theme_directory_refuses_a_fifo_without_waiting_for_a_writer
         )
         .unwrap();
         let path = root.join(folder).join("unused.kdl");
-        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
         let (session, _) = session(root);
         let error = session.inspect_configuration(None).unwrap_err();
         assert!(

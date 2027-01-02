@@ -240,8 +240,7 @@ fn checked_native_first_client_refuses_replaced_layout() {
 
     assets.checked_native_layout = true;
     let pipe = dir.path().join("pipe");
-    let pipe_name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(pipe_name.as_ptr(), 0o600) }, 0);
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
     symlink(&pipe, &primary).unwrap();
     let assert_refusal = |path: &std::path::Path| {
         let error = load_config_and_layout(&assets, &yinz_runtime::ConfigSearch::empty())

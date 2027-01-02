@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{collections::BTreeSet, path::Path};
 
 fn installed_builtins() -> tempfile::TempDir {

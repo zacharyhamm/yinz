@@ -3,12 +3,12 @@
 //! Only an unlocked lease authorizes reclamation; names, ages and PIDs do not.
 //! An abandoned directory that cannot be removed keeps its lease, so a later start retries it.
 
-use std::ffi::{CString, OsStr};
+use nix::fcntl::{fcntl, openat, AtFlags, FcntlArg, FdFlag, OFlag};
+use nix::sys::stat::{fchmodat, fstatat, FchmodatFlags, Mode};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
-use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,10 +31,10 @@ impl OwnedDir {
             .mode(0o700)
             .create(parent)?;
         let metadata = fs::symlink_metadata(parent)?;
-        // SAFETY: geteuid has no preconditions. The registry must not be replaceable by
-        // another user while owners hold locks on files inside it.
+        // The registry must not be replaceable by another user while owners hold locks on
+        // files inside it.
         if !metadata.is_dir()
-            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.uid() != nix::unistd::geteuid().as_raw()
             || metadata.mode() & 0o022 != 0
         {
             return Err(io::Error::other("temporary directory registry must be an owned directory without group/other write access"));
@@ -101,10 +101,7 @@ impl OwnedDir {
 
     pub fn inherit_lock(&self) -> io::Result<()> {
         if let Some(lease) = &self.lease {
-            // SAFETY: the owned file remains open; F_SETFD changes only its descriptor flags.
-            if unsafe { libc::fcntl(lease.as_raw_fd(), libc::F_SETFD, 0) } == -1 {
-                return Err(io::Error::last_os_error());
-            }
+            fcntl(lease, FcntlArg::F_SETFD(FdFlag::empty()))?;
         }
         Ok(())
     }
@@ -203,52 +200,25 @@ fn restore_owner_access(root: &Path) -> io::Result<()> {
 /// directory below it. Each change is relative to an open parent and refuses a symlink, so
 /// it cannot leave the tree even if an entry is replaced meanwhile. `path` only lists names.
 fn restore_owner_access_at(parent: &File, name: &OsStr, path: &Path) -> io::Result<()> {
-    let name = CString::new(name.as_bytes())?;
-    let mut stat = MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: the descriptor is open, the name is NUL-terminated and the buffer holds a stat.
-    if unsafe {
-        libc::fstatat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } == -1
-    {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a successful fstatat fills the buffer.
-    let mode = unsafe { stat.assume_init() }.st_mode;
+    let mode = fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?.st_mode;
     if mode & libc::S_IFMT != libc::S_IFDIR {
         return Ok(());
     }
     if mode & libc::S_IRWXU != libc::S_IRWXU {
-        // SAFETY: the descriptor is open and the name is NUL-terminated.
-        if unsafe {
-            libc::fchmodat(
-                parent.as_raw_fd(),
-                name.as_ptr(),
-                (mode & 0o7777) | libc::S_IRWXU,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } == -1
-        {
-            return Err(io::Error::last_os_error());
-        }
+        // The C library emulates NoFollowSymlink where the kernel lacks it.
+        fchmodat(
+            parent,
+            name,
+            Mode::from_bits_truncate(mode) | Mode::S_IRWXU,
+            FchmodatFlags::NoFollowSymlink,
+        )?;
     }
-    // SAFETY: the descriptor is open and the name is NUL-terminated.
-    let fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: openat returned a new descriptor that nothing else owns.
-    let directory = unsafe { File::from_raw_fd(fd) };
+    let directory = File::from(openat(
+        parent,
+        name,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?);
     for entry in fs::read_dir(path)? {
         let name = entry?.file_name();
         // One entry that cannot be changed must not leave its siblings read-only.

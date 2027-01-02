@@ -825,6 +825,26 @@ mod shared_memory {
         );
         assert_eq!(error.code, KittyErrorCode::Ebadf);
     }
+
+    #[test]
+    fn only_a_shared_memory_object_is_read() {
+        // Spec: `t=s` names "a *shared memory object*, which on POSIX systems is a POSIX shared
+        // memory object". Any local user can put something else under that name: a symlink to
+        // another file, or a FIFO that would block the session until someone writes to it.
+        let object = ShmObject::new(&rgb_block(2, 2));
+        let [link, fifo] = ["link", "fifo"].map(|kind| ShmObject {
+            name: format!("{}-{kind}", object.name),
+        });
+        let path =
+            |object: &ShmObject| std::path::PathBuf::from(format!("/dev/shm{}", object.name));
+        std::os::unix::fs::symlink(path(&object), path(&link)).unwrap();
+        nix::unistd::mkfifo(&path(&fifo), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        for imposter in [&link, &fifo] {
+            let error = parse_err("a=T,f=24,s=2,v=2,i=1,t=s", &imposter.payload());
+            assert_eq!(error.code, KittyErrorCode::Ebadf, "{}", imposter.name);
+        }
+        assert!(object.exists());
+    }
 }
 
 // ---- G5: PNG ----

@@ -1,4 +1,5 @@
 //! Shared models, without host facilities or configuration parsers.
+#![forbid(unsafe_code)]
 
 // Identities (`internal_ids`, `pane_id`), key, coordinate and geometry primitives, the shared
 // value types `command`, `secrets`, `tab_bar` and `units`, and the `style`, `colors` and agent

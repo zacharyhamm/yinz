@@ -33,7 +33,8 @@ pub(in crate::pty_host) struct Machine {
 pub(in crate::pty_host) enum StartedBy {
     /// This version's broker.
     Broker(&'static str),
-    /// A broker that only told the process in the pane.
+    /// A broker that only told the process in the pane. Only Linux can read it there.
+    #[cfg(target_os = "linux")]
     OldBroker(&'static str),
     Session,
 }
@@ -61,6 +62,7 @@ impl Machine {
         let deadline = Instant::now() + yinz_test_support::default_timeout();
         let (broker_pane, env, session_name) = match by {
             StartedBy::Broker(token) => (Some(token.to_owned()), vec![], None),
+            #[cfg(target_os = "linux")]
             StartedBy::OldBroker(token) => (
                 None,
                 vec![(PANE_TOKEN_ENV.to_owned(), token.to_owned())],
@@ -444,7 +446,6 @@ mod released {
     use super::*;
     use crate::pty_host::fdpass::send_fd;
     use protocol::{read_msg, write_msg, HostToServerMsg, ServerToHostMsg, PROTOCOL_VERSION};
-    use std::os::fd::AsRawFd;
 
     // v0.1.2 and v0.1.3 ignore broker_pane. They report the displaced session in the
     // acknowledgement and can still drain a queued Master event after sending the descriptor.
@@ -514,7 +515,7 @@ mod released {
                     orphaned_for: None,
                 };
                 write_msg(&mut stream, &reply).unwrap();
-                send_fd(&stream, pty.master.as_raw_fd()).unwrap();
+                send_fd(&stream, &pty.master).unwrap();
                 control = Some(stream);
                 // Only the next Attach can return what this poll drained into the ring.
                 buffered.clear();

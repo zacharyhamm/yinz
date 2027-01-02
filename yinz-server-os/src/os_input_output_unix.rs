@@ -20,8 +20,7 @@ use tokio::io::unix::AsyncFd;
 use std::{
     collections::BTreeMap,
     io,
-    os::fd::{AsFd, AsRawFd, OwnedFd},
-    os::unix::process::CommandExt,
+    os::fd::{AsFd, OwnedFd},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -199,7 +198,6 @@ fn handle_openpty(
     // primary side of pty and child fd
     let master = open_pty_res.master;
     let slave = open_pty_res.slave;
-    let pid_secondary = slave.as_raw_fd();
 
     if !command_exists(&cmd) {
         return Err(YinzError::CommandNotFound {
@@ -211,29 +209,29 @@ fn handle_openpty(
 
     let mut command =
         yinz_process::command::prepare_command(&cmd).with_context(|| err_context(&cmd))?;
-    let child = unsafe {
-        command
-            // The server may itself be running in a supervised pane. This
-            // in-process fallback has no stable supervisor reference of its own,
-            // and no broker token either: a server running inside a remote pane
-            // would otherwise hand every pane the outer pane's token, and a hook
-            // reads that before the pane id.
-            .env_remove(crate::pty_host::PANE_REF_ENV_KEY)
-            .env_remove("YINZ_AGENT_THEME_REF")
-            .env_remove("YINZ_AGENT_THEME_HOST_PID")
-            .env_remove(crate::pty_host::remote::broker::PANE_TOKEN_ENV)
-            // Structured launches set this again through their env wrapper.
-            .env_remove("YINZ_CLAUDE_INLINE_HOOKS")
-            .envs(child_env.iter().map(|(name, value)| (name, value)))
-            .env("YINZ_PANE_ID", format!("{}", terminal_id))
-            .pre_exec(move || crate::pty_host::terminal::prepare_child(pid_secondary, false))
-            .spawn()
-            .map_err(|err| YinzError::PaneStartFailed {
-                terminal_id,
-                message: format!("failed to spawn command '{}': {err}", cmd.command.display()),
-            })
-            .with_context(|| err_context(&cmd))?
-    };
+    command
+        // The server may itself be running in a supervised pane. This
+        // in-process fallback has no stable supervisor reference of its own,
+        // and no broker token either: a server running inside a remote pane
+        // would otherwise hand every pane the outer pane's token, and a hook
+        // reads that before the pane id.
+        .env_remove(crate::pty_host::PANE_REF_ENV_KEY)
+        .env_remove("YINZ_AGENT_THEME_REF")
+        .env_remove("YINZ_AGENT_THEME_HOST_PID")
+        .env_remove(crate::pty_host::remote::broker::PANE_TOKEN_ENV)
+        // Structured launches set this again through their env wrapper.
+        .env_remove("YINZ_CLAUDE_INLINE_HOOKS")
+        .envs(child_env.iter().map(|(name, value)| (name, value)))
+        .env("YINZ_PANE_ID", format!("{}", terminal_id));
+    let child = crate::pty_host::terminal::attach(&mut command, &slave, false)
+        .and_then(|()| command.spawn())
+        .map_err(|err| YinzError::PaneStartFailed {
+            terminal_id,
+            message: format!("failed to spawn command '{}': {err}", cmd.command.display()),
+        })
+        .with_context(|| err_context(&cmd))?;
+    // It holds another copy of the slave, which would suppress the pane's EOF.
+    drop(command);
 
     cmd.project_directory = None;
     let child_id = ProcessId::new(child.id());
@@ -842,7 +840,7 @@ impl UnixPtyBackend {
         match transport {
             PaneTransport::Reserved => Ok(()),
             PaneTransport::Local(fd, _) => crate::pty_host::terminal::resize(
-                fd.as_raw_fd(),
+                fd,
                 &Winsize {
                     ws_col: size.cols,
                     ws_row: size.rows,

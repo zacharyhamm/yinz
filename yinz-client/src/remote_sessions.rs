@@ -961,9 +961,15 @@ extern "C" fn cleanup_forwards() {
         drop(owned);
     }
 }
+#[expect(
+    unsafe_code,
+    reason = "std and nix have no hook that runs when `process::exit` ends the process"
+)]
 pub(crate) fn own_forward(forward: HostForward) -> ClientForward {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     REGISTERED.call_once(|| {
+        // SAFETY: the callback is a function of this binary, which is never unloaded. It aborts
+        // instead of unwinding into C, and uses only statics that are never destroyed.
         unsafe { nix::libc::atexit(cleanup_forwards) };
     });
     let socket = forward.socket().to_owned();

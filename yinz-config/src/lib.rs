@@ -1,5 +1,6 @@
 //! Configuration, layouts, themes, and plugin asset loading.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![cfg_attr(not(test), forbid(unsafe_code))]
 
 pub mod assets;
 pub mod cli_assets;

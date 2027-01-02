@@ -5,9 +5,9 @@ use super::atlas_upload::atlas_texture;
 use super::programs::draw_pass;
 use super::vertices::quad_corners;
 use super::{Band, Frame, Renderer, GLYPH_STRIDE};
+use crate::render::gl::{Gl, PixelFormat};
 use crate::render::scene::PixelRect;
 use anyhow::{anyhow, Result};
-use glow::HasContext;
 use std::ops::Range;
 
 /// A picture with one pixel for each pixel of a pane's content.
@@ -40,7 +40,7 @@ impl Renderer {
         self.pictures.retain(|source, kept| {
             let drawn = pictures.iter().any(|picture| picture.source == *source);
             if let Some(texture) = kept.texture.filter(|_| !drawn) {
-                unsafe { gl.delete_texture(texture) };
+                gl.delete_texture(texture);
             }
             drawn
         });
@@ -49,13 +49,15 @@ impl Renderer {
             if let Some(kept) = kept.filter(|kept| kept.size == picture.size) {
                 if kept.revision != picture.revision {
                     kept.revision = picture.revision;
-                    if let Some(texture) = kept.texture {
-                        unsafe { replace_pixels(gl, texture, picture) };
+                    if let Some(texture) = kept.texture
+                        && let Err(error) = replace_pixels(gl, texture, picture)
+                    {
+                        log::error!("update the picture of an app: {error:#}");
                     }
                 }
                 continue;
             }
-            let texture = unsafe { upload(gl, picture) };
+            let texture = upload(gl, picture);
             if let Err(error) = &texture {
                 let (width, height) = picture.size;
                 log::error!("no texture for an app of {width}x{height} pixels: {error:#}");
@@ -69,14 +71,14 @@ impl Renderer {
                 },
             );
             if let Some(texture) = replaced.and_then(|replaced| replaced.texture) {
-                unsafe { gl.delete_texture(texture) };
+                gl.delete_texture(texture);
             }
         }
     }
 
     /// Draw each picture in the visible parts of its pane. Where rows of the pane are in the band,
     /// those of the picture follow them.
-    pub(super) unsafe fn draw_pictures(&mut self, frame: Frame<'_>, viewport: (f32, f32)) {
+    pub(super) fn draw_pictures(&mut self, frame: Frame<'_>, viewport: (f32, f32)) {
         for picture in frame.pictures {
             let kept = self.pictures.get(&picture.source);
             let Some(texture) = kept.and_then(|kept| kept.texture) else {
@@ -97,18 +99,16 @@ impl Renderer {
                     }
                 }
             }
-            unsafe {
-                self.gl.active_texture(glow::TEXTURE0);
-                self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                draw_pass(
-                    &self.gl,
-                    &self.copy,
-                    &self.layer_vertices,
-                    GLYPH_STRIDE,
-                    viewport,
-                    (0.0, 0.0),
-                );
-            }
+            self.gl.active_texture(glow::TEXTURE0);
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            draw_pass(
+                &self.gl,
+                &self.copy,
+                &self.layer_vertices,
+                GLYPH_STRIDE,
+                viewport,
+                (0.0, 0.0),
+            );
         }
     }
 }
@@ -145,57 +145,33 @@ fn push_picture(vertices: &mut Vec<f32>, shown: PixelRect, corner: (i32, i32), s
     }
 }
 
-fn bytes(pixels: &[u32]) -> &[u8] {
-    // SAFETY: the bytes are the same memory, and every byte of a `u32` is initialized.
-    unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast(), size_of_val(pixels)) }
-}
-
-unsafe fn upload(gl: &glow::Context, picture: &PanePicture<'_>) -> Result<glow::Texture> {
-    unsafe {
-        // GL error flags persist across calls. Isolate this upload from earlier draws.
-        while gl.get_error() != glow::NO_ERROR {}
-        let texture = atlas_texture(gl, glow::RGBA, glow::RGBA8 as i32)?.texture;
-        // The lowest byte of a pixel is its blue, where the texture has red.
-        for (channel, source) in [
-            (glow::TEXTURE_SWIZZLE_R, glow::BLUE),
-            (glow::TEXTURE_SWIZZLE_B, glow::RED),
-        ] {
-            gl.tex_parameter_i32(glow::TEXTURE_2D, channel, source as i32);
-        }
-        gl.tex_image_2d(
-            glow::TEXTURE_2D,
-            0,
-            glow::RGBA8 as i32,
-            picture.size.0 as i32,
-            picture.size.1 as i32,
-            0,
-            glow::RGBA,
-            glow::UNSIGNED_BYTE,
-            glow::PixelUnpackData::Slice(Some(bytes(picture.pixels))),
-        );
-        match gl.get_error() {
+fn upload(gl: &Gl, picture: &PanePicture<'_>) -> Result<glow::Texture> {
+    // GL error flags persist across calls. Isolate this upload from earlier draws.
+    while gl.error() != glow::NO_ERROR {}
+    let texture = atlas_texture(gl, PixelFormat::Rgba)?.texture;
+    // The lowest byte of a pixel is its blue, where the texture has red.
+    for (channel, source) in [
+        (glow::TEXTURE_SWIZZLE_R, glow::BLUE),
+        (glow::TEXTURE_SWIZZLE_B, glow::RED),
+    ] {
+        gl.tex_parameter_i32(glow::TEXTURE_2D, channel, source as i32);
+    }
+    let pixels = bytemuck::cast_slice(picture.pixels);
+    let uploaded = gl
+        .texture_image(PixelFormat::Rgba, picture.size, Some(pixels))
+        .and_then(|()| match gl.error() {
             glow::NO_ERROR => Ok(texture),
-            error => {
-                gl.delete_texture(texture);
-                Err(anyhow!("GL error {error:#x}"))
-            },
-        }
+            error => Err(anyhow!("GL error {error:#x}")),
+        });
+    if uploaded.is_err() {
+        gl.delete_texture(texture);
     }
+    uploaded
 }
 
-unsafe fn replace_pixels(gl: &glow::Context, texture: glow::Texture, picture: &PanePicture<'_>) {
-    unsafe {
-        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-        gl.tex_sub_image_2d(
-            glow::TEXTURE_2D,
-            0,
-            0,
-            0,
-            picture.size.0 as i32,
-            picture.size.1 as i32,
-            glow::RGBA,
-            glow::UNSIGNED_BYTE,
-            glow::PixelUnpackData::Slice(Some(bytes(picture.pixels))),
-        );
-    }
+fn replace_pixels(gl: &Gl, texture: glow::Texture, picture: &PanePicture<'_>) -> Result<()> {
+    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+    let (width, height) = picture.size;
+    let pixels = bytemuck::cast_slice(picture.pixels);
+    gl.texture_rows(PixelFormat::Rgba, width, 0..height, pixels)
 }

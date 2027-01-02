@@ -4751,21 +4751,18 @@ fn manifest_build_stop_and_shutdown_cancel_and_ignore_completion() {
         test.connect(&[ClientId::new(1)]);
         let id = queue_build(&mut test, run(&root));
         let pid = || {
-            fs::read_to_string(root.join("pid"))
-                .ok()?
-                .trim()
-                .parse::<i32>()
-                .ok()
+            let pid = fs::read_to_string(root.join("pid")).ok()?;
+            rustix::process::Pid::from_raw(pid.trim().parse().ok()?)
         };
         events.wait("active compiler", || pid().is_some());
         if stop {
             test.bridge.unload_plugin(id).unwrap();
         } else {
             test.bridge.cleanup(Instant::now() + rv::default_timeout());
-            assert_eq!(unsafe { libc::kill(pid().unwrap(), 0) }, -1);
+            assert!(rustix::process::test_kill_process(pid().unwrap()).is_err());
         }
         pump_build(&mut test, false);
-        assert_eq!(unsafe { libc::kill(pid().unwrap(), 0) }, -1);
+        assert!(rustix::process::test_kill_process(pid().unwrap()).is_err());
         assert!(test.bridge.run_plugin_of_plugin_id(id).is_none());
         assert!(!root.join("calls").exists());
     }

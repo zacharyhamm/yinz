@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 
 //! Closing the last pane of a tab - by whatever road - never leaves the session broken: the

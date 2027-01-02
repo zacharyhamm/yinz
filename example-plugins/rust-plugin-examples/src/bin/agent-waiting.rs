@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use yinz_plugin_sdk::{
     types::{data::EventType, input::hooks::HookPoint},
     Event, Host, Plugin, PluginCommand as C,

@@ -45,6 +45,8 @@ for prerequisites and test selection during development.
   Cargo rejects unused dependencies and Clippy rejects discarded
   `Result::ok()` calls and ignored tests with no reason. The workspace
   also denies `todo!` and `unimplemented!` placeholders.
+- Clippy rejects unsafe code that no item allows and blocks without a `SAFETY`
+  comment. See [unsafe code](UNSAFE.md), which also describes the separate Miri run.
 - Clippy runs with all workspace features, then separately on the Yinz
   binary without default features. This catches code that only works with
   native terminal support enabled, including imports hidden by dev-dependencies.
@@ -85,7 +87,8 @@ for prerequisites and test selection during development.
 ## Local checks
 
 Run CI locally. GitHub Actions only [builds and publishes releases](../.github/workflows/release.yml)
-on version tags. Run platform-specific checks on the relevant host, including
+on version tags and [runs Miri](../.github/workflows/miri.yml) weekly.
+Run platform-specific checks on the relevant host, including
 the isolated pasteboard tests on macOS and
 `cargo check --locked --target i686-unknown-linux-gnu -p yinz-terminal --all-targets`
 for 32-bit Linux. Run the SDK fixture separately from the

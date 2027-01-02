@@ -14,6 +14,7 @@ interprocess = { workspace = true }
 yinz-types = { workspace = true }
 yinz-process-api = { workspace = true }
 yinz-runtime = { workspace = true }
+yinz-sys = { workspace = true }
 yinz-agent-runtime = { workspace = true }
 sysinfo = { version = "0.39.5", default-features = false, features = ["system"] }
 anyhow = { workspace = true }
@@ -31,6 +32,7 @@ chrono = { workspace = true }
 close_fds = "0.3.2"
 libc = { workspace = true }
 nix = { workspace = true, features = ["fs", "hostname", "poll", "process", "signal", "socket", "term", "time", "uio", "user"] }
+rustix = { workspace = true, features = ["event", "net", "param", "process", "termios"] }
 signal-hook = { workspace = true }
 sha2 = { workspace = true }
 futures-util = { workspace = true }

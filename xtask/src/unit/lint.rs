@@ -335,8 +335,7 @@ fn locked(path: &Path) -> RestoreMode<'_> {
 /// Root reads a mode-000 directory regardless, so the two tests below prove nothing there.
 #[cfg(unix)]
 fn is_root() -> bool {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() == 0 }
+    nix::unistd::geteuid().is_root()
 }
 
 #[cfg(unix)]

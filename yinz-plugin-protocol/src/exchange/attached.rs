@@ -163,6 +163,8 @@ pub struct AttachedExchange {
     pending: Vec<u8>,
     unparsed: bool,
     guarded: bool,
+    /// The runner has closed its stderr, and nothing is left to read there.
+    stderr_ended: bool,
 }
 
 impl FrameExchange {
@@ -179,6 +181,7 @@ impl FrameExchange {
                 pending: Vec::with_capacity(8192),
                 unparsed: false,
                 guarded: false,
+                stderr_ended: false,
             },
             handle,
         ))
@@ -410,23 +413,24 @@ impl<H: OrderedHooks> Operation<'_, H> {
 
     fn poll(&mut self, writing: bool) -> Result<(), AttachedError> {
         let x = &self.session.exchange;
+        let stderr = x.stderr.as_ref().unwrap();
+        // A pipe that stays ready ends every wait at once. Leave out those that the caller
+        // does not act on: output that arrives while a request is written waits for the next
+        // read, and stderr stays ready for good once the runner has closed it.
+        let watch = |wanted: bool, fd| if wanted { fd } else { -1 };
         let mut fds = [
             libc::pollfd {
-                fd: if writing {
-                    x.input.as_ref().unwrap().as_raw_fd()
-                } else {
-                    -1
-                },
+                fd: watch(writing, x.input.as_ref().unwrap().as_raw_fd()),
                 events: libc::POLLOUT,
                 revents: 0,
             },
             libc::pollfd {
-                fd: x.output.as_ref().unwrap().as_raw_fd(),
+                fd: watch(!writing, x.output.as_ref().unwrap().as_raw_fd()),
                 events: libc::POLLIN,
                 revents: 0,
             },
             libc::pollfd {
-                fd: x.stderr.as_ref().unwrap().as_raw_fd(),
+                fd: watch(!self.session.stderr_ended, stderr.as_raw_fd()),
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -445,6 +449,10 @@ impl<H: OrderedHooks> Operation<'_, H> {
             timeout,
             self.deadline,
         );
+        // Only the end of a pipe makes it ready without a byte to read.
+        if fds[2].revents != 0 && rustix::io::ioctl_fionread(stderr) == Ok(0) {
+            self.session.stderr_ended = true;
+        }
         #[cfg(feature = "test-support")]
         self.hooks
             .observe(Transfer::Poll(

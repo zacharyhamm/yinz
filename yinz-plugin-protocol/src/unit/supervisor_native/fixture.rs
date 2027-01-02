@@ -1,13 +1,20 @@
-use super::observe;
+use super::{lifetime, observe};
 use anyhow::{ensure, Context, Result};
-use libc::{c_int, pid_t};
+use libc::pid_t;
+use nix::{
+    errno::Errno,
+    fcntl::{fcntl, FcntlArg, OFlag},
+    poll::{PollFd, PollFlags, PollTimeout},
+};
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use yinz_plugin_protocol::supervisor::{NativeExit, RunnerPipes};
+use yinz_sys::child::{ChildSetup, SharedFd, Step};
 
 pub(super) const EXIT: i32 = 37;
 const CLEANUP: Duration = Duration::from_secs(5);
@@ -35,26 +42,11 @@ done
 exit 93
 "#;
 
-fn check(result: c_int) -> io::Result<c_int> {
-    if result == -1 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(result)
-    }
+fn dup_for_child(fd: &impl AsFd) -> io::Result<SharedFd> {
+    Ok(Arc::new(rustix::io::fcntl_dupfd_cloexec(fd, 10)?))
 }
 
-fn dup_for_child(fd: &impl AsRawFd) -> io::Result<OwnedFd> {
-    let duplicate = check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) })?;
-    // SAFETY: fcntl returned a new descriptor owned by the caller.
-    Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
-}
-
-fn poll(fd: &impl AsRawFd, events: libc::c_short, deadline: Instant) -> io::Result<()> {
-    let mut descriptor = libc::pollfd {
-        fd: fd.as_raw_fd(),
-        events,
-        revents: 0,
-    };
+fn poll(fd: BorrowedFd<'_>, events: PollFlags, deadline: Instant) -> io::Result<()> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -63,24 +55,23 @@ fn poll(fd: &impl AsRawFd, events: libc::c_short, deadline: Instant) -> io::Resu
                 "waiting for fixture pipe",
             ));
         }
-        match check(unsafe {
-            libc::poll(&mut descriptor, 1, remaining.as_millis().max(1) as c_int)
-        }) {
-            Ok(0) => {},
+        let timeout = PollTimeout::try_from(remaining.max(Duration::from_millis(1)))
+            .map_err(io::Error::other)?;
+        match nix::poll::poll(&mut [PollFd::new(fd, events)], timeout) {
+            Ok(0) | Err(Errno::EINTR) => {},
             Ok(_) => return Ok(()), // Read or write also detects EOF and broken pipes.
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
     }
 }
 
 fn read_exact(
-    reader: &mut (impl AsRawFd + Read),
+    reader: &mut (impl AsFd + Read),
     mut bytes: &mut [u8],
     deadline: Instant,
 ) -> io::Result<()> {
     while !bytes.is_empty() {
-        poll(reader, libc::POLLIN, deadline)?;
+        poll(reader.as_fd(), PollFlags::POLLIN, deadline)?;
         match reader.read(bytes) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(count) => bytes = &mut bytes[count..],
@@ -95,10 +86,10 @@ fn read_exact(
     Ok(())
 }
 
-fn send(writer: &mut (impl AsRawFd + Write), message: &[u8], deadline: Instant) -> io::Result<()> {
+fn send(writer: &mut (impl AsFd + Write), message: &[u8], deadline: Instant) -> io::Result<()> {
     // Each request fits into PIPE_BUF, and the writer is nonblocking.
     loop {
-        poll(writer, libc::POLLOUT, deadline)?;
+        poll(writer.as_fd(), PollFlags::POLLOUT, deadline)?;
         match writer.write(message) {
             Ok(n) if n == message.len() => return Ok(()),
             Ok(_) => return Err(io::Error::other("partial fixture request")),
@@ -112,14 +103,18 @@ fn send(writer: &mut (impl AsRawFd + Write), message: &[u8], deadline: Instant) 
     }
 }
 
-fn flags(fd: &(impl AsRawFd + ?Sized)) -> io::Result<c_int> {
-    check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) })
+fn flags(fd: impl AsFd) -> io::Result<OFlag> {
+    Ok(OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL)?))
 }
 
 pub(super) fn exchange(pipes: &mut RunnerPipes, deadline: Instant) -> Result<()> {
-    for fd in [&pipes.stdin as &dyn AsRawFd, &pipes.stdout, &pipes.stderr] {
+    for fd in [
+        pipes.stdin.as_fd(),
+        pipes.stdout.as_fd(),
+        pipes.stderr.as_fd(),
+    ] {
         let flags = flags(fd).context("read public pipe flags")?;
-        ensure!(flags & libc::O_NONBLOCK != 0, "public pipe is blocking");
+        ensure!(flags.contains(OFlag::O_NONBLOCK), "public pipe is blocking");
     }
     send(&mut pipes.stdin, b"ping\n", deadline).context("send public stdin request")?;
     let mut stdout = [0; b"runner pong\n".len()];
@@ -138,29 +133,25 @@ pub(super) fn exchange(pipes: &mut RunnerPipes, deadline: Instant) -> Result<()>
 struct Gates {
     control: Option<PipeWriter>,
     ready: PipeReader,
-    for_child: Option<(OwnedFd, OwnedFd)>,
 }
 
 impl Gates {
-    fn prepare(command: &mut Command, notice_fd: Option<c_int>) -> Result<Self> {
+    fn prepare(command: &mut Command, notice: Option<PipeWriter>) -> Result<Self> {
         let (child_control, control) = io::pipe().context("create fixture control pipe")?;
         let (ready, child_ready) = io::pipe().context("create fixture readiness pipe")?;
         let control_flags = flags(&control).context("read fixture control flags")?;
-        check(unsafe {
-            libc::fcntl(
-                control.as_raw_fd(),
-                libc::F_SETFL,
-                control_flags | libc::O_NONBLOCK,
-            )
-        })
+        fcntl(
+            &control,
+            FcntlArg::F_SETFL(control_flags | OFlag::O_NONBLOCK),
+        )
         .context("make fixture requests nonblocking")?;
 
-        let for_child = (
-            dup_for_child(&child_control).context("reserve child control descriptor")?,
-            dup_for_child(&child_ready).context("reserve child readiness descriptor")?,
-        );
-        let control_fd = for_child.0.as_raw_fd();
-        let ready_fd = for_child.1.as_raw_fd();
+        let child_control =
+            dup_for_child(&child_control).context("reserve child control descriptor")?;
+        let child_ready =
+            dup_for_child(&child_ready).context("reserve child readiness descriptor")?;
+        let control_fd = child_control.as_raw_fd();
+        let ready_fd = child_ready.as_raw_fd();
         let directory = if cfg!(target_os = "linux") && !Path::new("/dev/fd").is_dir() {
             "/proc/self/fd"
         } else {
@@ -169,23 +160,15 @@ impl Gates {
         command
             .env("YINZ_NATIVE_CONTROL", format!("{directory}/{control_fd}"))
             .env("YINZ_NATIVE_READY", format!("{directory}/{ready_fd}"));
-        // SAFETY: the closure uses only child-local, async-signal-safe calls.
-        // The owning fixture keeps the referenced descriptors through spawn.
-        unsafe {
-            command.pre_exec(move || {
-                install_alarm()?;
-                check(libc::fcntl(control_fd, libc::F_SETFD, 0))?;
-                check(libc::fcntl(ready_fd, libc::F_SETFD, 0))?;
-                if let Some(fd) = notice_fd {
-                    announce_pid(fd)?;
-                }
-                Ok(())
-            });
+        lifetime::end_after(command, CHILD_LIFETIME);
+        // The command keeps the child's descriptors until its owner drops it.
+        command.child_setup([child_control, child_ready].map(Step::Inherit));
+        if let Some(notice) = notice {
+            announce_pid(command, notice);
         }
         Ok(Self {
             control: Some(control),
             ready,
-            for_child: Some(for_child),
         })
     }
 
@@ -216,7 +199,7 @@ impl Gates {
                     .map_err(io::Error::from_raw_os_error)
                     .context("query live fixture group")?;
                 ensure!(
-                    actual_group == group && group > 1 && group != unsafe { libc::getpgrp() },
+                    actual_group == group && group > 1 && group != nix::unistd::getpgrp().as_raw(),
                     "fixture {pid} group {actual_group} differs from isolated group {group}"
                 );
                 return Ok(());
@@ -227,48 +210,27 @@ impl Gates {
 
     fn close(&mut self) {
         self.control.take();
-        self.for_child.take();
     }
 }
 
-// Reset and unblock the child-side lifetime alarm as in the owner fixtures.
-unsafe fn install_alarm() -> io::Result<()> {
+/// Reports the child's PID before exec, independently of the supervisor.
+#[expect(unsafe_code, reason = "yinz-sys has no step that reports the PID")]
+fn announce_pid(command: &mut Command, notice: PipeWriter) {
+    // SAFETY: the closure only makes async-signal-safe system calls. It neither allocates nor
+    // locks, and its errors are plain errno values.
     unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = libc::SIG_DFL;
-        check(libc::sigemptyset(&mut action.sa_mask))?;
-        check(libc::sigaction(
-            libc::SIGALRM,
-            &action,
-            std::ptr::null_mut(),
-        ))?;
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        check(libc::sigemptyset(&mut set))?;
-        check(libc::sigaddset(&mut set, libc::SIGALRM))?;
-        let result = libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-        if result != 0 {
-            return Err(io::Error::from_raw_os_error(result));
-        }
-        libc::alarm(CHILD_LIFETIME);
-    }
-    Ok(())
-}
-
-unsafe fn announce_pid(fd: c_int) -> io::Result<()> {
-    let bytes = unsafe { libc::getpid() }.to_ne_bytes();
-    // The private CLOEXEC pipe is empty and holds this one atomic record.
-    loop {
-        let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-        if written == bytes.len() as isize {
-            return Ok(());
-        }
-        if written != -1 {
-            return Err(io::Error::from_raw_os_error(libc::EIO));
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
+        command.pre_exec(move || {
+            let bytes = nix::unistd::getpid().as_raw().to_ne_bytes();
+            // The private CLOEXEC pipe is empty and holds this one atomic record.
+            loop {
+                match nix::unistd::write(&notice, &bytes) {
+                    Ok(written) if written == bytes.len() => return Ok(()),
+                    Ok(_) => return Err(io::Error::from_raw_os_error(libc::EIO)),
+                    Err(Errno::EINTR) => {},
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        });
     }
 }
 
@@ -292,7 +254,6 @@ pub(super) fn await_terminal(pid: pid_t, deadline: Instant) -> io::Result<Native
 pub(super) struct Leader {
     gates: Gates,
     notice: PipeReader,
-    notice_writer: Option<PipeWriter>,
     pid: Option<pid_t>,
     reaped: bool,
 }
@@ -300,19 +261,13 @@ pub(super) struct Leader {
 impl Leader {
     pub fn prepare(command: &mut Command) -> Result<Self> {
         let (notice, notice_writer) = io::pipe().context("create CLOEXEC PID notice pipe")?;
-        let gates = Gates::prepare(command, Some(notice_writer.as_raw_fd()))?;
+        let gates = Gates::prepare(command, Some(notice_writer))?;
         Ok(Self {
             gates,
             notice,
-            notice_writer: Some(notice_writer),
             pid: None,
             reaped: false,
         })
-    }
-
-    pub fn spawn_returned(&mut self) {
-        self.notice_writer.take();
-        self.gates.for_child.take();
     }
 
     fn read_pid(&mut self, deadline: Instant) -> Result<pid_t> {
@@ -320,7 +275,7 @@ impl Leader {
         read_exact(&mut self.notice, &mut bytes, deadline).context("read pre_exec PID notice")?;
         let pid = pid_t::from_ne_bytes(bytes);
         ensure!(
-            pid > 1 && pid != unsafe { libc::getpid() },
+            pid > 1 && pid != nix::unistd::getpid().as_raw(),
             "invalid child PID {pid}"
         );
         self.pid = Some(pid);
@@ -350,7 +305,6 @@ impl Leader {
 
 impl Drop for Leader {
     fn drop(&mut self) {
-        self.spawn_returned();
         self.gates.close();
         if self.reaped {
             return;
@@ -382,13 +336,11 @@ impl Independent {
             .stderr(Stdio::null())
             .spawn()
             .context("spawn independent fixture child")?;
-        let mut fixture = Self {
+        Ok(Self {
             child,
             gates,
             reaped: false,
-        };
-        fixture.gates.for_child.take();
-        Ok(fixture)
+        })
     }
 
     pub fn verify_ready(&mut self, group: Option<pid_t>, deadline: Instant) -> Result<()> {

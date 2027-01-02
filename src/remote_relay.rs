@@ -13,7 +13,6 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{IpAddr, UdpSocket},
     ops::RangeInclusive,
-    os::unix::process::CommandExt,
     path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc,
@@ -24,6 +23,7 @@ use yinz_client::remote_sessions::{check_versions, validate_name, RelayEndpoint}
 use yinz_ipc::probe::SessionProbe;
 use yinz_runtime::{errors::prelude::*, RuntimePaths};
 use yinz_session::sessions::session_status;
+use yinz_sys::child::{ChildSetup, Step};
 use yinz_tunnel::{Fingerprint, Identity};
 use yinz_types::internal_ids::SessionName;
 
@@ -268,15 +268,8 @@ fn spawn_detached(request: &Request) -> Result<Child> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // SAFETY: setsid is async-signal-safe and touches only the forked child.
-    unsafe {
-        // Its own session, so that it outlives the SSH connection that started it.
-        command.pre_exec(|| {
-            nix::unistd::setsid()
-                .map(|_| ())
-                .map_err(std::io::Error::from)
-        });
-    }
+    // Its own session, so that it outlives the SSH connection that started it.
+    command.child_setup([Step::NewSession]);
     command.spawn().context("start the relay process")
 }
 

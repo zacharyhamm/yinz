@@ -334,10 +334,10 @@ fn claude(metadata: &mut FetchMetadata) -> ProviderUsage {
     };
     // A custom directory can belong to another account; never fall back to the default Keychain.
     #[cfg(target_os = "macos")]
-    if config_override.as_ref().is_none_or(|root| root.is_empty()) {
-        if let Some(credentials) = mac_credentials() {
-            return claude_with(credentials, now_ms(), fetch);
-        }
+    if config_override.as_ref().is_none_or(|root| root.is_empty())
+        && let Some(credentials) = mac_credentials()
+    {
+        return claude_with(credentials, now_ms(), fetch);
     }
     match file_credentials(&root) {
         Ok(Some(credentials)) => claude_with(credentials, now_ms(), fetch),

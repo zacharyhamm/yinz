@@ -507,7 +507,7 @@ pub(super) struct Requests {
 }
 
 impl Requests {
-    #[cfg(all(test, unix, feature = "attachment-test-support"))]
+    #[cfg(all(test, unix))]
     pub(super) fn is_idle(&self) -> bool {
         self.listing.is_none()
             && self.current.is_none()

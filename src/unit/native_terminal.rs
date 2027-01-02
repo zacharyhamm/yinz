@@ -1,13 +1,15 @@
 //! Native frames from a real session, through the production protobuf writer.
+#![forbid(unsafe_code)]
 #![cfg(unix)]
-use std::os::unix::process::CommandExt;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use yinz_native_terminal::emulation::terminal::TerminalState;
+use yinz_sys::child::{ChildSetup, Step};
 use yinz_types::structured_render::{decode, FrameHeader, GeometryRecord};
 #[path = "missed_server.rs"]
 mod missed_server;
@@ -96,14 +98,7 @@ impl NativeFixture {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // Every fixture client runs without a controlling terminal, as from a desktop launcher.
-        // SAFETY: setsid is async-signal-safe and touches only the forked child.
-        unsafe {
-            command.pre_exec(|| {
-                nix::unistd::setsid()
-                    .map(drop)
-                    .map_err(std::io::Error::from)
-            });
-        }
+        command.child_setup([Step::NewSession]);
         command
     }
 
@@ -1705,14 +1700,11 @@ fn underline_metrics_native_startup_reports_invalid_setting() {
 #[cfg(feature = "native-terminal")]
 #[test]
 fn underline_metrics_native_startup_reports_nonregular_main() {
-    use std::os::unix::ffi::OsStrExt;
-
     let dir = tempfile::tempdir().unwrap();
     let private = dir.path().join("private");
     fs::create_dir(&private).unwrap();
     let config = private.join("config.kdl");
-    let name = std::ffi::CString::new(config.as_os_str().as_bytes()).unwrap();
-    assert_eq!(unsafe { nix::libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    nix::unistd::mkfifo(&config, nix::sys::stat::Mode::S_IRWXU).unwrap();
     let output = native_startup_with_config(dir.path(), &config);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1729,10 +1721,7 @@ fn underline_metrics_native_startup_reports_nonregular_main() {
 fn underline_metrics_saved_reconfigure_keeps_the_session_responsive_after_fifo_refusal() {
     use std::{
         cell::RefCell,
-        os::unix::{
-            ffi::OsStrExt,
-            fs::{FileTypeExt, OpenOptionsExt},
-        },
+        os::unix::fs::{FileTypeExt, OpenOptionsExt},
         process::Output,
         time::{Duration, Instant},
     };
@@ -1847,8 +1836,7 @@ fn underline_metrics_saved_reconfigure_keeps_the_session_responsive_after_fifo_r
             fs::remove_file(&lock).unwrap();
             fs::write(&managed, original).unwrap();
         }
-        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { nix::libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        nix::unistd::mkfifo(fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
         let refused = reconfigure(fragment, true);
         // The CLI maps a server action error with a message to exit status 2.
         assert_eq!(refused.status.code(), Some(2), "{refused:?}");
@@ -1925,22 +1913,22 @@ fn native_headless_uses_builtin_despite_extensionless_collision() {
 }
 
 /// Leave the client without usable stdio as well as without a controlling terminal: fd 0
-/// closed and output in files under `logs`. Returns the stderr file.
-fn without_tty(command: &mut Command, logs: &Path) -> PathBuf {
-    fs::create_dir_all(logs).unwrap();
+/// closed and output in files under `label`. Returns the stderr file.
+fn without_tty(command: &mut Command, fixture: &real_fixture::RealFixture, label: &str) -> PathBuf {
+    let logs = fixture.path().join(label);
+    fs::create_dir_all(&logs).unwrap();
     let stderr = logs.join("stderr");
+    let output = |path: &Path| Arc::new(fs::File::create(path).unwrap().into());
     command
-        .stdout(fs::File::create(logs.join("stdout")).unwrap())
-        .stderr(fs::File::create(&stderr).unwrap());
-    // SAFETY: close is async-signal-safe and touches only the forked child's descriptor.
-    unsafe {
-        command.pre_exec(|| {
-            if nix::libc::close(0) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Nothing stays open but what is passed from here on, which leaves out fd 0.
+        .child_setup([
+            Step::CloseOnExecFrom(0),
+            Step::Place(output(&logs.join("stdout")), 1),
+            Step::Place(output(&stderr), 2),
+        ]);
+    fixture.inherit(command);
     stderr
 }
 
@@ -1949,7 +1937,7 @@ impl NativeFixture {
     fn capture_without_tty(&self, session: &str, create: bool, label: &str) {
         let path = self.fixture.path().join(format!("{label}.frames"));
         let mut command = self.terminal(session, create, &path);
-        without_tty(&mut command, &self.fixture.path().join(label));
+        without_tty(&mut command, &self.fixture, label);
         let mut child = attach(command.arg("--headless"), &path);
         let mut recording = Recording::default();
         while_running(
@@ -1972,7 +1960,7 @@ impl NativeFixture {
             .arg("terminal")
             .args(args)
             .args(["--headless", "--duration-secs", "30"]);
-        let stderr = without_tty(&mut command, &self.fixture.path().join(label));
+        let stderr = without_tty(&mut command, &self.fixture, label);
         let status = command.status().unwrap();
         let stderr = fs::read_to_string(stderr).unwrap();
         assert_eq!(status.code(), Some(1), "{label}: {stderr}");
@@ -2063,7 +2051,7 @@ fn native_startup_without_tty_reports_each_failure_class() {
         "--duration-secs",
         "30",
     ]);
-    let stderr = without_tty(&mut command, &fixture.fixture.path().join("discovery"));
+    let stderr = without_tty(&mut command, &fixture.fixture, "discovery");
     let status = command.status().unwrap();
     let discovery = fs::read_to_string(stderr).unwrap();
     assert_eq!(status.code(), Some(1), "{discovery}");

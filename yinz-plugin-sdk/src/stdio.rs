@@ -5,13 +5,18 @@ use crate::{
     wire::Transport,
     Error, Plugin,
 };
+use rustix::{
+    event::{poll, PollFd, PollFlags, Timespec},
+    io::Errno,
+    stdio::{dup2_stdin, dup2_stdout},
+};
 use std::{
     fs::File,
     io::{self, Read, Write},
     mem::ManuallyDrop,
     net::Shutdown,
     os::{
-        fd::{AsFd, AsRawFd, RawFd},
+        fd::{AsFd, AsRawFd, BorrowedFd},
         unix::{fs::FileTypeExt, net::UnixStream},
     },
     sync::{
@@ -22,35 +27,11 @@ use std::{
     time::Duration,
 };
 
-#[repr(C)]
-struct PollFd {
-    fd: RawFd,
-    events: i16,
-    revents: i16,
-}
-#[cfg(target_os = "linux")]
-type Count = std::ffi::c_ulong;
-#[cfg(target_os = "macos")]
-type Count = u32;
-
-unsafe extern "C" {
-    fn dup2(old: RawFd, new: RawFd) -> i32;
-    fn poll(fds: *mut PollFd, nfds: Count, timeout: i32) -> i32;
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    fn malloc_trim(pad: usize) -> i32;
-    #[cfg(feature = "test-support")]
-    fn fcntl(fd: RawFd, cmd: i32, ...) -> i32;
-}
-
-fn checked(mut call: impl FnMut() -> i32) -> io::Result<i32> {
+fn checked<T>(mut call: impl FnMut() -> rustix::io::Result<T>) -> io::Result<T> {
     for _ in 0..16 {
-        let result = call();
-        if result >= 0 {
-            return Ok(result);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
+        match call() {
+            Err(Errno::INTR) => {},
+            result => return Ok(result?),
         }
     }
     Err(io::Error::new(
@@ -59,15 +40,17 @@ fn checked(mut call: impl FnMut() -> i32) -> io::Result<i32> {
     ))
 }
 
-fn replace(file: &impl AsFd, target: RawFd) -> io::Result<()> {
-    let fd = file.as_fd().as_raw_fd();
-    if fd <= 2 {
+/// Replaces stdin or stdout through `dup2`, atomically, while the SDK owns the
+/// process standard streams.
+fn replace<'a>(
+    file: &'a impl AsFd,
+    dup2: fn(BorrowedFd<'a>) -> rustix::io::Result<()>,
+) -> io::Result<()> {
+    let fd = file.as_fd();
+    if fd.as_raw_fd() <= 2 {
         return Err(io::Error::other("expected private descriptor"));
     }
-    // SAFETY: fd stays borrowed for the call. Only replace stdin or stdout,
-    // atomically, while the SDK owns the process standard streams.
-    checked(|| unsafe { dup2(fd, target) })?;
-    Ok(())
+    checked(|| dup2(fd))
 }
 
 fn private(stream: impl AsFd) -> io::Result<File> {
@@ -76,11 +59,8 @@ fn private(stream: impl AsFd) -> io::Result<File> {
         return Err(io::Error::other("expected a standard pipe"));
     }
     #[cfg(feature = "test-support")]
-    {
-        // SAFETY: F_GETFD (1 on both systems) only reads flags on a live fd.
-        if checked(|| unsafe { fcntl(file.as_raw_fd(), 1) })? & 1 == 0 {
-            return Err(io::Error::other("frame descriptor lacks FD_CLOEXEC"));
-        }
+    if !checked(|| rustix::io::fcntl_getfd(&file))?.contains(rustix::io::FdFlags::CLOEXEC) {
+        return Err(io::Error::other("frame descriptor lacks FD_CLOEXEC"));
     }
     Ok(file)
 }
@@ -96,8 +76,8 @@ impl Pipes {
         let output = private(io::stdout())?;
         private(io::stderr())?;
         let sink = Arc::new(File::options().write(true).open("/dev/null")?);
-        replace(&*sink, 1)?;
-        replace(&File::open("/dev/null")?, 0)?;
+        replace(&*sink, dup2_stdout)?;
+        replace(&File::open("/dev/null")?, dup2_stdin)?;
         io::stdout().flush()?;
         Ok(Self {
             input,
@@ -127,29 +107,23 @@ impl Transport for Pipes {
         std::env::var_os(yinz_plugin_protocol::postcard::FORCE_JSON)
             .is_none_or(|value| value != "1")
     }
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     fn reclaim_memory() {
-        // SAFETY: malloc_trim is thread-safe and accepts any amount of top padding.
-        unsafe { malloc_trim(0) };
+        yinz_sys::heap::trim();
     }
     fn capture(&self, limit: usize) -> io::Result<Capture> {
         Capture::start(self.sink.clone(), limit)
     }
     fn boundary(&mut self) -> io::Result<()> {
-        const IN: i16 = 1;
-        const HUP: i16 = 16;
-        let mut p = PollFd {
-            fd: self.input.as_raw_fd(),
-            events: IN,
-            revents: 0,
-        };
-        // SAFETY: one correctly aligned pollfd, borrowed for this zero-time probe.
-        checked(|| unsafe { poll(&mut p, 1, 0) })?;
-        if p.revents & !(IN | HUP) != 0 {
+        let revents = checked(|| {
+            let mut input = [PollFd::new(&self.input, PollFlags::IN)];
+            poll(&mut input, Some(&Timespec::default()))?;
+            Ok(input[0].revents())
+        })?;
+        if !(PollFlags::IN | PollFlags::HUP).contains(revents) {
             return Err(io::Error::other("input pipe failed"));
         }
         // The only reader. Some systems report EOF as readable.
-        if p.revents & IN != 0 && self.input.read(&mut [0])? != 0 {
+        if revents.contains(PollFlags::IN) && self.input.read(&mut [0])? != 0 {
             return Err(io::Error::other("surplus host input"));
         }
         Ok(())
@@ -214,12 +188,12 @@ impl Capture {
             stop,
             reader: Some(reader),
         };
-        replace(&capture.writer, 1)?;
+        replace(&capture.writer, dup2_stdout)?;
         Ok(capture)
     }
     fn close(&mut self) -> io::Result<Buffer> {
         let flush = io::stdout().flush();
-        let reset = replace(&*self.sink, 1);
+        let reset = replace(&*self.sink, dup2_stdout);
         let shutdown = self.writer.shutdown(Shutdown::Write);
         if shutdown.is_err() {
             self.stop.store(true, Ordering::Release)

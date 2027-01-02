@@ -1,11 +1,20 @@
 use super::*;
+use nix::{
+    errno::Errno,
+    poll::{poll, PollFd, PollFlags, PollTimeout},
+};
+use rustix::process::WaitOptions;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{PipeReader, PipeWriter, Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use yinz_sys::child::{ChildSetup, SharedFd, Step};
+
+#[path = "lifetime.rs"]
+pub(crate) mod lifetime;
 
 pub(crate) const EXIT: i32 = 37;
 pub(super) const FALLBACK_EXIT: i32 = 93;
@@ -203,7 +212,6 @@ impl Context {
             panic!("scripted fixtures must supply their own Child");
         };
         real.pid = Some(pid);
-        real.gates.close_child_copies();
         if real.config.unwind_before_enrollment {
             drop(state);
             panic!("injected unwind before enrollment");
@@ -241,7 +249,7 @@ impl Context {
             Mode::Real(real) if real.config.pipe_fault.is_some_and(|(fault, _)| stage == fault))
     }
 
-    pub(super) fn pipe_flags(&self, stage: PipeStage, fd: RawFd) -> io::Result<()> {
+    pub(super) fn pipe_flags(&self, stage: PipeStage, fd: BorrowedFd<'_>) -> io::Result<()> {
         let state = self.lock();
         let Mode::Real(real) = &state.mode else {
             return Ok(());
@@ -258,9 +266,8 @@ impl Context {
                     operation: PipeOperation::GetFlags,
                 })
         {
-            let flags = descriptor_flags(fd)?;
-            // fd is held by the setup call throughout this hook.
-            syscall(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_APPEND) })?;
+            let flags = OFlag::from_bits_retain(descriptor_flags(fd)?) | OFlag::O_APPEND;
+            fcntl(fd, FcntlArg::F_SETFL(flags))?;
         }
         Ok(())
     }
@@ -565,49 +572,38 @@ fn peek(pid: libc::pid_t, until: Instant) -> io::Result<WaitEvent> {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
     while Instant::now() < until {
-        // Some kernels leave the no-event record untouched. Clear it on
-        // every attempt, including after EINTR.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-        if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) } < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        if info.si_signo == 0 && info.si_code == 0 {
-            return Ok(WaitEvent {
-                pid: 0,
-                code: 0,
-                status: 0,
-            });
-        }
-        if info.si_signo != libc::SIGCHLD {
+        use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+        let child = Pid::from_raw(pid).ok_or(io::ErrorKind::InvalidInput)?;
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        let record = match waitid(WaitId::Pid(child), options) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+            Ok(None) => return Ok(WaitEvent::NONE),
+            Ok(Some(record)) => record,
+        };
+        if record.raw_signo() != libc::SIGCHLD {
             return Err(io::Error::other("expected SIGCHLD"));
         }
-        // SIGCHLD selects the child fields in siginfo.
-        let event = WaitEvent {
-            pid: unsafe { info.si_pid() },
-            code: info.si_code,
-            status: unsafe { info.si_status() },
+        let Some(status) = record.exit_status().or_else(|| record.terminating_signal()) else {
+            return Err(io::Error::other("expected an exit"));
         };
-        if event
-            .checked_exit(pid)
-            .map_err(io::Error::from_raw_os_error)?
-            .is_none()
-        {
-            return Err(io::Error::other("empty SIGCHLD record"));
-        }
-        return Ok(event);
+        return Ok(WaitEvent {
+            pid,
+            code: record.raw_code(),
+            status,
+        });
     }
     Err(io::ErrorKind::TimedOut.into())
 }
 
+fn group_of(pid: libc::pid_t) -> io::Result<libc::pid_t> {
+    Ok(nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid)))?.as_raw())
+}
+
 pub(crate) fn assert_private_running(pid: libc::pid_t) {
     assert!(pid > 1);
-    assert_eq!(unsafe { libc::getpgid(pid) }, pid);
-    assert_ne!(unsafe { libc::getpgrp() }, pid);
+    assert_eq!(group_of(pid).unwrap(), pid);
+    assert_ne!(nix::unistd::getpgrp().as_raw(), pid);
     assert!(peek(pid, probe_bound()).unwrap().empty());
 }
 
@@ -651,10 +647,9 @@ fn rescue(pid: libc::pid_t, released: &mut bool) -> io::Result<Rescue> {
     let until = probe_bound();
     let event = reserved_exit(pid, until)?;
     while Instant::now() < until {
-        let mut status = 0;
-        match syscall(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }) {
-            Ok(0) => std::thread::yield_now(),
-            Ok(waited) if waited == pid => {
+        match consume(pid, WaitOptions::NOHANG) {
+            Ok(None) => std::thread::yield_now(),
+            Ok(Some((waited, status))) if waited == pid => {
                 *released = true;
                 let after = match peek(pid, until) {
                     Err(error) => error.raw_os_error().ok_or(error)?,
@@ -667,12 +662,19 @@ fn rescue(pid: libc::pid_t, released: &mut bool) -> io::Result<Rescue> {
                     after,
                 });
             },
-            Ok(_) => return Err(io::Error::other("rescue returned the wrong PID")),
+            Ok(Some(_)) => return Err(io::Error::other("rescue returned the wrong PID")),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
     }
     Err(io::ErrorKind::TimedOut.into())
+}
+
+// Returns the PID and raw status the kernel reports.
+fn consume(pid: libc::pid_t, options: WaitOptions) -> io::Result<Option<(libc::pid_t, i32)>> {
+    let child = rustix::process::Pid::from_raw(pid).ok_or(io::ErrorKind::InvalidInput)?;
+    let waited = rustix::process::waitpid(Some(child), options)?;
+    Ok(waited.map(|(pid, status)| (pid.as_raw_pid(), status.as_raw())))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -682,9 +684,17 @@ struct PipeIdentity {
     mode: libc::mode_t,
 }
 
+#[expect(
+    unsafe_code,
+    reason = "a borrowed descriptor must be open, and this asks whether one still is"
+)]
 fn pipe_identity(fd: RawFd) -> io::Result<PipeIdentity> {
+    // SAFETY: stat is plain integers, which accept zero.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    syscall(unsafe { libc::fstat(fd, &mut stat) })?;
+    // SAFETY: `stat` is writable. fstat only looks the number up and fails if it is closed.
+    if unsafe { libc::fstat(fd, &mut stat) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(PipeIdentity {
         device: stat.st_dev,
         inode: stat.st_ino,
@@ -692,16 +702,11 @@ fn pipe_identity(fd: RawFd) -> io::Result<PipeIdentity> {
     })
 }
 
-pub(super) fn descriptor_flags(fd: RawFd) -> io::Result<libc::c_int> {
-    syscall(unsafe { libc::fcntl(fd, libc::F_GETFL) })
+pub(super) fn descriptor_flags(fd: impl AsFd) -> io::Result<libc::c_int> {
+    Ok(fcntl(fd, FcntlArg::F_GETFL)?)
 }
 
-fn poll_read(fd: RawFd, deadline: Instant) -> io::Result<()> {
-    let mut descriptor = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
+fn poll_read(fd: BorrowedFd<'_>, deadline: Instant) -> io::Result<()> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -710,25 +715,24 @@ fn poll_read(fd: RawFd, deadline: Instant) -> io::Result<()> {
                 "waiting for fixture descriptor",
             ));
         }
+        let timeout = PollTimeout::try_from(remaining.max(Duration::from_millis(1)))
+            .map_err(io::Error::other)?;
         // This waits for input or EOF so early fixture exit is detected as well.
-        match syscall(unsafe {
-            libc::poll(&mut descriptor, 1, remaining.as_millis().max(1) as i32)
-        }) {
-            Ok(0) => continue,
+        match poll(&mut [PollFd::new(fd, PollFlags::POLLIN)], timeout) {
+            Ok(0) | Err(Errno::EINTR) => continue,
             Ok(_) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
     }
 }
 
 pub(crate) fn read_exact_until(
-    reader: &mut (impl Read + AsRawFd),
+    reader: &mut (impl Read + AsFd),
     mut buf: &mut [u8],
     deadline: Instant,
 ) -> io::Result<()> {
     while !buf.is_empty() {
-        poll_read(reader.as_raw_fd(), deadline)?;
+        poll_read(reader.as_fd(), deadline)?;
         match reader.read(buf) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -752,7 +756,6 @@ pub(crate) fn read_exact_until(
 struct Gates {
     ready: PipeReader,
     control: Option<PipeWriter>,
-    child_fds: Option<(OwnedFd, OwnedFd)>,
     deadline: Instant,
 }
 
@@ -764,12 +767,11 @@ impl Gates {
     fn arm_with_dev_fd(command: &mut Command, deadline: Instant, dev_fd: &Path) -> Self {
         let (child_control, control) = io::pipe().unwrap();
         let (ready, child_ready) = io::pipe().unwrap();
-        let child_fds = (
-            duplicate_high(&child_control).unwrap(),
-            duplicate_high(&child_ready).unwrap(),
-        );
-        let control_fd = child_fds.0.as_raw_fd();
-        let ready_fd = child_fds.1.as_raw_fd();
+        let child_fds: [SharedFd; 2] = [
+            Arc::new(duplicate_high(&child_control).unwrap()),
+            Arc::new(duplicate_high(&child_ready).unwrap()),
+        ];
+        let [control_fd, ready_fd] = child_fds.each_ref().map(|fd| fd.as_raw_fd());
         // A Linux build namespace can mount procfs without the /dev/fd alias.
         let proc_fd = Path::new(PROC_SELF_FD);
         let fd_directory = if cfg!(target_os = "linux") && !dev_fd.is_dir() && proc_fd.is_dir() {
@@ -786,42 +788,16 @@ impl Gates {
                 "YINZ_TEST_RUNNER_READY_PATH",
                 fd_directory.join(ready_fd.to_string()),
             );
-        // Gates reserve both descriptors until spawn returns. Clearing
-        // CLOEXEC in the child keeps their numbers and leaves Rust's own
-        // spawn descriptors and the parent gate ends alone.
-        unsafe {
-            command.pre_exec(move || {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = libc::SIG_DFL;
-                syscall(libc::sigemptyset(&mut action.sa_mask))?;
-                syscall(libc::sigaction(
-                    libc::SIGALRM,
-                    &action,
-                    std::ptr::null_mut(),
-                ))?;
-                let mut set: libc::sigset_t = std::mem::zeroed();
-                syscall(libc::sigemptyset(&mut set))?;
-                syscall(libc::sigaddset(&mut set, libc::SIGALRM))?;
-                let blocked = libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-                if blocked != 0 {
-                    return Err(io::Error::from_raw_os_error(blocked));
-                }
-                libc::alarm(90);
-                syscall(libc::fcntl(control_fd, libc::F_SETFD, 0))?;
-                syscall(libc::fcntl(ready_fd, libc::F_SETFD, 0))?;
-                Ok(())
-            });
-        }
+        lifetime::end_after(command, 90);
+        // The command keeps both descriptors until its owner drops it after
+        // spawning. Clearing CLOEXEC in the child keeps their numbers and
+        // leaves Rust's own spawn descriptors and the parent gate ends alone.
+        command.child_setup(child_fds.map(Step::Inherit));
         Self {
             ready,
             control: Some(control),
-            child_fds: Some(child_fds),
             deadline,
         }
-    }
-
-    fn close_child_copies(&mut self) {
-        self.child_fds.take();
     }
 
     fn ready_pid(&mut self) -> libc::pid_t {
@@ -847,10 +823,8 @@ impl Gates {
     }
 }
 
-fn duplicate_high(fd: &impl AsRawFd) -> io::Result<OwnedFd> {
-    let fd = syscall(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) })?;
-    // F_DUPFD_CLOEXEC returned a fresh descriptor owned by this process.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+fn duplicate_high(fd: &impl AsFd) -> io::Result<OwnedFd> {
+    Ok(rustix::io::fcntl_dupfd_cloexec(fd, 10)?)
 }
 
 fn enroll_live(
@@ -863,9 +837,9 @@ fn enroll_live(
         .unwrap()
         .empty());
     // This query independently verifies fixture placement while still gated.
-    let observed = syscall(unsafe { libc::getpgid(reported) }).unwrap();
+    let observed = group_of(reported).unwrap();
     assert_eq!(observed, group.unwrap_or(reported));
-    assert_ne!(observed, unsafe { libc::getpgrp() });
+    assert_ne!(observed, nix::unistd::getpgrp().as_raw());
     observed
 }
 
@@ -986,10 +960,9 @@ impl Fixture {
                 return Ok(None);
             };
             await_terminal(pid, Instant::now() + Duration::from_secs(3))?;
-            let mut status = 0;
             // The actual owner is gone, and the kernel still holds the child.
-            let reaped =
-                retry_interrupted(|| syscall(unsafe { libc::waitpid(pid, &mut status, 0) }))?;
+            let (reaped, status) = retry_interrupted(|| consume(pid, WaitOptions::empty()))?
+                .ok_or_else(|| io::Error::other("a blocking wait returned no child"))?;
             if reaped != pid {
                 return Err(io::Error::other("fixture wait returned a different PID"));
             }
@@ -1037,13 +1010,8 @@ impl Independent {
     ) -> io::Result<Self> {
         let mut command = Command::new(path);
         let gates = Gates::arm(&mut command, deadline);
-        // Gates has already reset and unblocked SIGALRM.
-        unsafe {
-            command.pre_exec(move || {
-                libc::alarm(seconds);
-                Ok(())
-            });
-        }
+        // Replaces the alarm set by Gates.
+        lifetime::end_after(&mut command, seconds);
         Self::spawn_armed(command, Some(group), gates)
     }
 
@@ -1058,12 +1026,13 @@ impl Independent {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
+        // Release the child's ends, so its death ends the readiness pipe.
+        drop(command);
         let mut fixture = Self {
             child,
             gates,
             reaped: false,
         };
-        fixture.gates.close_child_copies();
         let reported = fixture.gates.ready_pid();
         enroll_live(reported, fixture.pid(), group);
         Ok(fixture)

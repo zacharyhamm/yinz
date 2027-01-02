@@ -558,36 +558,10 @@ pub(super) fn try_rename_layout(
 }
 
 fn rename_layout_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        use nix::fcntl::{renameat2, RenameFlags, AT_FDCWD};
-        renameat2(AT_FDCWD, from, AT_FDCWD, to, RenameFlags::RENAME_NOREPLACE)
-            .map_err(std::io::Error::from)
-    }
-    #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "gnu"))))]
-    {
-        use std::{ffi::CString, os::unix::ffi::OsStrExt};
-        let from = CString::new(from.as_os_str().as_bytes())?;
-        let to = CString::new(to.as_os_str().as_bytes())?;
-        // Both paths are valid NUL-terminated strings and remain alive for the syscall.
-        #[cfg(target_os = "macos")]
-        let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
-        #[cfg(target_os = "linux")]
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                libc::AT_FDCWD,
-                from.as_ptr(),
-                libc::AT_FDCWD,
-                to.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

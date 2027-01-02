@@ -23,6 +23,8 @@ strum_macros = { workspace = true }
 interprocess = { workspace = true }
 tokio = { workspace = true }
 libc = { workspace = true }
+rustix = { workspace = true, features = ["net"] }
+yinz-sys = { workspace = true }
 [dev-dependencies]
 yinz-types = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }

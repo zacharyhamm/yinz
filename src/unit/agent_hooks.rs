@@ -734,15 +734,15 @@ fn claude_install_directory_honors_override_and_empty_fallback() {
 
 #[test]
 fn claude_hook_files_resolve_inside_the_override() {
-    if yinz_test_support::reexec_test() {
+    let root = Path::new("/custom/claude");
+    if yinz_test_support::reexec_test_with(|command| {
+        command.env("CLAUDE_CONFIG_DIR", root);
+    }) {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", temp.path()) };
     let files = Files::resolve(HookAgent::Claude, false, None).unwrap();
-    assert_eq!(files.script, temp.path().join("yinz").join(MARKER));
-    assert_eq!(files.user_settings, temp.path().join("settings.json"));
+    assert_eq!(files.script, root.join("yinz").join(MARKER));
+    assert_eq!(files.user_settings, root.join("settings.json"));
 }
 
 #[test]

@@ -574,6 +574,7 @@ pub(crate) mod registry {
     use super::*;
     use crate::plugin_process::client::runner::with_startup_probe;
     use crate::runner_registry::{Input, RunnerRegistry};
+    use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
     use std::{
         ffi::OsString,
         fs,
@@ -684,9 +685,7 @@ pub(crate) mod registry {
         let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
         if std::env::var_os("YINZ_RUNNER_TEST_CHILD").is_some() {
             // This process runs only this case. Bound even a wedged child harness.
-            unsafe {
-                libc::alarm(60);
-            }
+            nix::unistd::alarm::set(60);
             let _direct = rv::direct().unwrap();
             body(&cwd, &cwd.join("root"));
             assert_eq!(std::env::var("YINZ_PLUGIN_ID").unwrap(), "inherited-id");
@@ -920,24 +919,18 @@ pub(crate) mod registry {
                         let pid = runtime.runner_pid();
                         if matches!(mode, "registry-exit" | "registry-closed") {
                             loop {
-                                let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
-                                let result = unsafe {
-                                    libc::waitid(
-                                        libc::P_PID,
-                                        pid as _,
-                                        &mut info,
-                                        libc::WNOHANG | libc::WEXITED | libc::WNOWAIT,
-                                    )
+                                let options = WaitIdOptions::NOHANG
+                                    | WaitIdOptions::EXITED
+                                    | WaitIdOptions::NOWAIT;
+                                let child = WaitId::Pid(Pid::from_raw(pid as i32).unwrap());
+                                let event = match waitid(child, options) {
+                                    Err(rustix::io::Errno::INTR) => continue,
+                                    event => event.unwrap(),
                                 };
-                                if result != 0
-                                    && std::io::Error::last_os_error().kind()
-                                        == std::io::ErrorKind::Interrupted
+                                if mode == "registry-exit"
+                                    && let Some(event) = event
                                 {
-                                    continue;
-                                }
-                                assert_eq!(result, 0);
-                                if mode == "registry-exit" && info.si_signo != 0 {
-                                    assert_eq!(unsafe { info.si_status() }, 23);
+                                    assert_eq!(event.exit_status(), Some(23));
                                     break;
                                 }
                                 if flag.exists() {
@@ -1175,6 +1168,7 @@ pub(crate) mod registry {
 
     #[test]
     fn plugin_runners_owned_group_interrupt() {
+        use rustix::io::{fcntl_getfd, fcntl_setfd, FdFlags};
         use std::{io::BufRead, os::fd::AsRawFd};
         struct Guard(std::process::Child);
         impl Drop for Guard {
@@ -1187,23 +1181,23 @@ pub(crate) mod registry {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let file = fs::File::create(root.join("sentinel")).unwrap();
-        let fd = file.as_raw_fd();
-        assert!(fd > 2);
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+        assert!(file.as_raw_fd() > 2);
+        fcntl_setfd(&file, FdFlags::empty()).unwrap();
         let mut process = PluginProcess::start(
             command(&root, &peer(), "registry-ok", None, false),
             test_env(),
             Arc::default(),
         )
         .unwrap();
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, 0);
+        assert_eq!(fcntl_getfd(&file).unwrap(), FdFlags::empty());
         file.sync_all().unwrap();
         let (pid, status) = RUNTIMES.with_borrow_mut(|map| {
             let runtime = map.get_mut(&process.generation()).unwrap().test_runtime();
             (runtime.runner_pid() as i32, runtime.reaped_status())
         });
-        assert_ne!(pid, unsafe { libc::getpgrp() });
-        assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+        assert_ne!(pid, nix::unistd::getpgrp().as_raw());
+        let leader = nix::unistd::Pid::from_raw(pid);
+        assert_eq!(nix::unistd::getpgid(Some(leader)), Ok(leader));
         let mut member = Guard(
             Command::new(peer())
                 .arg("registry-member")

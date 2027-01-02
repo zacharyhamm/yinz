@@ -2,7 +2,7 @@ use super::*;
 use crate::render::scene::test_helpers::Scene;
 
 impl Renderer {
-    pub fn gl(&self) -> &glow::Context {
+    pub fn gl(&self) -> &Gl {
         &self.gl
     }
 
@@ -26,42 +26,40 @@ impl Renderer {
         );
         let viewport = (target.0 as f32, target.1 as f32);
         let origin = (0.0, 0.0);
-        unsafe {
-            self.gl.active_texture(glow::TEXTURE0);
-            self.draw_images(viewport, origin, ImageDepth::BelowBackground);
-            draw_pass(
-                &self.gl,
-                &self.solid,
-                &solid_vertices,
-                SOLID_STRIDE,
-                viewport,
-                origin,
-            );
-            self.gl.active_texture(glow::TEXTURE0);
-            self.draw_images(viewport, origin, ImageDepth::BelowText);
-            self.gl
-                .bind_texture(glow::TEXTURE_2D, Some(self.mask_atlas.texture));
-            draw_pass(
-                &self.gl,
-                &self.glyph,
-                &glyph_vertices,
-                GLYPH_STRIDE,
-                viewport,
-                origin,
-            );
-            self.gl
-                .bind_texture(glow::TEXTURE_2D, Some(self.color_atlas.texture));
-            draw_pass(
-                &self.gl,
-                &self.color,
-                &color_vertices,
-                GLYPH_STRIDE,
-                viewport,
-                origin,
-            );
-            self.draw_images(viewport, origin, ImageDepth::AboveText);
-            self.gl.bind_vertex_array(None);
-        }
+        self.gl.active_texture(glow::TEXTURE0);
+        self.draw_images(viewport, origin, ImageDepth::BelowBackground);
+        draw_pass(
+            &self.gl,
+            &self.solid,
+            &solid_vertices,
+            SOLID_STRIDE,
+            viewport,
+            origin,
+        );
+        self.gl.active_texture(glow::TEXTURE0);
+        self.draw_images(viewport, origin, ImageDepth::BelowText);
+        self.gl
+            .bind_texture(glow::TEXTURE_2D, Some(self.mask_atlas.texture));
+        draw_pass(
+            &self.gl,
+            &self.glyph,
+            &glyph_vertices,
+            GLYPH_STRIDE,
+            viewport,
+            origin,
+        );
+        self.gl
+            .bind_texture(glow::TEXTURE_2D, Some(self.color_atlas.texture));
+        draw_pass(
+            &self.gl,
+            &self.color,
+            &color_vertices,
+            GLYPH_STRIDE,
+            viewport,
+            origin,
+        );
+        self.draw_images(viewport, origin, ImageDepth::AboveText);
+        self.gl.unbind_vertices();
     }
 
     pub fn image_textures(&self) -> usize {

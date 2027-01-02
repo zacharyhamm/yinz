@@ -10,6 +10,9 @@
 //! Progress goes to stdout one line at a time, so a test can wait on the pipe. Pauses read one
 //! byte from stdin directly (unbuffered), so a byte meant for the exec'd image is never consumed
 //! by the launcher.
+
+#![forbid(unsafe_code)]
+
 use serde::Deserialize;
 use std::{
     ffi::OsString,

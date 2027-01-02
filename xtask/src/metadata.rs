@@ -143,16 +143,19 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-terminal",
             "yinz-test-support",
             "yinz-display",
+            "yinz-sys",
         ],
     ),
     // Low-churn identities and shared key, coordinate, geometry and value types: no workspace
     // crates.
     ("yinz-core", &[]),
     // The display of `yinz open`, and a window's end of it. Both pass in the paths it needs.
-    ("yinz-display", &["yinz-test-support"]),
+    ("yinz-display", &["yinz-sys", "yinz-test-support"]),
     // The QUIC endpoints, the remote relay and the local helper: no workspace crates, so whatever runs
     // either end can link them.
     ("yinz-tunnel", &[]),
+    // Safe wrappers for operating-system calls: no workspace crates, so any crate can link it.
+    ("yinz-sys", &[]),
     // The agent contracts (hooks, control, launch, providers, tracking, tool capture, program
     // status): above the core identities, below yinz-types, and free of layout or plugin
     // contracts.
@@ -189,11 +192,15 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-agent-runtime",
             "yinz-plugin-location",
             "yinz-test-support",
+            "yinz-sys",
         ],
     ),
     // Host-side agent services. No yinz-runtime: they receive paths, the binary and the
     // secure-dir helper through `AgentEnvironment`.
-    ("yinz-agent-runtime", &["yinz-types", "yinz-errors"]),
+    (
+        "yinz-agent-runtime",
+        &["yinz-types", "yinz-errors", "yinz-sys"],
+    ),
     // The Muse bridge takes its agent environment from the composition root.
     (
         "yinz-muse",
@@ -219,6 +226,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-runtime",
             "yinz-agent-runtime",
             "yinz-test-support",
+            "yinz-sys",
         ],
     ),
     (
@@ -230,9 +238,13 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-agent-runtime",
             "yinz-project-config",
             "yinz-test-support",
+            "yinz-sys",
         ],
     ),
-    ("yinz-plugin-protocol", &["yinz-test-support", "yinz-types"]),
+    (
+        "yinz-plugin-protocol",
+        &["yinz-test-support", "yinz-types", "yinz-sys"],
+    ),
     ("yinz-builtin-registry", &[]),
     (
         "yinz-builtins",
@@ -252,6 +264,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-tile",
             "yinz-tile-markdown",
             "yinz-types",
+            "yinz-sys",
         ],
     ),
     (
@@ -270,6 +283,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-runtime",
             "yinz-agent-runtime",
             "yinz-host-protocol",
+            "yinz-sys",
         ],
     ),
     (
@@ -316,6 +330,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-ipc",
             "yinz-test-support",
             "yinz-process-api",
+            "yinz-sys",
         ],
     ),
     (
@@ -443,6 +458,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "project-data",
             // Native palette workers reuse the shared archive readers.
             "agent-proto",
+            "yinz-sys",
         ],
     ),
     (

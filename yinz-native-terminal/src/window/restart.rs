@@ -472,35 +472,6 @@ fn retryable(error: &anyhow::Error) -> bool {
     input_error(error).is_some_and(|input| RETRYABLE.contains(&input.code()))
 }
 
-/// Mark every inherited descriptor from 3 up close-on-exec, so winit, GPU and display
-/// descriptors never reach the successor. Descriptors opened by this crate already are.
-fn mark_close_on_exec() -> Result<()> {
-    #[cfg(target_os = "linux")]
-    const DESCRIPTORS: &str = "/proc/self/fd";
-    #[cfg(not(target_os = "linux"))]
-    const DESCRIPTORS: &str = "/dev/fd";
-    let descriptors: Vec<std::os::fd::RawFd> = std::fs::read_dir(DESCRIPTORS)
-        .context("list open descriptors")?
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .filter(|fd| *fd > 2)
-        .collect();
-    for fd in descriptors {
-        // SAFETY: the descriptor is borrowed for a single fcntl call. One closed since it was
-        // listed, including the listing's own, fails with EBADF and is skipped.
-        let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-        match nix::fcntl::fcntl(
-            borrowed,
-            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
-        ) {
-            Ok(_) | Err(nix::errno::Errno::EBADF) => {},
-            Err(error) => {
-                return Err(error).with_context(|| format!("mark descriptor {fd} close-on-exec"))
-            },
-        }
-    }
-    Ok(())
-}
-
 impl App {
     /// Take the restart requests of a local update participant: a native restart, a launch,
     /// and a promoted successor's readiness. Everything else, including an ANSI restart,
@@ -1210,9 +1181,9 @@ impl App {
             self.keep_record(Some(prepared.record));
             return Ok(());
         }
-        mark_close_on_exec()
-            .context("close inherited descriptors on exec")
-            .non_fatal();
+        // Winit, GPU and display descriptors must not reach the successor. Descriptors opened by
+        // this crate already are close-on-exec.
+        close_fds::set_fds_cloexec_threadsafe(3, &[]);
         if self.stop_if_cancelled() {
             self.keep_record(Some(prepared.record));
             return Ok(());

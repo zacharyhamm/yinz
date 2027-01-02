@@ -1,5 +1,8 @@
 //! The real `yinz remote-tunnel` process against a relay in this one: what only a process shows.
 //! `yinz-tunnel` tests what the helper does with its connections.
+
+#![forbid(unsafe_code)]
+
 use nix::{
     sys::signal::{kill, Signal},
     unistd::Pid,

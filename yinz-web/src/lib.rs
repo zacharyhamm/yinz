@@ -7,6 +7,7 @@
 //! [`yinz_types::web::Site`].
 //!
 //! Module declarations and re-exports only.
+#![forbid(unsafe_code)]
 
 pub mod auth;
 mod listener;

@@ -13,6 +13,13 @@ use super::clipboard::REAP_MARGIN;
 #[cfg(any(test, target_os = "macos"))]
 use crate::resume::ClipboardState;
 use crate::resume::ClipboardText;
+use nix::{
+    sys::{
+        resource::{getrlimit, setrlimit, Resource},
+        signal::{self, SigSet, Signal},
+    },
+    unistd,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString},
@@ -48,8 +55,6 @@ const TIMER_GRACE: Duration = Duration::from_millis(250);
 const MESSAGE_LIMIT: usize = MAX_RESUME_BYTES * 6 + 1024;
 /// A frame grows by at most this much per read, never by its declared length.
 const READ_CHUNK: usize = 64 * 1024;
-/// Upper bound on descriptors marked close-on-exec without close_range.
-const DESCRIPTOR_SCAN_LIMIT: u64 = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -324,6 +329,7 @@ impl ReaderProgram {
 
 /// Build a supervised reader. Everything that needs allocation or locks happens
 /// here, before fork; the hook only makes async-signal-safe calls.
+#[expect(unsafe_code, reason = "no safe crate sets these limits before exec")]
 pub(super) fn command(program: &ReaderProgram, mode: Mode, budget: Duration) -> Command {
     let mut command = Command::new(&program.path);
     command
@@ -335,8 +341,8 @@ pub(super) fn command(program: &ReaderProgram, mode: Mode, budget: Duration) -> 
         .stderr(Stdio::null())
         .process_group(0);
     let supervision = Supervision::new(budget);
-    // SAFETY: the hook calls only async-signal-safe libc functions, allocates nothing
-    // and takes no locks. Its inputs were computed before fork.
+    // SAFETY: the hook only makes system calls, through crates that neither allocate nor take
+    // locks around them. Its inputs were computed before fork.
     unsafe { command.pre_exec(move || supervision.before_exec()) };
     command
 }
@@ -344,137 +350,74 @@ pub(super) fn command(program: &ReaderProgram, mode: Mode, budget: Duration) -> 
 #[derive(Clone, Copy)]
 struct Supervision {
     #[cfg(target_os = "linux")]
-    parent: libc::pid_t,
-    descriptors: u64,
+    parent: unistd::Pid,
     budget: Duration,
 }
 
 impl Supervision {
     fn new(budget: Duration) -> Self {
-        let mut open = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: getrlimit writes one rlimit through a valid pointer.
-        let descriptors = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut open) } == 0 {
-            open.rlim_cur.min(DESCRIPTOR_SCAN_LIMIT)
-        } else {
-            DESCRIPTOR_SCAN_LIMIT
-        };
         Self {
-            // SAFETY: getpid has no preconditions.
             #[cfg(target_os = "linux")]
-            parent: unsafe { libc::getpid() },
-            descriptors,
+            parent: unistd::getpid(),
             budget,
         }
     }
 
     fn before_exec(&self) -> io::Result<()> {
         #[cfg(target_os = "linux")]
-        // SAFETY: prctl and getppid take plain integers. The parent-death signal is tied
-        // to the spawning thread, which also reaps the reader.
-        unsafe {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // The parent may have died before the signal was armed.
-            if libc::getppid() != self.parent {
-                libc::_exit(1);
-            }
-        }
+        die_with(self.parent)?;
         reset_alarm()?;
-        mark_close_on_exec(self.descriptors);
+        // Closing the inherited descriptors would also close std's error pipe, which reports a
+        // failed exec to the parent.
+        close_fds::set_fds_cloexec(3, &[]);
         apply_limits(self.budget)?;
         arm_timer(self.budget + TIMER_GRACE)
     }
 }
 
-/// Let ITIMER_REAL end the reader even if the spawning thread blocked or ignored SIGALRM.
-fn reset_alarm() -> io::Result<()> {
-    // SAFETY: signal and sigprocmask receive a valid signal number and a local set.
-    unsafe {
-        if libc::signal(libc::SIGALRM, libc::SIG_DFL) == libc::SIG_ERR {
-            return Err(io::Error::last_os_error());
-        }
-        let mut alarm = std::mem::zeroed::<libc::sigset_t>();
-        libc::sigemptyset(&mut alarm);
-        libc::sigaddset(&mut alarm, libc::SIGALRM);
-        if libc::sigprocmask(libc::SIG_UNBLOCK, &alarm, std::ptr::null_mut()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
+/// Kill this child when the thread that spawned it ends. That thread also reaps it.
+#[cfg(target_os = "linux")]
+fn die_with(parent: unistd::Pid) -> io::Result<()> {
+    nix::sys::prctl::set_pdeathsig(Signal::SIGKILL)?;
+    // The parent may have died before the signal was armed.
+    if unistd::getppid() != parent {
+        // This runs none of the handlers and destructors that the child copied from its parent.
+        yinz_sys::process::exit_immediately(1);
     }
     Ok(())
 }
 
-/// Mark inherited descriptors above stderr close-on-exec. Closing them would also
-/// close std's error pipe, which reports a failed exec to the parent.
-fn mark_close_on_exec(scan: u64) {
-    #[cfg(target_os = "linux")]
-    {
-        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
-        // SAFETY: close_range only changes descriptor flags.
-        let marked = unsafe {
-            libc::syscall(
-                libc::SYS_close_range,
-                3 as libc::c_uint,
-                libc::c_uint::MAX,
-                CLOSE_RANGE_CLOEXEC,
-            )
-        };
-        if marked == 0 {
-            return;
-        }
-    }
-    // Kernels before 5.11 and macOS: walk the soft descriptor limit read before fork.
-    for fd in 3..scan {
-        let fd = fd as libc::c_int;
-        // SAFETY: fcntl on a closed descriptor fails with EBADF and changes nothing.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
-                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
-        }
-    }
+/// Let ITIMER_REAL end the reader even if the spawning thread blocked or ignored SIGALRM.
+fn reset_alarm() -> io::Result<()> {
+    yinz_sys::signal::reset(libc::SIGALRM)?;
+    let mut alarm = SigSet::empty();
+    alarm.add(Signal::SIGALRM);
+    signal::sigprocmask(signal::SigmaskHow::SIG_UNBLOCK, Some(&alarm), None)?;
+    Ok(())
 }
 
 /// Bound the reader's resources. Values never exceed the current hard limits.
 fn apply_limits(budget: Duration) -> io::Result<()> {
     let cpu = budget.as_secs() + u64::from(budget.subsec_nanos() > 0) + 1;
     let set = |resource, soft: u64, hard: u64| -> io::Result<()> {
-        let mut current = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: getrlimit and setrlimit read and write one local rlimit.
-        unsafe {
-            if libc::getrlimit(resource, &mut current) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let hard = (hard as libc::rlim_t).min(current.rlim_max);
-            let limit = libc::rlimit {
-                rlim_cur: (soft as libc::rlim_t).min(hard),
-                rlim_max: hard,
-            };
-            if libc::setrlimit(resource, &limit) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
+        let (_, most) = getrlimit(resource)?;
+        let hard = (hard as libc::rlim_t).min(most);
+        setrlimit(resource, (soft as libc::rlim_t).min(hard), hard)?;
         Ok(())
     };
     // macOS does not enforce RLIMIT_AS or RLIMIT_DATA. There the timer, CPU limit and
     // the parent's group kill bound a reader that AppKit makes large.
     #[cfg(target_os = "linux")]
-    set(libc::RLIMIT_AS, 256 << 20, 256 << 20)?;
-    set(libc::RLIMIT_CPU, cpu, cpu + 1)?;
+    set(Resource::RLIMIT_AS, 256 << 20, 256 << 20)?;
+    set(Resource::RLIMIT_CPU, cpu, cpu + 1)?;
     // AppKit and XPC open more descriptors than the X11 and Wayland clients.
     let files = if cfg!(target_os = "macos") { 256 } else { 64 };
-    set(libc::RLIMIT_NOFILE, files, files)?;
-    set(libc::RLIMIT_FSIZE, 0, 0)?;
-    set(libc::RLIMIT_CORE, 0, 0)
+    set(Resource::RLIMIT_NOFILE, files, files)?;
+    set(Resource::RLIMIT_FSIZE, 0, 0)?;
+    set(Resource::RLIMIT_CORE, 0, 0)
 }
 
+#[expect(unsafe_code, reason = "no crate wraps setitimer")]
 fn arm_timer(after: Duration) -> io::Result<()> {
     let timer = libc::itimerval {
         it_interval: libc::timeval {
@@ -486,7 +429,7 @@ fn arm_timer(after: Duration) -> io::Result<()> {
             tv_usec: after.subsec_micros() as libc::suseconds_t,
         },
     };
-    // SAFETY: setitimer reads one local itimerval.
+    // SAFETY: setitimer reads one local itimerval and discards the old one.
     if unsafe { libc::setitimer(libc::ITIMER_REAL, &timer, std::ptr::null_mut()) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -494,10 +437,17 @@ fn arm_timer(after: Duration) -> io::Result<()> {
 }
 
 /// Time left on ITIMER_REAL, if a supervising parent armed it before exec.
+#[expect(unsafe_code, reason = "no crate wraps getitimer")]
 fn timer_remaining() -> Option<Duration> {
-    // SAFETY: an all-zero itimerval is valid and getitimer writes through a valid pointer.
-    let mut timer = unsafe { std::mem::zeroed::<libc::itimerval>() };
-    // SAFETY: as above.
+    let zero = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut timer = libc::itimerval {
+        it_interval: zero,
+        it_value: zero,
+    };
+    // SAFETY: getitimer writes one local itimerval.
     if unsafe { libc::getitimer(libc::ITIMER_REAL, &mut timer) } != 0 {
         return None;
     }
@@ -507,6 +457,10 @@ fn timer_remaining() -> Option<Duration> {
 }
 
 #[cfg(target_os = "macos")]
+#[expect(
+    unsafe_code,
+    reason = "std and nix only know the path that the process started from"
+)]
 fn running_image_path() -> Result<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     // The kernel resolves the process's executable vnode, including after a rename.
@@ -554,12 +508,14 @@ fn image_id(file: &std::fs::File) -> Result<ImageId> {
 }
 
 #[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "the check walks Mach-O structures in C")]
 fn running_image_is(image: ImageId) -> bool {
+    // SAFETY: image.c defines the function with this signature. It takes two integers and keeps
+    // nothing, so every call is safe.
     unsafe extern "C" {
-        fn yinz_running_image_matches(dev: u64, ino: u64) -> bool;
+        safe fn yinz_running_image_matches(dev: u64, ino: u64) -> bool;
     }
-    // SAFETY: the helper compares integer identifiers without retaining any pointers.
-    unsafe { yinz_running_image_matches(image.dev, image.ino) }
+    yinz_running_image_matches(image.dev, image.ino)
 }
 
 #[cfg(target_os = "macos")]
@@ -571,16 +527,10 @@ fn matches_running_image(file: &std::fs::File) -> Result<bool> {
 // so compare the new link with the retained descriptor before executing it.
 #[cfg(target_os = "macos")]
 fn link_reader_image(source: &std::fs::File, reader: &std::path::Path) -> Result<bool> {
-    use std::os::{
-        fd::AsRawFd,
-        unix::{ffi::OsStrExt, fs::MetadataExt},
-    };
-    let mut path = [0u8; libc::PATH_MAX as usize];
-    // SAFETY: F_GETPATH expects a writable MAXPATHLEN-sized byte buffer.
-    if unsafe { libc::fcntl(source.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } < 0 {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let Ok(path) = rustix::fs::getpath(source) else {
         return Ok(false);
-    }
-    let path = std::ffi::CStr::from_bytes_until_nul(&path).context("read pinned reader path")?;
+    };
     // A temporary directory on another volume fails with EXDEV. That capture's
     // regular pasteboard is then indeterminate.
     if std::fs::hard_link(std::ffi::OsStr::from_bytes(path.to_bytes()), reader).is_err() {
@@ -955,8 +905,10 @@ fn finish(child: &mut Child) {
         return;
     }
     // The reader is alive and leads its own group, so the group id is still its pid.
-    // SAFETY: kill takes plain integers.
-    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    let _ = signal::killpg(
+        unistd::Pid::from_raw(child.id() as libc::pid_t),
+        Signal::SIGKILL,
+    );
     let end = Instant::now() + REAP_MARGIN;
     loop {
         if !matches!(child.try_wait(), Ok(None)) {

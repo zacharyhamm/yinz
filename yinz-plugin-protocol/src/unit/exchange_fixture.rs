@@ -4,13 +4,15 @@ use super::*;
 use crate::supervisor::{fixture::*, *};
 use std::cell::{Cell, RefCell};
 use std::io::{PipeReader, PipeWriter};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::{
     net::UnixDatagram,
     process::{CommandExt, ExitStatusExt},
 };
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
+use yinz_sys::child::{ChildSetup, SharedFd, Step};
 
 pub type Outcome = Result<usize, i32>;
 pub fn outcome(result: &io::Result<usize>) -> Outcome {
@@ -204,15 +206,11 @@ pub fn expire(deadline: Instant) {
     }
 }
 
-pub fn mask(pipe: &impl AsRawFd) -> i16 {
-    let mut fd = libc::pollfd {
-        fd: pipe.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
+pub fn mask(pipe: &impl AsFd) -> i16 {
     // Inspect readiness without reading the runner's bytes.
-    assert!(unsafe { libc::poll(&mut fd, 1, 0) } >= 0);
-    fd.revents
+    let mut ready = [PollFd::new(pipe.as_fd(), PollFlags::POLLIN)];
+    nix::poll::poll(&mut ready, PollTimeout::ZERO).unwrap();
+    ready[0].revents().unwrap().bits()
 }
 
 pub fn readable(peer: &FrameExchange) {
@@ -241,6 +239,33 @@ pub fn spawn(
     spawn_with(config, cap, seconds, FrameExchange::spawn)
 }
 
+/// Replaces the alarm set by Gates, which has already reset and unblocked SIGALRM.
+#[expect(
+    unsafe_code,
+    reason = "yinz-sys has no step that checks an alarm before it starts a group"
+)]
+fn bound(command: &mut Command, seconds: u32, gated_group: bool) {
+    use nix::unistd::{alarm, getpgrp, setpgid, Pid};
+    let parent_group = getpgrp();
+    // SAFETY: the closure only makes async-signal-safe system calls. It neither allocates nor
+    // locks, and its errors are plain errno values.
+    unsafe {
+        command.pre_exec(move || {
+            let remaining = match seconds {
+                0 => alarm::cancel(),
+                seconds => alarm::set(seconds),
+            };
+            if gated_group {
+                if remaining.is_none() || seconds == 0 || getpgrp() != parent_group {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                setpgid(Pid::from_raw(0), Pid::from_raw(0))?;
+            }
+            Ok(())
+        });
+    }
+}
+
 fn spawn_with(
     config: Config,
     cap: usize,
@@ -251,37 +276,20 @@ fn spawn_with(
     socket
         .set_read_timeout(Some(Duration::from_secs(4)))
         .unwrap();
-    let fd = child.as_raw_fd();
+    let child: SharedFd = Arc::new(child.into());
     let mut command = Command::new("python3");
     command
         .args(["-I", "-S", "-c", WORKER])
-        .env("EXCHANGE_SOCKET", fd.to_string());
+        .env("EXCHANGE_SOCKET", child.as_raw_fd().to_string());
     let gated_group = config.gated_group;
-    let parent_group = unsafe { libc::getpgrp() };
     let guard = Fixture::arm(
         &mut command,
         Instant::now() + Duration::from_secs(8),
         config,
     );
-    // The existing Gates hook resets and unblocks SIGALRM before this one.
-    // The socket remains owned across spawn. Only the child inherits it.
-    unsafe {
-        command.pre_exec(move || {
-            let remaining = libc::alarm(seconds);
-            if gated_group {
-                if remaining == 0 || seconds == 0 || libc::getpgrp() != parent_group {
-                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
-                }
-                if libc::setpgid(0, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    bound(&mut command, seconds, gated_group);
+    // Only the child inherits the socket.
+    command.child_setup([Step::Inherit(child)]);
     let registration = register(&guard.context);
     let peer = constructor(command, FrameCodec::new(cap));
     drop(registration);
@@ -362,34 +370,29 @@ impl Worker {
     }
     pub fn hold(&self, fd: i32) -> OwnedFd {
         assert_eq!(self.ask(&format!("hold {fd}")), 1);
-        let mut tag = 0u8;
-        let mut buffer = [0usize; 16];
-        let mut iov = libc::iovec {
-            iov_base: std::ptr::addr_of_mut!(tag).cast(),
-            iov_len: 1,
-        };
         // A single descriptor from this fixture, over a private socketpair.
-        // The aligned ancillary buffer and tag outlive recvmsg and inspection.
-        unsafe {
-            let mut msg: libc::msghdr = std::mem::zeroed();
-            msg.msg_iov = &mut iov;
-            msg.msg_iovlen = 1;
-            msg.msg_control = buffer.as_mut_ptr().cast();
-            msg.msg_controllen = std::mem::size_of_val(&buffer) as _;
-            assert_eq!(libc::recvmsg(self.socket.as_raw_fd(), &mut msg, 0), 1);
-            let header = libc::CMSG_FIRSTHDR(&msg);
-            assert!(!header.is_null());
-            assert_eq!((*header).cmsg_level, libc::SOL_SOCKET);
-            assert_eq!((*header).cmsg_type, libc::SCM_RIGHTS);
-            assert_eq!((*header).cmsg_len as usize, libc::CMSG_LEN(4) as usize);
-            let writer =
-                OwnedFd::from_raw_fd(libc::CMSG_DATA(header).cast::<i32>().read_unaligned());
-            assert_eq!(
-                libc::fcntl(writer.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC),
-                0
-            );
-            writer
-        }
+        use rustix::net::{
+            recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage::ScmRights, RecvFlags,
+        };
+        let mut tag = [0];
+        let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let received = recvmsg(
+            &self.socket,
+            &mut [io::IoSliceMut::new(&mut tag)],
+            &mut control,
+            RecvFlags::empty(),
+        )
+        .unwrap();
+        assert_eq!(received.bytes, 1);
+        let mut messages = control.drain();
+        let Some(ScmRights(mut writers)) = messages.next() else {
+            panic!("expected a descriptor");
+        };
+        let writer = writers.next().unwrap();
+        assert!(writers.next().is_none());
+        rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::CLOEXEC).unwrap();
+        writer
     }
 }
 

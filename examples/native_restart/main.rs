@@ -48,6 +48,9 @@
 //!
 //! A headless source window reaches SSH hosts as one of the `yinz` command does, so it can switch to
 //! their sessions. Its `ssh` is the first in the `PATH` of its configured environment.
+
+#![forbid(unsafe_code)]
+
 #[cfg(unix)]
 mod unix;
 

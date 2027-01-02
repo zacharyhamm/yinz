@@ -9,6 +9,7 @@
 //! replies actually reach the application's stdin and that the re-encoded commands actually reach
 //! the client. Every test here passes; the deviations that are still outstanding are all at the
 //! unit level, indexed in the module doc of `yinz-terminal-graphics/src/kitty_graphics/mod.rs`.
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 
 use base64::prelude::*;

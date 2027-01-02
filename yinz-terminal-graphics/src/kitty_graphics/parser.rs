@@ -725,6 +725,10 @@ fn read_range(
 /// emulator must read the data from the memory object and then unlink and close it on POSIX."
 /// The unlink happens whatever the read did, so a client that sent an unreadable object does not
 /// leak it until reboot. With `keep`, somebody else is yet to read and unlink it.
+///
+/// On Linux an object is a file in a directory where every local user can create entries. The C
+/// library refuses a symlink there, which rustix would follow. A FIFO must not block this thread,
+/// which serves the whole session, and only a regular file is an object.
 #[cfg(unix)]
 fn read_shared_memory_object(
     name: &str,
@@ -732,26 +736,31 @@ fn read_shared_memory_object(
     echo: &EchoFields,
     keep: bool,
 ) -> Result<Vec<u8>, KittyError> {
-    use std::os::unix::io::FromRawFd;
+    use nix::{
+        fcntl::OFlag,
+        sys::{
+            mman::{shm_open, shm_unlink},
+            stat::Mode,
+        },
+    };
 
     const UNREADABLE: &str = "could not read shared memory object";
-    let name =
-        std::ffi::CString::new(name).map_err(|_| echo.error(KittyErrorCode::Ebadf, UNREADABLE))?;
-    // SAFETY: `name` is a valid NUL-terminated C string for the duration of the call, and the
-    // returned descriptor is handed straight to `File`, which owns and closes it.
-    let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0) };
-    if fd < 0 {
+    const LINUX: bool = cfg!(target_os = "linux");
+    let mut flags = OFlag::O_RDONLY;
+    flags.set(OFlag::O_NONBLOCK, LINUX);
+    let Ok(object) = shm_open(name, flags, Mode::empty()) else {
         return Err(echo.error(KittyErrorCode::Ebadf, UNREADABLE));
-    }
-    // SAFETY: `fd` is a freshly opened descriptor this function exclusively owns.
-    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    };
+    let file = std::fs::File::from(object);
     let read_result = match file.metadata() {
-        Ok(metadata) => read_range(file, metadata.len(), command, echo, UNREADABLE),
-        Err(_) => Err(echo.error(KittyErrorCode::Ebadf, UNREADABLE)),
+        Ok(metadata) if metadata.is_file() || !LINUX => {
+            read_range(file, metadata.len(), command, echo, UNREADABLE)
+        },
+        _ => Err(echo.error(KittyErrorCode::Ebadf, UNREADABLE)),
     };
     if !keep {
-        // SAFETY: same string, still valid; unlinking a name that is already gone is harmless.
-        unsafe { libc::shm_unlink(name.as_ptr()) };
+        // Unlinking a name that is already gone is harmless.
+        let _ = shm_unlink(name);
     }
     read_result
 }

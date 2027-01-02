@@ -597,10 +597,7 @@ exec {shim} "$@""#,
         let pid_a = local.last_forward();
         let mut consumer_a = Consumer::start(prepared_a, None);
         consumer_a.first_repaint();
-        assert_eq!(
-            unsafe { nix::libc::kill(pid_a.as_raw(), nix::libc::SIGKILL) },
-            0
-        );
+        nix::sys::signal::kill(pid_a, nix::sys::signal::Signal::SIGKILL).unwrap();
         let error = consumer_a.finish().unwrap_err();
         assert!(lost_connection(&error), "{error:#}");
         assert!(reaped(pid_a), "A's failed forward was not reaped");

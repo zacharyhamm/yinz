@@ -2,7 +2,6 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -57,8 +56,7 @@ pub(crate) fn private_dir(data_dir: &Path) -> Result<PathBuf> {
 
 pub(crate) fn validate_private(file: &File) -> Result<()> {
     let metadata = file.metadata().context("inspect private file")?;
-    // SAFETY: geteuid has no preconditions.
-    validate_metadata(&metadata, unsafe { libc::geteuid() })
+    validate_metadata(&metadata, nix::unistd::geteuid().as_raw())
 }
 
 fn validate_metadata(metadata: &std::fs::Metadata, uid: u32) -> Result<()> {
@@ -79,13 +77,14 @@ pub(crate) fn lock(dir: &Path) -> Result<File> {
         .open(dir.join(".lock"))
         .context("open web lock")?;
     validate_private(&file)?;
-    // SAFETY: file owns a valid descriptor. The persistent inode is never removed.
+    // The persistent inode is never removed.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            break;
-        }
-        let error = std::io::Error::last_os_error();
+        let error =
+            match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => break,
+                Err(error) => std::io::Error::from(error),
+            };
         if error.kind() != std::io::ErrorKind::WouldBlock || std::time::Instant::now() >= deadline {
             return Err(error).context("lock web files");
         }
@@ -271,8 +270,7 @@ pub fn read_state(data_dir: &Path) -> PasswordState {
             Err(e) => return Err(e).context("open web directory"),
         };
         let m = dir.metadata().context("inspect web directory")?;
-        // SAFETY: geteuid has no preconditions.
-        if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+        if m.uid() != nix::unistd::geteuid().as_raw() || m.mode() & 0o077 != 0 {
             bail!("web directory must be private and owned");
         }
         let file = match OpenOptions::new()

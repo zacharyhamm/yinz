@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 //! A plugin's agent takes its model, effort and permission mode from the environment.
 use std::{fs, path::Path, time::Instant};

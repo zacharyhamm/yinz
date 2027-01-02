@@ -75,10 +75,8 @@ fn external_rewrite_permissions_corruption_symlink_fifo_and_missing_fail_closed(
     std::os::unix::fs::symlink("missing", &path).unwrap();
     assert!(a.snapshot(t.path(), &v).is_err());
     std::fs::remove_file(&path).unwrap();
-    use std::os::unix::ffi::OsStrExt;
-    let p = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-    // SAFETY: p is NUL-terminated; mkfifo creates only the test fixture path.
-    assert_eq!(unsafe { libc::mkfifo(p.as_ptr(), 0o600) }, 0);
+
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
     assert!(a.snapshot(t.path(), &v).is_err());
     std::fs::remove_file(&path).unwrap();
     assert!(a.snapshot(t.path(), &v).unwrap().sessions.is_empty());

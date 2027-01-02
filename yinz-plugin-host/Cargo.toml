@@ -36,6 +36,7 @@ yinz-process = { path = "../yinz-process", version = "0.1.8" }
 yinz-tile = { path = "../yinz-tile" }
 yinz-tile-markdown = { path = "../yinz-tile-markdown" }
 anyhow = { workspace = true }
+jiff = { workspace = true }
 http = { workspace = true }
 chrono = { workspace = true }
 crossbeam = { version = "0.8", default-features = false, features = ["crossbeam-channel", "std"] }
@@ -56,7 +57,8 @@ uuid = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
-close_fds = "0.3.2"
+rustix = { workspace = true, features = ["fs", "process"] }
+yinz-sys = { workspace = true }
 nix = { workspace = true, features = ["fs", "hostname", "poll", "process", "signal", "socket", "term", "uio", "user"] }
 
 [dev-dependencies]

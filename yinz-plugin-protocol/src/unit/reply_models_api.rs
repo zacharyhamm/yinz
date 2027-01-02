@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use serde_json::{json, Number, Value};
 use std::{ffi::OsStr, path::PathBuf};
 use yinz_plugin_protocol::{

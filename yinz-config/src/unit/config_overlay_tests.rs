@@ -874,10 +874,7 @@ const MANAGED_LAYOUT_EDITS: &str = r#"
 #[test]
 fn underline_metrics_managed_save_preserves_required_layout_fallback() {
     use crate::editor::Disk;
-    use std::{
-        fs,
-        os::unix::{ffi::OsStrExt, fs::PermissionsExt},
-    };
+    use std::{fs, os::unix::fs::PermissionsExt};
     use yinz_types::{data::InputMode, input::actions::Action};
 
     let dir = tempfile::tempdir().unwrap();
@@ -957,8 +954,7 @@ fn underline_metrics_managed_save_preserves_required_layout_fallback() {
     assert_eq!(fs::read_to_string(&first).unwrap(), invalid_kdl);
 
     fs::remove_file(&first).unwrap();
-    let name = std::ffi::CString::new(first.as_os_str().as_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    nix::unistd::mkfifo(&first, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
     assert_refused("not a regular file");
 }
 
@@ -1041,10 +1037,7 @@ fn underline_metrics_managed_save_accepts_optional_layout_text_fallbacks() {
 #[cfg(unix)]
 #[test]
 fn underline_metrics_managed_save_rejects_nonregular_validation_inputs() {
-    use std::os::unix::{
-        ffi::OsStrExt,
-        fs::{symlink, FileTypeExt},
-    };
+    use std::os::unix::fs::{symlink, FileTypeExt};
     use yinz_types::{data::InputMode, input::actions::Action};
 
     let dir = tempfile::tempdir().unwrap();
@@ -1056,8 +1049,7 @@ fn underline_metrics_managed_save_rejects_nonregular_validation_inputs() {
         std::fs::create_dir(directory).unwrap();
     }
     let fifo = root.join("pipe");
-    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
     let managed = overlay.join(MANAGED_CONFIG_FILE_NAME);
     let fragment = "terminal { underline_offset -2; }\nmouse_mode false";
     let assert_refused = |path: &Path| {
@@ -1134,8 +1126,6 @@ fn underline_metrics_managed_save_rejects_nonregular_validation_inputs() {
 #[cfg(unix)]
 #[test]
 fn underline_metrics_saved_comparison_rejects_indeterminate_theme_preload() {
-    use std::os::unix::ffi::OsStrExt;
-
     let dir = tempfile::tempdir().unwrap();
     let themes = dir.path().join("themes");
     let overlays = dir.path().join("config.d");
@@ -1169,8 +1159,7 @@ fn underline_metrics_saved_comparison_rejects_indeterminate_theme_preload() {
     );
 
     std::fs::remove_file(&theme).unwrap();
-    let fifo = std::ffi::CString::new(theme.as_os_str().as_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    nix::unistd::mkfifo(&theme, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
     let error = Config::load_saved(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty())
         .unwrap_err();
     assert!(

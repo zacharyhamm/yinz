@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use yinz_plugin_protocol::frame::{FrameCodec, FrameError, HEADER_LEN};
 
 // This test binary never inspects either registry before this test. The protocol

@@ -7,28 +7,17 @@ use yinz_types::internal_ids::SupervisorId;
 use crate::pty_host::fdpass::recv_fd;
 use nix::pty::openpty;
 use nix::sys::termios;
-use std::os::fd::{FromRawFd, IntoRawFd};
 use std::path::PathBuf;
 use std::process::Command;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-#[test]
-fn zeroed_waitid_info_is_no_event() {
-    let info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    assert!(matches!(decode_child_event(&info), Ok(None)));
-}
-
-#[test]
-fn waitid_continued_with_zero_pid_is_an_event() {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    info.si_signo = libc::SIGCHLD;
-    info.si_code = libc::CLD_CONTINUED;
-    assert_eq!(unsafe { info.si_pid() }, 0);
-    assert!(matches!(
-        decode_child_event(&info),
-        Ok(Some(HostEvent::ChildContinued))
-    ));
+/// Re-run the current test with variables that its panes would inherit, returning true in the
+/// parent.
+fn reexec_with_inherited(variables: &[(&str, &str)]) -> bool {
+    yinz_test_support::reexec_test_with(|test| {
+        test.envs(variables.iter().copied());
+    })
 }
 
 struct TestHost {
@@ -191,7 +180,7 @@ impl TestHost {
             other => panic!("expected Spawned, got {other:?}"),
         };
         let master = recv_fd(&self.control).expect("fd handoff failed");
-        let master = unsafe { std::fs::File::from_raw_fd(master.into_raw_fd()) };
+        let master = std::fs::File::from(master);
         (child_pid, master)
     }
 
@@ -487,7 +476,7 @@ fn exited_leader_stays_reserved_until_the_last_group_signal() {
     assert!(matches!(
         wait_child(
             super::super::kernel_pid(leader.pid),
-            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG
         ),
         Ok(Some(HostEvent::ChildExited(Some(0))))
     ));
@@ -502,7 +491,7 @@ fn exited_leader_stays_reserved_until_the_last_group_signal() {
     assert!(matches!(
         wait_child(
             super::super::kernel_pid(leader.pid),
-            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG
         ),
         Err(Errno::ECHILD)
     ));
@@ -745,7 +734,7 @@ fn termination_cleans_the_group_of_a_previously_exited_leader() {
     assert!(matches!(
         wait_child(
             super::super::kernel_pid(leader.pid),
-            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG
         ),
         Ok(Some(HostEvent::ChildExited(Some(0))))
     ));
@@ -799,15 +788,22 @@ fn pane_children_do_not_inherit_the_supervisors_ignored_signals() {
     /// Dispositions are process-wide, and the rest of the suite runs in parallel
     /// in this same process, so put it back even if an assertion panics. Nothing
     /// else in the suite sends or waits on SIGHUP.
-    struct IgnoreHup(libc::sighandler_t);
+    struct IgnoreHup {
+        /// As under `nohup`, which passes this on to the tests it runs.
+        already: bool,
+    }
     impl IgnoreHup {
         fn set() -> Self {
-            IgnoreHup(unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) })
+            let already = yinz_sys::signal::is_ignored(libc::SIGHUP).unwrap();
+            yinz_sys::signal::ignore(libc::SIGHUP).unwrap();
+            IgnoreHup { already }
         }
     }
     impl Drop for IgnoreHup {
         fn drop(&mut self) {
-            unsafe { libc::signal(libc::SIGHUP, self.0) };
+            if !self.already {
+                let _ = yinz_sys::signal::reset(libc::SIGHUP);
+            }
         }
     }
 
@@ -991,7 +987,7 @@ fn a_detached_supervisor_does_not_spin_after_its_child_exits() {
     let (server_end, host_end) = UnixStream::pair().expect("socketpair failed");
     let (tid_tx, tid_rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
-        let _ = tid_tx.send(unsafe { libc::gettid() });
+        let _ = tid_tx.send(nix::unistd::gettid().as_raw());
         serve(
             host_end,
             ServeConfig {
@@ -1206,14 +1202,8 @@ fn the_requested_window_size_is_applied_to_the_new_pty() {
     };
     let (_child_pid, master) = host.spawn_with(sh("sleep 60"), None, Some(requested));
 
-    let mut actual: Winsize = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGWINSZ, &mut actual) };
-    assert_eq!(
-        rc,
-        0,
-        "TIOCGWINSZ on the handed-off master failed: {}",
-        std::io::Error::last_os_error()
-    );
+    let actual =
+        rustix::termios::tcgetwinsize(&master).expect("TIOCGWINSZ on the handed-off master failed");
     assert_eq!(
         (actual.ws_col, actual.ws_row),
         (requested.cols, requested.rows),
@@ -1739,7 +1729,7 @@ fn attach_for(
     let master = match &reply {
         HostToServerMsg::AttachAck { .. } => {
             let fd = recv_fd(&stream).expect("failed to receive the pty master");
-            Some(unsafe { std::fs::File::from_raw_fd(fd.into_raw_fd()) })
+            Some(std::fs::File::from(fd))
         },
         _ => None,
     };
@@ -2384,10 +2374,12 @@ fn a_login_session_is_told_its_own_pty() {
 fn a_local_pane_is_spawned_exactly_as_before() {
     // This supervisor is forked from the test process, so what is set here is
     // what a local pane would inherit in production.
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::set_var("SSH_CONNECTION", "10.0.0.1 4242 10.0.0.2 22") };
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::set_var("SSH_TTY", "/dev/pts/inherited") };
+    if reexec_with_inherited(&[
+        ("SSH_CONNECTION", "10.0.0.1 4242 10.0.0.2 22"),
+        ("SSH_TTY", "/dev/pts/inherited"),
+    ]) {
+        return;
+    }
     let (mut host, _host_id, _sock) = TestHost::start();
     let (_child_pid, mut master) = host.spawn(sh("echo conn=[$SSH_CONNECTION] tty=[$SSH_TTY]"));
 
@@ -2406,10 +2398,6 @@ fn a_local_pane_is_spawned_exactly_as_before() {
 
     host.send(&ServerToHostMsg::Terminate);
     host.join();
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::remove_var("SSH_CONNECTION") };
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::remove_var("SSH_TTY") };
 }
 
 /// A pane keeps this reference in its process environment while its per-session
@@ -2442,8 +2430,9 @@ fn a_local_pane_inherits_its_stable_supervisor_reference() {
 #[test]
 fn a_pane_does_not_inherit_an_outer_panes_broker_token() {
     let token = crate::pty_host::remote::broker::PANE_TOKEN_ENV;
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::set_var(token, "an-outer-panes-token") };
+    if reexec_with_inherited(&[(token, "an-outer-panes-token")]) {
+        return;
+    }
     let (mut host, _host_id, _sock) = TestHost::start();
     let (_child_pid, mut master) = host.spawn(sh(&format!("echo token=[${token}]")));
 
@@ -2455,15 +2444,14 @@ fn a_pane_does_not_inherit_an_outer_panes_broker_token() {
 
     host.send(&ServerToHostMsg::Terminate);
     host.join();
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::remove_var(token) };
 }
 
 #[test]
 fn panes_clear_inherited_inline_hooks_but_keep_launch_assignments() {
     let marker = "YINZ_CLAUDE_INLINE_HOOKS";
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::set_var(marker, "1") };
+    if reexec_with_inherited(&[(marker, "1")]) {
+        return;
+    }
     for login_session in [false, true] {
         for inline in [false, true] {
             let (mut host, _host_id, _sock) = TestHost::start();
@@ -2485,8 +2473,6 @@ fn panes_clear_inherited_inline_hooks_but_keep_launch_assignments() {
             host.join();
         }
     }
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::remove_var(marker) };
 }
 
 /// The other half of that: a real remote pane is *given* its token by the broker, which
@@ -2495,8 +2481,9 @@ fn panes_clear_inherited_inline_hooks_but_keep_launch_assignments() {
 #[test]
 fn a_spawn_that_names_a_broker_token_keeps_it() {
     let token = crate::pty_host::remote::broker::PANE_TOKEN_ENV;
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::set_var(token, "an-outer-panes-token") };
+    if reexec_with_inherited(&[(token, "an-outer-panes-token")]) {
+        return;
+    }
     let (mut host, _host_id, _sock) = TestHost::start();
     let (_child_pid, mut master) = host.spawn_with_env(
         sh(&format!("echo token=[${token}]")),
@@ -2515,8 +2502,6 @@ fn a_spawn_that_names_a_broker_token_keeps_it() {
 
     host.send(&ServerToHostMsg::Terminate);
     host.join();
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::remove_var(token) };
 }
 
 /// The frozen `SSH_*` of whichever ssh session started the broker are inherited
@@ -2524,19 +2509,17 @@ fn a_spawn_that_names_a_broker_token_keeps_it() {
 /// part in, so a remote login drops them rather than passing them on.
 #[test]
 fn a_login_session_scrubs_the_brokers_frozen_ssh_variables() {
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::set_var("SSH_CLIENT", "10.0.0.1 4242 22") };
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::set_var("SSH_AUTH_SOCK", "/tmp/agent-from-the-bootstrap") };
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::set_var("YINZ_SESSION_NAME", "a-session-on-the-asking-machine") };
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe {
-        std::env::set_var(
+    if reexec_with_inherited(&[
+        ("SSH_CLIENT", "10.0.0.1 4242 22"),
+        ("SSH_AUTH_SOCK", "/tmp/agent-from-the-bootstrap"),
+        ("YINZ_SESSION_NAME", "a-session-on-the-asking-machine"),
+        (
             crate::pty_host::PANE_REF_ENV_KEY,
             "an-outer-panes-reference",
-        )
-    };
+        ),
+    ]) {
+        return;
+    }
     let (mut host, _host_id, _sock) = TestHost::start();
     let (_child_pid, mut master) = host.spawn_with_env(
         sh("echo client=[$SSH_CLIENT] agent=[$SSH_AUTH_SOCK] \
@@ -2558,14 +2541,6 @@ fn a_login_session_scrubs_the_brokers_frozen_ssh_variables() {
 
     host.send(&ServerToHostMsg::Terminate);
     host.join();
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::remove_var("SSH_CLIENT") };
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::remove_var("SSH_AUTH_SOCK") };
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::remove_var("YINZ_SESSION_NAME") };
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::remove_var(crate::pty_host::PANE_REF_ENV_KEY) };
 }
 
 /// `^Z` in a command pane stops the pane's root process, and nothing inside the

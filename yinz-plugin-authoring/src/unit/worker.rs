@@ -1,4 +1,10 @@
 use super::*;
+#[cfg(target_os = "linux")]
+use rustix::process::{getpid, set_child_subreaper};
+use rustix::{
+    io::Errno,
+    process::{test_kill_process, waitpid, WaitOptions},
+};
 
 #[test]
 fn worker_generation_survives_installed_executable_replacement_and_cleans_up() {
@@ -120,21 +126,17 @@ fn worker_timeout_reaps_the_child_even_when_input_is_blocked() {
     )
     .unwrap_err();
     assert!(error.to_string().contains("deadline"), "{error:#}");
-    let pid: i32 = std::fs::read_to_string(pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let mut status = 0;
+    let pid = read_pid(&pid_file);
     assert_eq!(
-        unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
-        -1
+        waitpid(Some(pid), WaitOptions::NOHANG).unwrap_err(),
+        Errno::CHILD
     );
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ECHILD)
-    );
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert!(test_kill_process(pid).is_err());
+}
+
+fn read_pid(file: &Path) -> Pid {
+    let pid = std::fs::read_to_string(file).unwrap();
+    Pid::from_raw(pid.trim().parse().unwrap()).unwrap()
 }
 
 #[cfg(target_os = "linux")]
@@ -142,10 +144,7 @@ fn worker_timeout_reaps_the_child_even_when_input_is_blocked() {
 fn worker_timeout_kills_descendants_that_hold_its_pipes_open() {
     // Act as init for this test so we can inspect the orphan's exit status without
     // depending on the machine's init process to reap it promptly.
-    assert_eq!(
-        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
-        0
-    );
+    set_child_subreaper(Some(getpid())).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("descendant");
     let result = supervise(
@@ -155,20 +154,56 @@ fn worker_timeout_kills_descendants_that_hold_its_pipes_open() {
         &[],
         Duration::from_secs(2),
     );
-    let pid: i32 = std::fs::read_to_string(pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let mut status = 0;
-    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-    assert_eq!(
-        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0) },
-        0
-    );
+    let pid = read_pid(&pid_file);
+    let (reaped, status) = waitpid(Some(pid), WaitOptions::empty()).unwrap().unwrap();
+    assert_eq!(reaped, pid);
+    set_child_subreaper(None).unwrap();
     assert!(result.unwrap_err().to_string().contains("deadline"));
-    assert!(libc::WIFSIGNALED(status));
-    assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
+    assert_eq!(status.terminating_signal(), Some(libc::SIGKILL));
+}
+
+/// A reaped leader gives up the number of its group, and the group that gets it next would be
+/// killed in its place at the deadline.
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_leader_keeps_its_number_while_a_helper_outside_the_group_holds_a_pipe() {
+    use rustix::process::{kill_process, waitid, WaitId, WaitIdOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("pids");
+    let script = "setsid sleep 60 & echo $$ $! > \"$1.new\"; mv \"$1.new\" \"$1\"";
+    std::thread::scope(|scope| {
+        let result = scope.spawn(|| {
+            supervise(
+                Command::new("/bin/sh")
+                    .args(["-c", script, "worker"])
+                    .arg(&pids),
+                &[],
+                Duration::from_secs(2),
+            )
+        });
+        while !pids.exists() && !result.is_finished() {
+            std::thread::yield_now();
+        }
+        let pids = std::fs::read_to_string(&pids).unwrap();
+        let [leader, helper] = [0, 1].map(|index| {
+            let pid = pids.split_whitespace().nth(index).unwrap();
+            Pid::from_raw(pid.parse().unwrap()).unwrap()
+        });
+        // The supervisor looks every millisecond, and its deadline is two seconds away.
+        let exit = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+        waitid(WaitId::Pid(leader), exit).unwrap();
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            assert!(
+                waitid(WaitId::Pid(leader), exit).is_ok(),
+                "reaped too early"
+            );
+            std::thread::yield_now();
+        }
+        let error = result.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("deadline"), "{error:#}");
+        kill_process(helper, Signal::KILL).unwrap();
+    });
 }
 
 #[test]

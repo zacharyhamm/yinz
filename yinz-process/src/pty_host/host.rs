@@ -30,11 +30,12 @@
 //! same session, so it is not orphaned: `^Z` really stops it, `spawn_child_waiter`
 //! sees the stop because it waits with `WUNTRACED`, and `SIGCONT` wakes it again.
 //! See `acquire_controlling_tty`. A supervisor that cannot take the terminal
-//! falls back to `login_tty` and the pane behaves exactly as it did before.
+//! falls back to what `login_tty` does, in `terminal::attach`, and the pane
+//! behaves exactly as it did before.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -56,8 +57,10 @@ use nix::{
     sys::signal::{kill, Signal},
     unistd::Pid,
 };
+use rustix::process::{WaitId, WaitIdOptions};
 use yinz_runtime::errors::prelude::*;
 use yinz_runtime::shared::ensure_secure_dir;
+use yinz_sys::child::{ChildSetup, Step};
 use {yinz_runtime::consts::VERSION, yinz_types::input::command::RunCommand};
 
 use super::fdpass::send_fd;
@@ -183,8 +186,11 @@ impl Session {
             .context("cannot signal a pane group after releasing its leader")?;
         let pid = super::kernel_pid(self.child_pid);
         // ECHILD means ownership was lost; a numeric PID alone is no longer safe.
-        wait_child(pid, libc::WEXITED | libc::WNOWAIT | libc::WNOHANG)
-            .context("failed to verify ownership of the pane leader")?;
+        wait_child(
+            pid,
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
+        )
+        .context("failed to verify ownership of the pane leader")?;
         let group =
             super::process_group(pid).context("failed to select the pane's process group")?;
         match kill(group, Some(signal)) {
@@ -197,6 +203,10 @@ impl Session {
 }
 
 /// Entry point for `yinz --pty-host`. Never returns.
+#[expect(
+    unsafe_code,
+    reason = "only the process entry point can know that nothing owns the descriptors it closes"
+)]
 pub fn run_pty_host(label: String) -> ! {
     // First thing, before the logger opens anything: we inherit every one of the
     // server's descriptors that is not marked CLOEXEC, and `libc::openpty` marks
@@ -204,6 +214,8 @@ pub fn run_pty_host(label: String) -> ! {
     // life would stop that pane ever seeing EOF when its shell exits — a pane
     // that can never be closed. Verified empirically: without this a supervisor
     // starts life holding a dozen of the server's sockets.
+    // SAFETY: this is the process entry point. No other thread runs and nothing in this process
+    // has opened a descriptor yet, so no owner loses one. The control socket stays open.
     unsafe {
         close_fds::close_open_fds(protocol::CONTROL_FD + 1, &[]);
     }
@@ -233,17 +245,22 @@ pub fn run_pty_host(label: String) -> ! {
     }
     // SIGHUP would otherwise kill us when the controlling terminal of whatever
     // spawned the server goes away — the one signal we must outlive.
-    unsafe {
-        libc::signal(libc::SIGHUP, libc::SIG_IGN);
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        // Once we own the pane's pty, we are a background process for it as soon
-        // as the child takes the foreground. Without these, handing the terminal
-        // over — or any stray job-control signal aimed at our group — would stop
-        // the supervisor itself, and the pane would freeze with nobody reading
-        // its pty. The child resets all three before it execs.
-        libc::signal(libc::SIGTTOU, libc::SIG_IGN);
-        libc::signal(libc::SIGTTIN, libc::SIG_IGN);
-        libc::signal(libc::SIGTSTP, libc::SIG_IGN);
+    //
+    // Once we own the pane's pty, we are a background process for it as soon
+    // as the child takes the foreground. Without the last three, handing the
+    // terminal over — or any stray job-control signal aimed at our group — would
+    // stop the supervisor itself, and the pane would freeze with nobody reading
+    // its pty. A child with job control resets them before it execs.
+    for signal in [
+        libc::SIGHUP,
+        libc::SIGPIPE,
+        libc::SIGTTOU,
+        libc::SIGTTIN,
+        libc::SIGTSTP,
+    ] {
+        yinz_sys::signal::ignore(signal)
+            .with_context(|| format!("pty-host could not ignore signal {signal}"))
+            .non_fatal();
     }
 
     let control = match control_stream_from_fd() {
@@ -276,11 +293,17 @@ pub fn run_pty_host(label: String) -> ! {
 ///
 /// Validated rather than assumed, so a human typing `yinz --pty-host` gets a
 /// diagnostic instead of a process blocked forever on a read from their tty.
+#[expect(
+    unsafe_code,
+    reason = "a descriptor inherited across exec arrives as a bare number"
+)]
 fn control_stream_from_fd() -> Result<UnixStream> {
     use nix::sys::socket::{getsockopt, sockopt};
     use std::os::fd::FromRawFd;
 
     let fd = protocol::CONTROL_FD;
+    // SAFETY: this only names the descriptor for one getsockopt, which reports EBADF if it is
+    // not open. The number is not -1, and no other thread runs that could close it meanwhile.
     let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
     let sock_type = getsockopt(&borrowed, sockopt::SockType).map_err(|e| {
         anyhow!(
@@ -293,7 +316,8 @@ fn control_stream_from_fd() -> Result<UnixStream> {
             "--pty-host is an internal flag: fd {fd} is not a stream socket"
         ));
     }
-    // SAFETY: validated above as a stream socket, and it was placed here for us.
+    // SAFETY: the check above proved that it is an open stream socket. The server placed it here
+    // for us before exec, and `run_pty_host` calls this once, so nothing else owns it.
     Ok(unsafe { UnixStream::from_raw_fd(fd) })
 }
 
@@ -474,12 +498,8 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
                 },
             )
             .context("failed to report the spawned child")?;
-            let master_fd = ctx
-                .session
-                .as_ref()
-                .map(|s| s.master.as_raw_fd())
-                .expect("session was just installed");
-            send_fd(&control, master_fd).context("failed to hand off the pty master")?;
+            let session = ctx.session.as_ref().expect("session was just installed");
+            send_fd(&control, &session.master).context("failed to hand off the pty master")?;
         },
         Err(e) => {
             let kind = classify_spawn_failure(&e);
@@ -1116,23 +1136,16 @@ fn drain_master(ctx: &mut HostContext) {
     let Some(session) = ctx.session.as_ref() else {
         return;
     };
-    let fd = session.master.as_raw_fd();
     let mut buf = [0u8; 16 * 1024];
     // Whether the pty is finished for good, as opposed to merely empty right now.
     let exhausted = loop {
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if n > 0 {
-            ctx.ring.push(&buf[..n as usize]);
-            continue;
-        }
-        if n == 0 {
+        match nix::unistd::read(&session.master, &mut buf) {
             // Every slave is closed; nothing more will ever arrive.
-            break true;
-        }
-        match std::io::Error::last_os_error().raw_os_error() {
-            Some(libc::EINTR) => continue,
+            Ok(0) => break true,
+            Ok(n) => ctx.ring.push(&buf[..n]),
+            Err(Errno::EINTR) => continue,
             // Just empty for now — the child may well write again.
-            Some(libc::EAGAIN) => break false,
+            Err(Errno::EAGAIN) => break false,
             // EIO is how Linux reports the last slave closing.
             _ => break true,
         }
@@ -1370,7 +1383,6 @@ fn attach(
             "this supervisor never spawned a child, so it has no pty to hand over".to_owned(),
         );
     };
-    let master_fd = session.master.as_raw_fd();
     let child_pid = session.child_pid;
     let child_exited = session.exit_status;
 
@@ -1427,7 +1439,7 @@ fn attach(
         );
         return CliOutcome::Done;
     }
-    if let Err(e) = send_fd(&stream, master_fd) {
+    if let Err(e) = send_fd(&stream, &session.master) {
         log::warn!(
             "pty-host {} could not hand the pty master over: {e:#}",
             ctx.host_id
@@ -1675,7 +1687,6 @@ fn start_session(
         super::terminal::open(winsize.as_ref(), termios.as_ref()).with_context(err_context)?;
     let master = pty.master;
     let slave = pty.slave;
-    let slave_raw = slave.as_raw_fd();
     let mut command = crate::command::prepare_command(cmd).with_context(err_context)?;
     if let Some(arg0) = arg0 {
         // The whole of what makes a shell a *login* shell. Local panes pass
@@ -1731,26 +1742,18 @@ fn start_session(
         .stderr(Stdio::null());
     // Take the pane's pty as *our* controlling terminal, so the child can have a
     // process group instead of a whole session — see `acquire_controlling_tty`.
-    let job_control = job_control && acquire_controlling_tty(slave_raw);
+    let job_control = job_control && acquire_controlling_tty(&slave);
 
-    unsafe {
-        command.pre_exec(move || -> std::io::Result<()> {
-            // `run_pty_host` ignores these so the supervisor outlives the
-            // terminal that spawned the server, and an ignored disposition
-            // survives exec. Undo it or the pane's command starts with SIGHUP
-            // ignored — and by POSIX so does everything its shell then runs.
-            // That is both a divergence from the in-server pty path and a
-            // correctness problem: closing a pane sends SIGHUP, so the pane
-            // would only die via the TERMINATE_GRACE SIGKILL and its
-            // descendants would be orphaned rather than hung up.
-            for signal in [libc::SIGHUP, libc::SIGPIPE] {
-                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            super::terminal::prepare_child(slave_raw, job_control)
-        });
-    }
+    // `run_pty_host` ignores these so the supervisor outlives the terminal that
+    // spawned the server, and an ignored disposition survives exec. Undo it or the
+    // pane's command starts with SIGHUP ignored — and by POSIX so does everything
+    // its shell then runs. That is both a divergence from the in-server pty path and
+    // a correctness problem: closing a pane sends SIGHUP, so the pane would only die
+    // via the TERMINATE_GRACE SIGKILL and its descendants would be orphaned rather
+    // than hung up.
+    command.child_setup([Step::ResetSignals(vec![libc::SIGHUP, libc::SIGPIPE])]);
+    super::terminal::attach(&mut command, &slave, job_control)
+        .context("failed to prepare the pane terminal for its command")?;
 
     let child_wake = wake_tx
         .try_clone()
@@ -1758,17 +1761,12 @@ fn start_session(
     let child = command
         .spawn()
         .with_context(|| format!("failed to spawn '{}'", cmd.command.to_string_lossy()))?;
+    // It holds another copy of the slave, which would suppress the pane's EOF.
+    drop(command);
+    // The child has exec'd by now, so with job control it has taken the terminal. Do not
+    // give it the terminal again: a shell may have passed it on to a job already, which
+    // would then stop as a background job.
     let child_pid = ProcessId::new(child.id());
-    if job_control {
-        // Both sides do this, because either one alone is a race: the child may
-        // not have run yet when we return, and it may already have exec'd and
-        // read from the tty before we get here. Both are idempotent.
-        let kernel_pid = super::kernel_pid(child_pid).as_raw();
-        unsafe {
-            libc::setpgid(kernel_pid, kernel_pid);
-            libc::tcsetpgrp(slave_raw, kernel_pid);
-        }
-    }
 
     let (reap_child, child_reaped) = spawn_child_waiter(child, event_tx.clone(), child_wake);
 
@@ -1800,23 +1798,22 @@ fn start_session(
 ///
 /// Returns false if we could not take the terminal — a second `Spawn` on the same
 /// supervisor, or `serve()` driven in-process by a test, where this process is
-/// somebody else's session member. The caller then falls back to `login_tty` and
-/// the pane behaves exactly as it did before.
-fn acquire_controlling_tty(slave_raw: RawFd) -> bool {
+/// somebody else's session member. The child then gets a session of its own, as
+/// from `login_tty`, and the pane behaves exactly as it did before.
+fn acquire_controlling_tty(slave: &OwnedFd) -> bool {
     // Only a session leader may take a controlling terminal, and asking when we
     // are not one is not merely futile: `serve()` is driven in-process by tests,
     // and a process that happened to qualify would hand its whole session's
     // terminal over to a test pane.
-    let is_session_leader = unsafe { libc::getsid(0) } == unsafe { libc::getpid() };
+    let is_session_leader = nix::unistd::getsid(None) == Ok(nix::unistd::getpid());
     if !is_session_leader {
         log::info!("pty-host is not a session leader; the pane will not have job control");
         return false;
     }
-    if unsafe { libc::ioctl(slave_raw, libc::TIOCSCTTY as _, 0) } != 0 {
+    if let Err(error) = rustix::process::ioctl_tiocsctty(slave) {
         log::info!(
-            "pty-host could not take the pane's pty as its controlling terminal ({}); \
-             the pane will not have job control",
-            std::io::Error::last_os_error()
+            "pty-host could not take the pane's pty as its controlling terminal ({error}); \
+             the pane will not have job control"
         );
         return false;
     }
@@ -1867,27 +1864,37 @@ fn spawn_child_waiter(
     let mut wake_tx = wake_tx;
     std::thread::spawn(move || {
         let pid = Pid::from_raw(child.id() as i32);
-        let flags = libc::WEXITED | libc::WSTOPPED | libc::WCONTINUED | libc::WNOWAIT;
+        let flags = WaitIdOptions::EXITED
+            | WaitIdOptions::STOPPED
+            | WaitIdOptions::CONTINUED
+            | WaitIdOptions::NOWAIT;
         let mut stopped = false;
         loop {
             let flags = if stopped {
-                flags | libc::WNOHANG
+                flags | WaitIdOptions::NOHANG
             } else {
                 flags
             };
             let observed = wait_child(pid, flags).and_then(|event| match event {
                 Some(HostEvent::ChildStopped(_) | HostEvent::ChildContinued) => {
                     // Consume job-control events, but never an exit that races with them.
-                    wait_child(pid, libc::WSTOPPED | libc::WCONTINUED | libc::WNOHANG).or_else(
-                        |error| {
-                            if error == Errno::ECHILD {
-                                // An exited child is ineligible for a job-control-only wait.
-                                wait_child(pid, libc::WEXITED | libc::WNOWAIT | libc::WNOHANG)
-                            } else {
-                                Err(error)
-                            }
-                        },
+                    wait_child(
+                        pid,
+                        WaitIdOptions::STOPPED | WaitIdOptions::CONTINUED | WaitIdOptions::NOHANG,
                     )
+                    .or_else(|error| {
+                        if error == Errno::ECHILD {
+                            // An exited child is ineligible for a job-control-only wait.
+                            wait_child(
+                                pid,
+                                WaitIdOptions::EXITED
+                                    | WaitIdOptions::NOWAIT
+                                    | WaitIdOptions::NOHANG,
+                            )
+                        } else {
+                            Err(error)
+                        }
+                    })
                 },
                 other => Ok(other),
             });
@@ -1929,28 +1936,25 @@ fn spawn_child_waiter(
     (reap_tx, reaped_rx)
 }
 
-// nix does not expose waitid on macOS; libc supports the same WNOWAIT contract there.
-fn wait_child(pid: Pid, flags: i32) -> nix::Result<Option<HostEvent>> {
-    // Zeroing also handles kernels that leave siginfo untouched for WNOHANG.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    Errno::result(unsafe {
-        libc::waitid(libc::P_PID, pid.as_raw() as libc::id_t, &mut info, flags)
-    })?;
-    decode_child_event(&info)
-}
-
-fn decode_child_event(info: &libc::siginfo_t) -> nix::Result<Option<HostEvent>> {
-    // XNU can report CLD_CONTINUED with a zero PID.
-    if info.si_signo == 0 {
+// nix does not expose waitid on macOS. rustix has it on both platforms.
+fn wait_child(pid: Pid, options: WaitIdOptions) -> nix::Result<Option<HostEvent>> {
+    let id = rustix::process::Pid::from_raw(pid.as_raw()).ok_or(Errno::EINVAL)?;
+    let status = rustix::process::waitid(WaitId::Pid(id), options)
+        .map_err(|error| Errno::from_raw(error.raw_os_error()))?;
+    let Some(status) = status else {
         return Ok(None);
-    }
-    let status = unsafe { info.si_status() };
-    match info.si_code {
-        libc::CLD_EXITED => Ok(Some(HostEvent::ChildExited(Some(status)))),
-        libc::CLD_KILLED | libc::CLD_DUMPED => Ok(Some(HostEvent::ChildExited(None))),
-        libc::CLD_STOPPED | libc::CLD_TRAPPED => Ok(Some(HostEvent::ChildStopped(status))),
-        libc::CLD_CONTINUED => Ok(Some(HostEvent::ChildContinued)),
-        _ => Err(Errno::EINVAL),
+    };
+    // A continue carries no status, and XNU can report one with a zero PID.
+    if status.continued() {
+        Ok(Some(HostEvent::ChildContinued))
+    } else if let Some(code) = status.exit_status() {
+        Ok(Some(HostEvent::ChildExited(Some(code))))
+    } else if status.terminating_signal().is_some() {
+        Ok(Some(HostEvent::ChildExited(None)))
+    } else if let Some(signal) = status.stopping_signal().or(status.trapping_signal()) {
+        Ok(Some(HostEvent::ChildStopped(signal)))
+    } else {
+        Err(Errno::EINVAL)
     }
 }
 

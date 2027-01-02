@@ -6,13 +6,14 @@ use std::{
     collections::HashSet,
     fs::OpenOptions,
     io::{BufRead, BufReader, Read, Write},
-    os::unix::{fs::MetadataExt, process::CommandExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use yinz_runtime::errors::prelude::*;
+use yinz_sys::child::{ChildSetup, Step};
 use yinz_types::agent::hook_model::{AgentHook, HookField};
 
 pub mod agy;
@@ -535,17 +536,8 @@ fn spawn_observer(observation: &Observation) -> Result<Child> {
         .arg(OBSERVER_FLAG)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // SAFETY: setsid and descriptor closure use only async-signal-safe operations.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            close_fds::close_open_fds(3, &[]);
-            Ok(())
-        });
-    }
+        .stderr(Stdio::null())
+        .child_setup([Step::NewSession, Step::CloseOnExecFrom(3)]);
     let child = command
         .spawn()
         .with_context(|| format!("start {kind} turn observer"))?;

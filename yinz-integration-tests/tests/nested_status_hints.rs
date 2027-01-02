@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 use yinz_integration_tests::nested::NestedHarness;
 use yinz_ipc::nested_session::NestedSessionMessage;

@@ -202,12 +202,10 @@ fn background_commands_use_current_session_and_preserve_explicit_overrides() {
 #[test]
 fn real_command_streams_before_exit_with_generation_and_drains_beyond_cap() {
     use std::io::Write;
-    use std::os::unix::ffi::OsStrExt;
     use yinz_runtime::channels::{unbounded, SenderWithContext};
     let directory = tempfile::tempdir().unwrap();
     let fifo = directory.path().join("release");
-    let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
     let mut release = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

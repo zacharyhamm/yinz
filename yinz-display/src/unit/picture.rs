@@ -11,6 +11,7 @@ fn filled(width: usize, height: usize, pixel: u32) -> Picture {
     }
 }
 
+#[expect(unsafe_code, reason = "the function under test takes a raw pool")]
 fn copy(
     bytes: &[u8],
     (offset, width, height, stride): (i32, i32, i32, i32),

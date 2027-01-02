@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 tempfile = { workspace = true }
 libc = { workspace = true }
+close_fds = "0.3.2"
+yinz-sys = { workspace = true }
 signal-hook = { workspace = true }
 nix = { workspace = true, features = ["fs", "poll", "process", "resource", "signal", "socket", "user"] }
 yinz-key-codec = { workspace = true }
@@ -29,6 +31,8 @@ serde_json = { workspace = true }
 uuid = { workspace = true }
 unicode-width = { workspace = true }
 interprocess = { workspace = true }
+# Only to view vertices as bytes for OpenGL. Already locked through the image decoders.
+bytemuck = { version = "1", default-features = false }
 glow = { version = "0.17", default-features = false }
 glutin = { version = "0.32", default-features = false, features = ["egl", "x11", "wayland", "libloading"] }
 glutin-winit = { version = "0.5", default-features = false, features = ["egl", "x11", "wayland"] }
@@ -62,6 +66,7 @@ wayland-protocols = { version = "0.32", default-features = false, features = ["c
 x11-dl = "2.21"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
 objc2 = { version = "0.6" }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSRange", "NSString"] }

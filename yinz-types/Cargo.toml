@@ -18,6 +18,7 @@ yinz-agent-types = { workspace = true }
 yinz-layout-types = { workspace = true }
 yinz-plugin-types = { workspace = true }
 hegeltest = { version = "0.29.3", optional = true }
+bytemuck = { version = "1", default-features = false, features = ["derive"] }
 unicode-segmentation = "1.12"
 sha2 = { workspace = true }
 serde = { workspace = true }

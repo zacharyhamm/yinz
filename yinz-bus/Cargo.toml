@@ -46,4 +46,5 @@ tokio = { workspace = true, features = ["test-util"] }
 yinz-test-support = { path = "../yinz-test-support" }
 
 [target.'cfg(unix)'.dev-dependencies]
-libc = { workspace = true }
+nix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["net"] }

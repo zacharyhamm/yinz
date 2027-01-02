@@ -57,10 +57,11 @@ use crate::supervisor::{
     NativeExit, PipeStream, ProcessStatus, ProcessSupervisor, Retirement, RetirementOutcome,
     SetupError, WaitFailure, WaitStage,
 };
+use nix::poll::{PollFd, PollFlags, PollTimeout};
 use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -854,25 +855,40 @@ impl FrameExchange {
     fn poll(
         &self,
         fds: &mut [libc::pollfd],
-        _streams: &[PipeStream],
+        streams: &[PipeStream],
         timeout: i32,
         _deadline: Instant,
     ) -> io::Result<usize> {
         #[cfg(test)]
         if let Some(result) = self
-            .event(Event::Poll(_streams, fds, timeout, _deadline))
-            .poll(fds, _streams)
+            .event(Event::Poll(streams, fds, timeout, _deadline))
+            .poll(fds, streams)
         {
             return result;
         }
-        // All included pipe ends remain owned for the entire call. An
-        // empty set uses the same bounded tick to observe child exit.
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
-        if n < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
+        // An empty set uses the same bounded tick to observe child exit. As in poll(2), an
+        // entry with a negative descriptor is not watched: waiting for a reply must not end
+        // because the guest's stdin is writable, which it almost always is.
+        let mut ready = Vec::with_capacity(fds.len());
+        let mut results = Vec::with_capacity(fds.len());
+        for (fd, stream) in fds.iter_mut().zip(streams) {
+            fd.revents = 0;
+            let pipe = match stream {
+                PipeStream::Stdin => self.input.as_ref().map(AsFd::as_fd),
+                PipeStream::Stdout => self.output.as_ref().map(AsFd::as_fd),
+                PipeStream::Stderr => self.stderr.as_ref().map(AsFd::as_fd),
+            };
+            if let Some(pipe) = pipe.filter(|_| fd.fd >= 0) {
+                ready.push(PollFd::new(pipe, PollFlags::from_bits_retain(fd.events)));
+                results.push(&mut fd.revents);
+            }
         }
+        let timeout = PollTimeout::try_from(timeout).map_err(io::Error::other)?;
+        let n = nix::poll::poll(&mut ready, timeout)?;
+        for (revents, ready) in results.into_iter().zip(&ready) {
+            *revents = ready.revents().map_or(0, |events| events.bits());
+        }
+        Ok(n as usize)
     }
 }
 

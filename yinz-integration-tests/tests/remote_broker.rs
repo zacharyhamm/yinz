@@ -1,5 +1,6 @@
 //! What becomes of the panes on a remote machine when its broker dies, with the shipped binary.
 
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 
 use std::os::unix::net::UnixStream;

@@ -1,6 +1,6 @@
 //! Client/server messages, wire encoding, and socket transport.
-
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![forbid(unsafe_code)]
 
 pub use yinz_runtime::consts::MAX_IPC_FRAME_LEN;
 

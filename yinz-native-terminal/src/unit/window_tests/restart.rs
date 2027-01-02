@@ -355,7 +355,7 @@ fn reconnect_peer() -> (AttachedSender, IpcReceiverWithContext<ClientToServerMsg
     let sender = IpcSenderWithContext::new(UdsStream::from(local).into());
     let peer = IpcReceiverWithContext::new(UdsStream::from(remote).into());
     peer.set_recv_timeout(Some(Duration::from_secs(5))).unwrap();
-    (AttachedSender(Arc::new(Mutex::new(sender))), peer)
+    (AttachedSender::new(Arc::new(Mutex::new(sender))), peer)
 }
 
 fn refuse_exec(

@@ -4,11 +4,14 @@ pub fn open(opener: &str, uri: &str) -> Option<Result<(), String>> {
     (opener == SHELL_EXECUTE).then(|| shell_execute(uri))
 }
 
+#[expect(unsafe_code, reason = "windows-sys has only raw bindings")]
 fn shell_execute(uri: &str) -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let args = shell_execute_args(uri)?;
+    // SAFETY: `args` owns both NUL-terminated UTF-16 strings until the call returns. The window,
+    // the parameters and the directory may all be null.
     let instance = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),

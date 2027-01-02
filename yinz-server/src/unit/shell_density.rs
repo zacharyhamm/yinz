@@ -1,7 +1,7 @@
 //! A compact shell's size as the kernel holds it, through a real server, pty and process.
 use super::*;
 use crate::native_update_tests::{Endpoints, Peer};
-use std::{fs, os::fd::AsRawFd, time::Instant};
+use std::{fs, time::Instant};
 use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, PixelDimensions};
 use yinz_test_support::Watched;
 use yinz_types::{
@@ -139,17 +139,7 @@ fn shell_density_reaches_the_kernel_window_size_and_is_restored() {
     let tty = started.trim();
     let tty = fs::File::open(tty).unwrap();
     let window = || {
-        let mut size = libc::winsize {
-            ws_row: 0,
-            ws_col: 0,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: the descriptor is an open terminal and the ioctl writes one winsize.
-        assert_eq!(
-            unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCGWINSZ, &mut size) },
-            0
-        );
+        let size = rustix::termios::tcgetwinsize(&tty).unwrap();
         (size.ws_col, size.ws_row, size.ws_xpixel, size.ws_ypixel)
     };
     let in_cells =

@@ -14,8 +14,12 @@ yinz-tile = { path = "../yinz-tile", optional = true, default-features = false }
 yinz-tile-markdown = { path = "../yinz-tile-markdown", optional = true, default-features = false }
 yinz-types = { path = "../yinz-types", default-features = false }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { workspace = true, features = ["event", "stdio"] }
+yinz-sys = { workspace = true }
+
 [features]
-test-support = []
+test-support = ["rustix/time"]
 ui = ["dep:yinz-tile"]
 markdown = ["ui", "dep:yinz-tile-markdown"]
 

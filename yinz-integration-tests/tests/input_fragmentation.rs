@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 
 //! Keys that look like the start of a terminal reply (`ESC [`, `ESC ]`) must

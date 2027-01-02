@@ -22,6 +22,8 @@
 //! Run with `cargo x bench`. See AGENTS.md for the baseline-comparison workflow and
 //! `docs/render-profiling.md` for the single-pane graphics workload and live profiling.
 
+#![forbid(unsafe_code)]
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hint::black_box;

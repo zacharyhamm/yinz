@@ -297,8 +297,10 @@ impl Listener {
     pub(super) fn accept(&self) -> nix::Result<Link> {
         let flags = SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC;
         let link = accept4(self.0.as_raw_fd(), flags)?;
+        #[expect(unsafe_code, reason = "nix returns the new descriptor as a number")]
         // SAFETY: accept4 returned this new descriptor, which nothing else owns.
-        Ok(Link(unsafe { OwnedFd::from_raw_fd(link) }))
+        let link = unsafe { OwnedFd::from_raw_fd(link) };
+        Ok(Link(link))
     }
 
     /// The connection that asks for the app, and what it asks. A window first connects to every

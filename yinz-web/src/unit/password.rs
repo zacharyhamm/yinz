@@ -146,10 +146,11 @@ fn nonregular_does_not_block_and_failed_publish_keeps_old_verifier() {
     assert!(revoke_sessions(dir).is_err());
     assert_eq!(read_state(dir), PasswordState::Ready(v));
     std::fs::remove_file(dir.join("web/password")).unwrap();
-    let path =
-        std::ffi::CString::new(dir.join("web/password").as_os_str().as_encoded_bytes()).unwrap();
-    // SAFETY: path is NUL terminated and points into the owned temporary directory.
-    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    nix::unistd::mkfifo(
+        &dir.join("web/password"),
+        nix::sys::stat::Mode::from_bits_truncate(0o600),
+    )
+    .unwrap();
     assert!(matches!(read_state(dir), PasswordState::Invalid(_)));
 }
 

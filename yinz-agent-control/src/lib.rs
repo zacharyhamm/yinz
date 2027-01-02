@@ -1,4 +1,7 @@
 //! The agent host contract and provider observations shared with the screen thread.
+
+#![forbid(unsafe_code)]
+
 pub mod close_completed;
 pub mod controller;
 pub mod handoff;

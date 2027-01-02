@@ -1895,30 +1895,22 @@ fn queued_prompt_idle_freshness_uses_transcript_time_before_recovery() {
 
 // Observe termination without consuming the exit status: the task observer must reap it.
 fn exited_observer_child(child: &Child) {
-    let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
-    // SAFETY: status points to writable siginfo storage and the PID belongs to our child.
-    assert_eq!(
-        unsafe {
-            libc::waitid(
-                libc::P_PID,
-                child.id(),
-                status.as_mut_ptr(),
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        },
-        0
-    );
+    use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+    waitid(
+        WaitId::Pid(Pid::from_child(child)),
+        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+    )
+    .unwrap();
 }
 
 fn assert_observer_child_reaped(pid: u32) {
-    // SAFETY: no status output is requested; this only checks our child's waitability.
+    use nix::sys::wait::{waitpid, WaitPidFlag};
     assert_eq!(
-        unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) },
-        -1
-    );
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ECHILD)
+        waitpid(
+            nix::unistd::Pid::from_raw(pid as i32),
+            Some(WaitPidFlag::WNOHANG)
+        ),
+        Err(nix::errno::Errno::ECHILD)
     );
 }
 
@@ -2025,18 +2017,16 @@ fn recovery_observer_leaves_live_children_running_on_shutdown_and_failure() {
         // A completion observer may be watching background work for hours; the
         // recovery observer's exit must not cut off its final report.
         for pid in pids {
-            let pid = pid as libc::pid_t;
-            // SAFETY: pid is this test's unreaped child; no status output is requested.
+            use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+            let child = nix::unistd::Pid::from_raw(pid as i32);
             assert_eq!(
-                unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
-                0,
+                waitpid(child, Some(WaitPidFlag::WNOHANG)),
+                Ok(WaitStatus::StillAlive),
                 "completion observer {pid} survives the recovery observer"
             );
-            // SAFETY: pid is this test's live, unreaped child.
-            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-            // SAFETY: pid is this test's child; no status output is requested.
-            assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
-            assert_observer_child_reaped(pid as u32);
+            nix::sys::signal::kill(child, nix::sys::signal::Signal::SIGKILL).unwrap();
+            waitpid(child, None).unwrap();
+            assert_observer_child_reaped(pid);
         }
     }
 }
@@ -2704,6 +2694,7 @@ fn restored_claude_observer_discovers_only_the_adopted_process_tree() {
 
 #[test]
 fn restored_claude_observer_recognizes_argv_zero() {
+    use std::os::unix::process::CommandExt;
     let directory = tempfile::tempdir().unwrap();
     let executable = directory.path().join("different-name");
     yinz_test_support::copy_executable(std::path::Path::new("/bin/sleep"), &executable);

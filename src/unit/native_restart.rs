@@ -409,6 +409,10 @@ pub(super) enum Stage<'a> {
     /// is prepared: the coordinator transfers the artifact to the window's own installation and
     /// prepares and publishes both, so the window execs the real `yinz` (#259). Only a desktop
     /// surface can run that successor.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only the Linux desktop tests start one")
+    )]
     Source,
 }
 

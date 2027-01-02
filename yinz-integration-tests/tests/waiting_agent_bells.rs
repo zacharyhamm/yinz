@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 
 use yinz_integration_tests::{LayoutInfo, TestRunner, TERMINAL_SIZE};

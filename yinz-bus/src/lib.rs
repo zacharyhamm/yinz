@@ -6,6 +6,7 @@
 //! the OS boundary's contract ([`os_input_output::ServerOsApi`], which
 //! `yinz-server-os` implements). Nothing here names a tab, a pane, a screen, or the plugin
 //! runtime.
+#![forbid(unsafe_code)]
 
 #[cfg(test)]
 #[path = "./unit/delivery_tests.rs"]

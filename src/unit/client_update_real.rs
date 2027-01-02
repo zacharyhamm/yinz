@@ -3,7 +3,7 @@ use crate::update::transaction::Transaction;
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    os::unix::{fs::MetadataExt, process::CommandExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -11,6 +11,7 @@ use std::{
 use yinz_ipc::ipc::{
     ClientToServerMsg, IpcReceiverWithContext, IpcRecv, IpcSenderWithContext, ServerToClientMsg,
 };
+use yinz_sys::child::{ChildSetup, Step};
 use yinz_test_support::{deadlines, Watched};
 use yinz_types::{
     data::{ClientId, PaneInfo, SessionConnection},
@@ -393,14 +394,7 @@ impl Attached {
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave.try_clone().unwrap());
-        // SAFETY: setsid is async-signal-safe and touches no allocation or shared state.
-        unsafe {
-            command.pre_exec(|| {
-                nix::unistd::setsid()
-                    .map(|_| ())
-                    .map_err(std::io::Error::from)
-            });
-        }
+        command.child_setup([Step::NewSession]);
         let child = command.spawn().unwrap();
         Self {
             child,
@@ -1381,6 +1375,7 @@ fn failed_client_exec_reconnects_the_old_process_without_a_false_ready_ack() {
     ]))
     .unwrap();
     let pane = panes.iter().find(|pane| pane.title == "second").unwrap().id;
+    #[cfg(target_os = "linux")]
     let old_inode = fs::metadata(&fixture.binary).unwrap().ino();
     fixture.prepare(&operation);
     peer.participant(

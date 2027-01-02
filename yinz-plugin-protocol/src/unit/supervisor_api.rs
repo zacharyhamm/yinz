@@ -1,5 +1,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "lifetime.rs"]
+mod lifetime;
+
 use std::io;
 use std::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use yinz_plugin_protocol::supervisor::{
@@ -109,24 +112,9 @@ fn public_ordered_exchange_round_trips() {
 }
 
 fn round_trip(spawn: fn(Command, FrameCodec) -> Result<FrameExchange, SetupError>) {
-    use std::os::unix::process::CommandExt;
     use std::time::{Duration, Instant};
     let mut command = Command::new("/bin/cat");
-    // Only async-signal-safe operations between fork and exec.
-    unsafe {
-        command.pre_exec(|| {
-            let mut set = std::mem::zeroed();
-            if libc::signal(libc::SIGALRM, libc::SIG_DFL) == libc::SIG_ERR
-                || libc::sigemptyset(&mut set) != 0
-                || libc::sigaddset(&mut set, libc::SIGALRM) != 0
-                || libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            libc::alarm(45);
-            Ok(())
-        });
-    }
+    lifetime::end_after(&mut command, 45);
     let mut peer = spawn(command, FrameCodec::new(16)).unwrap();
     let token = Interrupt::default();
     let deadline = Instant::now() + Duration::from_secs(10);

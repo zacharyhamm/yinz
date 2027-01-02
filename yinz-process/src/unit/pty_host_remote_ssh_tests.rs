@@ -16,7 +16,6 @@ async fn lossless_reconnect_repaints_at_the_unchanged_size() {
     use crate::pty_host::remote::{broker, RemoteReader};
     use crate::pty_host::terminal;
     use crate::AsyncReader;
-    use std::os::fd::AsRawFd;
     use yinz_types::internal_ids::ProcessId;
 
     // Replace only the SSH forward. Both connections use the real broker and PTY.
@@ -42,7 +41,6 @@ async fn lossless_reconnect_repaints_at_the_unchanged_size() {
         None,
     )
     .unwrap();
-    let slave = pty.slave.as_raw_fd();
     let mut command = tokio::process::Command::new("python3");
     command.kill_on_drop(true).args([
         "-c",
@@ -62,9 +60,9 @@ while True:
     select.select([0], [], [], 0.016)
 "#,
     ]);
-    // SAFETY: the slave stays open through spawn and the child claims its own terminal.
-    unsafe { command.pre_exec(move || terminal::prepare_child(slave, false)) };
+    terminal::attach(command.as_std_mut(), &pty.slave, false).unwrap();
     let mut child = command.spawn().unwrap();
+    drop(command);
     drop(pty.slave);
     let (control, _supervisor) = UnixStream::pair().unwrap();
     let session = Arc::new(PaneSession::new(

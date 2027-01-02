@@ -1,4 +1,5 @@
 //! Command line arguments, action conversion, setup, and presentation.
+#![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
     deny(

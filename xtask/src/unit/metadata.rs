@@ -350,25 +350,26 @@ fn resolved_yinz_plugin_protocol_graph_is_engine_free() {
         .find(|package| package["name"] == root)
         .unwrap();
     let declared = protocol["dependencies"].as_array().unwrap();
-    let libc: Vec<_> = declared
+    // The system-call crates stay out of a plugin: only these opt-in features link them.
+    const SYSTEM: [&str; 3] = ["libc", "nix", "rustix"];
+    let system: Vec<_> = declared
         .iter()
-        .filter(|dep| dep["name"] == "libc")
+        .filter(|dep| SYSTEM.iter().any(|name| dep["name"] == *name) && dep["kind"].is_null())
         .collect();
-    let [libc] = libc.as_slice() else {
-        panic!("expected exactly one declared libc dependency, got {libc:?}");
-    };
-    assert_eq!(libc["kind"], Value::Null);
-    assert_eq!(libc["optional"], true);
-    assert_eq!(libc["rename"], Value::Null);
-    assert_eq!(
-        libc["target"],
-        "cfg(any(target_os = \"linux\", target_os = \"macos\"))"
-    );
+    assert_eq!(system.len(), SYSTEM.len(), "{system:?}");
+    for dep in system {
+        assert_eq!(dep["optional"], true, "{dep}");
+        assert_eq!(dep["rename"], Value::Null, "{dep}");
+        assert_eq!(
+            dep["target"],
+            "cfg(any(target_os = \"linux\", target_os = \"macos\"))"
+        );
+    }
     assert_eq!(
         protocol["features"],
         json!({
-            "process-supervisor": ["dep:libc"],
-            "test-support": ["dep:libc"],
+            "process-supervisor": ["dep:libc", "dep:nix", "dep:rustix"],
+            "test-support": ["dep:nix"],
             "schema": ["dep:schemars", "yinz-types/schema"],
         })
     );
@@ -443,16 +444,20 @@ fn resolved_yinz_plugin_protocol_graph_is_engine_free() {
             expected_features,
             "{mode}"
         );
-        let libc_enabled = expected_features
-            .split(',')
-            .any(|f| matches!(f, "process-supervisor" | "test-support"));
-        assert_eq!(
-            lines
-                .filter(|line| line.split_whitespace().next() == Some("libc"))
-                .count(),
-            usize::from(libc_enabled && cfg!(any(target_os = "linux", target_os = "macos"))),
-            "{mode}"
-        );
+        let linked: Vec<_> = lines
+            .filter_map(|line| line.split_whitespace().next())
+            .filter(|name| SYSTEM.contains(name))
+            .collect();
+        let expected: &[&str] = if cfg!(not(any(target_os = "linux", target_os = "macos"))) {
+            &[]
+        } else if expected_features.contains("process-supervisor") {
+            &SYSTEM
+        } else if expected_features.contains("test-support") {
+            &["nix"]
+        } else {
+            &[]
+        };
+        assert_eq!(linked, expected, "{mode}");
     }
 }
 
@@ -733,11 +738,17 @@ fn runner_transport_target_boundary() {
                 root.split_once('\t').map_or("", |(_, f)| f),
                 feature.unwrap_or_default()
             );
-            assert_eq!(
-                rows.iter().filter(|row| row.starts_with("1libc ")).count(),
-                usize::from(feature.is_some() && attached),
-                "{triple} {feature:?}"
-            );
+            for (name, features) in [
+                ("libc", &["process-supervisor"][..]),
+                ("nix", &["process-supervisor", "test-support"]),
+                ("rustix", &["process-supervisor"]),
+            ] {
+                assert_eq!(
+                    rows.iter().any(|row| row.starts_with(&format!("1{name} "))),
+                    attached && feature.is_some_and(|feature| features.contains(&feature)),
+                    "{triple} {feature:?} {name}"
+                );
+            }
         }
     }
 }
@@ -1020,19 +1031,33 @@ fn resolved_yinz_plugin_sdk_graph_is_engine_free() {
     assert_eq!(
         sdk["features"],
         json!({
-            "test-support": [],
+            "test-support": ["rustix/time"],
             "ui": ["dep:yinz-tile"],
             "markdown": ["ui", "dep:yinz-tile-markdown"],
         })
     );
-    let deps = sdk["dependencies"].as_array().unwrap();
+    // System calls go through these two, on the targets that have a stdio transport.
+    let (system, deps): (Vec<_>, Vec<_>) = sdk["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .cloned()
+        .partition(|dep| dep["name"] == "rustix" || dep["name"] == "yinz-sys");
+    assert_eq!(system.len(), 2, "{system:?}");
+    for dep in system {
+        assert_eq!(dep["kind"], Value::Null, "{dep}");
+        assert_eq!(
+            dep["target"],
+            "cfg(any(target_os = \"linux\", target_os = \"macos\"))"
+        );
+    }
     let sdk_edges = [
         ("yinz-plugin-protocol", false),
         ("yinz-types", false),
         ("yinz-tile", true),
         ("yinz-tile-markdown", true),
     ];
-    assert!(normal_workspace_edges(deps, &sdk_edges), "{deps:?}");
+    assert!(normal_workspace_edges(&deps, &sdk_edges), "{deps:?}");
     let mut extra = deps.clone();
     extra.push(json!({"name":"external","kind":"dev"}));
     assert!(!normal_workspace_edges(&extra, &sdk_edges));

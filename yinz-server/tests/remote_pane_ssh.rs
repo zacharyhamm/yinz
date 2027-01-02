@@ -113,6 +113,10 @@ const RECONNECT_ATTEMPTS: &str = "5";
 /// up in a `sockaddr_un`, which holds 108 bytes; a checkout path plus
 /// `target/remote-test/` plus the contract-version dir plus a hashed socket name
 /// blows through that, and `check_socket_path_length` would refuse every pane.
+#[expect(
+    unsafe_code,
+    reason = "the code under test finds ssh through this process's PATH"
+)]
 fn test_env() -> &'static TestEnv {
     static ENV: OnceLock<TestEnv> = OnceLock::new();
     ENV.get_or_init(|| {
@@ -123,9 +127,7 @@ fn test_env() -> &'static TestEnv {
             shim_dir.join("ssh").display()
         );
 
-        let sockets = PathBuf::from(format!("/tmp/yinz-remote-test-{}", unsafe {
-            libc::getuid()
-        }));
+        let sockets = PathBuf::from(format!("/tmp/yinz-remote-test-{}", nix::unistd::getuid()));
         std::fs::create_dir_all(&sockets)
             .unwrap_or_else(|e| panic!("failed to create {}: {e}", sockets.display()));
 
@@ -137,18 +139,18 @@ fn test_env() -> &'static TestEnv {
             },
             None => shim_dir.clone().into_os_string(),
         };
-        // FIXME: Audit that the environment access only happens in single-threaded code.
-        unsafe { std::env::set_var("PATH", path) };
-        // FIXME: Audit that the environment access only happens in single-threaded code.
-        unsafe { std::env::set_var("YINZ_SOCKET_DIR", &sockets) };
-        // FIXME: Audit that the environment access only happens in single-threaded code.
-        unsafe { std::env::set_var("YINZ_REMOTE_RECONNECT_ATTEMPTS", RECONNECT_ATTEMPTS) };
-        // Nothing here starts a yinz session, but a stray `YINZ` in the
-        // developer's shell would make the binary under test think otherwise.
-        // FIXME: Audit that the environment access only happens in single-threaded code.
-        unsafe { std::env::remove_var("YINZ") };
-        // FIXME: Audit that the environment access only happens in single-threaded code.
-        unsafe { std::env::remove_var("YINZ_SESSION_NAME") };
+        // SAFETY: the suite runs with one test thread, and the first test that needs the fixture
+        // gets here before it starts any other. libtest's main thread waits for the test without
+        // reading the environment.
+        unsafe {
+            std::env::set_var("PATH", path);
+            std::env::set_var("YINZ_SOCKET_DIR", &sockets);
+            std::env::set_var("YINZ_REMOTE_RECONNECT_ATTEMPTS", RECONNECT_ATTEMPTS);
+            // Nothing here starts a yinz session, but a stray `YINZ` in the
+            // developer's shell would make the binary under test think otherwise.
+            std::env::remove_var("YINZ");
+            std::env::remove_var("YINZ_SESSION_NAME");
+        }
 
         // Kept until the process exits: a static is never dropped.
         static LEASE: OnceLock<Option<Lease>> = OnceLock::new();

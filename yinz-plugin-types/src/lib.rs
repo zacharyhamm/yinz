@@ -10,6 +10,8 @@
 //! dependency tree is the one a plugin SDK links, so it depends only on `yinz-core`,
 //! `yinz-agent-types` and `yinz-layout-types` among workspace crates.
 
+#![forbid(unsafe_code)]
+
 // The moved modules name these through `crate::` paths, as they did in `yinz-types`; the mirrors
 // keep those paths (including serde `with`/`skip_serializing_if` strings) naming the same items.
 pub(crate) use yinz_agent_types::program_status;

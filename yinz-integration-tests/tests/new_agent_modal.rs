@@ -704,12 +704,18 @@ fn normal_agent_shortcut(action: &str, kind: &str) {
 
 /// A refused launch keeps the picker, and the same press works once the cause is gone.
 #[test]
+#[expect(
+    unsafe_code,
+    reason = "the in-process server looks for agents in this process's PATH"
+)]
 fn a_rejected_fork_can_be_retried_from_the_same_picker() {
     let agents = Agents::install();
     let provider_bin = yinz_integration_tests::test_env::init().join("provider-bin");
     // Only the test installs this agent, even on a machine that has the real one.
     let path = std::env::join_paths([&provider_bin, Path::new("/usr/bin"), Path::new("/bin")]);
-    // SAFETY: nextest runs each test in its own process, and no session has started yet.
+    // SAFETY: no session has started, so the test has no other threads. Under nextest the
+    // process has no other test, and libtest's main thread waits for this one without reading
+    // the environment.
     unsafe { std::env::set_var("PATH", path.unwrap()) };
     let config = shortcut_config("fork_focused true;");
     let mut yinz = TestRunner::new(TERMINAL_SIZE)

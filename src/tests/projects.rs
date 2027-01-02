@@ -1,4 +1,7 @@
 //! Exercise the public commands as processes with redirected stdin and a real session.
+
+#![forbid(unsafe_code)]
+
 use serde_json::{json, Value};
 use std::{
     io::Write,

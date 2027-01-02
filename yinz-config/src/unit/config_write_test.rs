@@ -134,10 +134,7 @@ fn managed_fragment_contention_returns_without_waiting_and_allows_retry() {
 #[cfg(unix)]
 #[test]
 fn underline_metrics_managed_save_rejects_nonregular_lock() {
-    use std::os::unix::{
-        ffi::OsStrExt,
-        fs::{symlink, FileTypeExt, OpenOptionsExt},
-    };
+    use std::os::unix::fs::{symlink, FileTypeExt, OpenOptionsExt};
     use std::sync::mpsc;
 
     #[derive(Debug)]
@@ -162,8 +159,7 @@ fn underline_metrics_managed_save_rejects_nonregular_lock() {
         } else {
             lock_path.clone()
         };
-        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
         if linked {
             symlink(&fifo, &lock_path).unwrap();
         }

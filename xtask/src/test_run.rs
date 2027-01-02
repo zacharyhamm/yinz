@@ -52,8 +52,7 @@ pub fn memory_dir() -> Option<Arc<OwnedDir>> {
         if !is_roomy_tmpfs(shared) {
             return None;
         }
-        // SAFETY: geteuid has no preconditions.
-        lease_memory_dir(&shared.join(format!("yz-runs-{}", unsafe { libc::geteuid() })))
+        lease_memory_dir(&shared.join(format!("yz-runs-{}", nix::unistd::geteuid())))
     }
     #[cfg(not(target_os = "linux"))]
     None
@@ -82,39 +81,34 @@ fn lease_memory_dir(parent: &Path) -> Option<Arc<OwnedDir>> {
 /// Whether `path` is a tmpfs with [`MEMORY_ROOM`] free that programs can be run from.
 #[cfg(target_os = "linux")]
 fn is_roomy_tmpfs(path: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+    use nix::sys::{
+        statfs::{statfs, TMPFS_MAGIC},
+        statvfs::{statvfs, FsFlags},
+    };
+    let (Ok(kind), Ok(space)) = (statfs(path), statvfs(path)) else {
         return false;
     };
-    let mut kind = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    let mut space = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: the path is NUL-terminated and each buffer holds the structure its call fills.
-    if unsafe { libc::statfs(path.as_ptr(), kind.as_mut_ptr()) } != 0
-        || unsafe { libc::statvfs(path.as_ptr(), space.as_mut_ptr()) } != 0
-    {
-        return false;
-    }
-    // SAFETY: both calls succeeded, so both buffers are filled.
-    let (kind, space) = unsafe { (kind.assume_init(), space.assume_init()) };
-    kind.f_type == libc::TMPFS_MAGIC
-        && space.f_flag & libc::ST_NOEXEC == 0
-        && space.f_bavail.saturating_mul(space.f_frsize) >= MEMORY_ROOM
+    kind.filesystem_type() == TMPFS_MAGIC
+        && !space.flags().contains(FsFlags::ST_NOEXEC)
+        && space
+            .blocks_available()
+            .saturating_mul(space.fragment_size())
+            >= MEMORY_ROOM
 }
 
 /// Call in the serial test driver: fixtures and child servers must start with private directories.
 pub fn private_creation_mask() {
-    // SAFETY: umask has no memory preconditions; the CLI sets it before launching test processes.
-    unsafe { libc::umask(0o077) };
+    use nix::sys::stat::{umask, Mode};
+    umask(Mode::S_IRWXG | Mode::S_IRWXO);
 }
 
 impl TestRun {
     pub fn new() -> anyhow::Result<Self> {
         // /tmp stays short on macOS too: its default temp_dir can exhaust sun_path.
-        // SAFETY: geteuid has no preconditions.
         let parent = std::env::var_os("YINZ_TEST_TMPDIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                std::path::PathBuf::from(format!("/tmp/yz-runs-{}", unsafe { libc::geteuid() }))
+                std::path::PathBuf::from(format!("/tmp/yz-runs-{}", nix::unistd::geteuid()))
             });
         let root = OwnedDir::new(&parent).context("failed to create the test run directory")?;
         root.inherit_lock()

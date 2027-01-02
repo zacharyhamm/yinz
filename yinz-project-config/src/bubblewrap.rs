@@ -1,9 +1,12 @@
 //! Persistent project environments. Launch never reads project KDL.
 use kdl::{KdlDocument, KdlNode};
+use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+use nix::sys::signal::{killpg, Signal};
+use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, Write};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::{
     fs::{OpenOptionsExt, PermissionsExt},
@@ -13,6 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use yinz_runtime::errors::prelude::*;
+use yinz_sys::child::{ChildSetup, SharedFd, Step};
 use yinz_types::agent::provider::{reserved_environment, valid_environment_name};
 
 pub const RUN_FLAG: &str = yinz_types::agent::BUBBLEWRAP_RUN_FLAG;
@@ -155,7 +159,7 @@ fn open_log(path: &Path) -> Result<File> {
 
 /// `/etc/passwd` and `/etc/group` for the sandbox: the invoking user, at home in `HOME`.
 fn accounts() -> [String; 2] {
-    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let (uid, gid) = (nix::unistd::getuid(), nix::unistd::getgid());
     let name = std::env::var("USER")
         .ok()
         .filter(|name| {
@@ -701,7 +705,7 @@ impl Environment {
             }
             Ok(())
         };
-        let mut data_files = self.project_command(&mut command, declaration, &mut setenv)?;
+        let data_files = self.project_command(&mut command, declaration, &mut setenv)?;
         let mut mount_files = Vec::new();
         for (src, dst) in &declaration.mounts {
             let file = open_mount_source(src)?;
@@ -781,23 +785,13 @@ impl Environment {
             }
         }
         // Retain private arguments and pinned mount sources until exec, inheriting them only in the child.
-        unsafe {
-            command.pre_exec(move || {
-                environment_args.rewind()?;
-                for file in &mut data_files {
-                    file.rewind()?;
-                }
-                for file in std::iter::once(&environment_args)
-                    .chain(&data_files)
-                    .chain(&mount_files)
-                {
-                    if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
+        let shared = |file: File| SharedFd::new(file.into());
+        let rewound = std::iter::once(environment_args)
+            .chain(data_files)
+            .map(shared)
+            .flat_map(|file| [Step::Rewind(file.clone()), Step::Inherit(file)]);
+        let mounted = mount_files.into_iter().map(shared).map(Step::Inherit);
+        command.child_setup(rewound.chain(mounted));
         command.arg("--chdir").arg(cwd);
         Ok(command)
     }
@@ -989,13 +983,10 @@ impl Environment {
         self.validate_cwd(&cwd)?;
         let mut command = self.command(&accepted.declaration, &cwd, true)?;
         // Bubblewrap retains this shared lease through its PID namespace's lifetime.
-        let fd = lock.as_raw_fd();
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == -1 {
-            return Err(std::io::Error::last_os_error()).context("inherit environment lease");
-        }
+        fcntl(&lock, FcntlArg::F_SETFD(FdFlag::empty())).context("inherit environment lease")?;
         command
             .arg("--sync-fd")
-            .arg(fd.to_string())
+            .arg(lock.as_raw_fd().to_string())
             .arg("--")
             .args(args);
         Err(command.exec()).context("start sandboxed agent")
@@ -1026,11 +1017,10 @@ fn wait_status(command: &mut Command, deadline: Instant) -> Result<std::process:
             Err(error) => break anyhow!(error).context("wait for check"),
         }
     };
-    let killed = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-    let kill_error = (killed == -1).then(std::io::Error::last_os_error);
+    let kill_error = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL).err();
     let reaped = child.wait().context("reap failed check");
     if let Some(error) = kill_error
-        && error.raw_os_error() != Some(libc::ESRCH)
+        && error != nix::errno::Errno::ESRCH
     {
         reaped?;
         return Err(error).context(format!("{failure:#}; terminate check process group"));

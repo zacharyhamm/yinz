@@ -12210,10 +12210,7 @@ mod underline_metrics_reconfigure {
     #[cfg(unix)]
     #[test]
     fn underline_metrics_managed_save_rejects_fifo_atomically() {
-        use std::os::unix::{
-            ffi::OsStrExt,
-            fs::{FileTypeExt, OpenOptionsExt},
-        };
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
         use std::sync::mpsc;
 
         for all in [false, true] {
@@ -12229,8 +12226,7 @@ mod underline_metrics_reconfigure {
                 if fifo_lock {
                     std::fs::write(&managed, original).unwrap();
                 }
-                let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-                assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+                nix::unistd::mkfifo(fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
                 let before = fixture.snapshot();
                 let fragment =
                     "theme \"dayfox\"\nterminal { underline_offset -2; }\nmouse_mode false";
@@ -12364,12 +12360,11 @@ mod underline_metrics_reconfigure {
     #[cfg(unix)]
     #[test]
     fn underline_metrics_reject_a_saved_main_replaced_by_a_symlink_to_a_fifo() {
-        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        use std::os::unix::fs::symlink;
         let fixture = Fixture::new(&[CLIENT], None);
         let dir = fixture.dir.path();
         let fifo = dir.join("pipe");
-        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
         let main = dir.join("config.kdl");
         std::fs::remove_file(&main).unwrap();
         symlink(&fifo, &main).unwrap();
@@ -12397,8 +12392,6 @@ mod underline_metrics_reconfigure {
     #[cfg(unix)]
     #[test]
     fn underline_metrics_refuse_an_unsaved_reset_when_theme_preload_is_indeterminate() {
-        use std::os::unix::ffi::OsStrExt;
-
         for all in [false, true] {
             let fixture = Fixture::new(&[CLIENT], None);
             let root = fixture.dir.path();
@@ -12429,8 +12422,7 @@ mod underline_metrics_reconfigure {
             });
 
             std::fs::remove_file(&theme).unwrap();
-            let fifo = std::ffi::CString::new(theme.as_os_str().as_bytes()).unwrap();
-            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            nix::unistd::mkfifo(&theme, nix::sys::stat::Mode::S_IRWXU).unwrap();
             assert_refused(
                 &fixture,
                 all,

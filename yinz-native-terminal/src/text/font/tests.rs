@@ -1580,7 +1580,7 @@ fn a_font_file_this_user_can_write_is_read_rather_than_mapped() {
     let mut permissions = std::fs::metadata(file.path()).unwrap().permissions();
     permissions.set_readonly(true);
     std::fs::set_permissions(file.path(), permissions).unwrap();
-    let running_as_root = unsafe { libc::geteuid() } == 0;
+    let running_as_root = nix::unistd::geteuid().is_root();
     assert_eq!(super::files::safe_to_map(file.path()), !running_as_root);
 }
 

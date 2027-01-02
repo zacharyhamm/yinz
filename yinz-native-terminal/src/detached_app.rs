@@ -13,6 +13,10 @@ pub const DETACHED_APP_ARG: &str = "--detached-app";
 /// Run an app for the window that started this process, and return the app's exit status. The
 /// arguments are those after [`DETACHED_APP_ARG`]. Call this before the process has a thread or a
 /// descriptor of its own: it goes on in a fork, and closes all but the standard descriptors.
+#[expect(
+    unsafe_code,
+    reason = "only the process entry point can know that nothing owns the descriptors it closes"
+)]
 pub fn detached_app_main(args: &[OsString]) -> Result<i32> {
     let [sockets, command, args @ ..] = args else {
         bail!("{DETACHED_APP_ARG} is internal: only a window starts an app with it");
@@ -36,12 +40,13 @@ pub fn detached_app_main(args: &[OsString]) -> Result<i32> {
 /// Leave the session and the process tree of the window, as a pane's supervisor leaves the
 /// session of its server. A window that was updated in place does not know the children that it
 /// had before, so the system has to reap this process.
+#[expect(unsafe_code, reason = "no safe crate lets a process go on in a fork")]
 fn detach() -> Result<()> {
     nix::unistd::setsid().context("leave the window's session")?;
     // SAFETY: there is only this thread, so the child can go on with everything.
     match unsafe { nix::unistd::fork() }.context("leave the window's process tree")? {
-        // SAFETY: this ends the process without running what the child still needs.
-        nix::unistd::ForkResult::Parent { .. } => unsafe { libc::_exit(0) },
+        // This runs nothing that the child still needs.
+        nix::unistd::ForkResult::Parent { .. } => yinz_sys::process::exit_immediately(0),
         nix::unistd::ForkResult::Child => Ok(()),
     }
 }

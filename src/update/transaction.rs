@@ -6,10 +6,9 @@
 //! survive participant helper exits. Drop only releases advisory process locks.
 use serde::Serialize;
 use std::{
-    ffi::CString,
     fs::{self, File, OpenOptions},
     io::Write,
-    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, fs::PermissionsExt},
+    os::unix::{fs::OpenOptionsExt, fs::PermissionsExt},
     path::{Path, PathBuf},
 };
 use yinz_runtime::errors::prelude::*;
@@ -777,32 +776,17 @@ fn probe_exchange(parent: &Path) -> Result<()> {
 }
 
 fn exchange(left: &Path, right: &Path) -> Result<()> {
-    let left = CString::new(left.as_os_str().as_bytes()).context("invalid exchange path")?;
-    let right = CString::new(right.as_os_str().as_bytes()).context("invalid exchange path")?;
-    #[cfg(target_os = "linux")]
-    // SAFETY: the C strings remain alive through the call and contain no NULs.
-    let result = unsafe {
-        nix::libc::renameat2(
-            nix::libc::AT_FDCWD,
-            left.as_ptr(),
-            nix::libc::AT_FDCWD,
-            right.as_ptr(),
-            nix::libc::RENAME_EXCHANGE,
-        )
-    };
-    #[cfg(target_os = "macos")]
-    // SAFETY: the C strings remain alive through the call and contain no NULs.
-    let result =
-        unsafe { nix::libc::renamex_np(left.as_ptr(), right.as_ptr(), nix::libc::RENAME_SWAP) };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        renameat_with(CWD, left, CWD, right, RenameFlags::EXCHANGE)
+            .map_err(std::io::Error::from)
+            .context("atomically exchange installation generations")
+    }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let result = {
+    {
         let _ = (left, right);
         anyhow::bail!("atomic installation exchange is unsupported on this platform");
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error()).context("atomically exchange installation generations")
     }
 }
 

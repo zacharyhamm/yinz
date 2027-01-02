@@ -1,11 +1,11 @@
 //! Real interactive clients on the local PTY, using the suite's SSH fixture.
 use super::*;
 use std::fs::File;
-use std::os::fd::AsRawFd;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ExitStatus};
 use std::sync::atomic::AtomicBool;
 use yinz_panes::pane::{TerminalPaneIo, TerminalPaneOps};
+use yinz_sys::child::{ChildSetup, Step};
 use yinz_test_support::Watched;
 
 #[derive(Default)]
@@ -132,14 +132,10 @@ read -r hold < "$YINZ_TEST_CLIENT_HOLD""#,
             .stderr(slave.try_clone().unwrap());
         command.args(args);
         // The shell owns the controlling terminal while Yinz runs in its foreground group.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        command.child_setup([
+            Step::NewSession,
+            Step::ControllingTerminal(Arc::new(slave.try_clone().unwrap().into())),
+        ]);
         let child = Arc::new(Mutex::new(command.spawn().unwrap()));
         drop(command);
         let mut read = master.try_clone().unwrap();
@@ -361,16 +357,13 @@ read -r hold < "$YINZ_TEST_CLIENT_HOLD""#,
         self.exit(true);
     }
     fn resize(&self, rows: u16, cols: u16) {
-        let size = nix::pty::Winsize {
+        let size = rustix::termios::Winsize {
             ws_row: rows,
             ws_col: cols,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        assert_eq!(
-            unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &size) },
-            0
-        );
+        rustix::termios::tcsetwinsize(&self.master, size).unwrap();
     }
 }
 impl Drop for Client {

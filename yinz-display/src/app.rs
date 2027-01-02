@@ -2,10 +2,7 @@
 use anyhow::Context;
 use smithay::reexports::rustix::{
     io::{ioctl_fionbio, Errno},
-    process::{
-        getpid, getppid, kill_process_group, pidfd_open, set_parent_process_death_signal, Pid,
-        PidfdFlags, Signal,
-    },
+    process::{kill_process_group, pidfd_open, Pid, PidfdFlags, Signal},
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -17,6 +14,7 @@ use std::{
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
 };
+use yinz_sys::child::{ChildSetup, Step};
 
 /// How much output to log at once, so that a noisy app cannot hold up its own display. This is
 /// what a pipe holds, so one read after the app's exit also finds everything that it wrote.
@@ -64,18 +62,7 @@ impl App {
             // to be asked to close.
             .process_group(0);
         if tied {
-            let display = getpid();
-            let tie = move || {
-                set_parent_process_death_signal(Some(Signal::KILL))?;
-                // The display can have ended before that.
-                if getppid() == Some(display) {
-                    Ok(())
-                } else {
-                    Err(Errno::SRCH.into())
-                }
-            };
-            // SAFETY: both are single system calls, which are allowed between fork and exec.
-            unsafe { command.pre_exec(tie) };
+            command.child_setup([Step::EndWithParent]);
         }
         let child = command
             .spawn()

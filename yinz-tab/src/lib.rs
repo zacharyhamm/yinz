@@ -4,6 +4,7 @@
 //! through [`yinz_bus`]; the screen, which owns the tabs, sits above this crate in
 //! `yinz-screen`.
 
+#![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod pane_groups;

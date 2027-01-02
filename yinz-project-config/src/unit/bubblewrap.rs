@@ -477,15 +477,15 @@ fn real_bubblewrap_pins_sources_before_startup() {
 #[cfg(target_os = "linux")]
 #[test]
 fn environment_arguments_are_private_and_preserve_values() {
-    if yinz_test_support::reexec_test() {
+    let inherited = "inherited-secret \t\n=a=b";
+    if yinz_test_support::reexec_test_with(|test| {
+        test.env("BWRAP_TEST_INHERITED", inherited);
+    }) {
         return;
     }
     use std::os::unix::fs::MetadataExt;
 
     let (_temp, env) = fixture();
-    let inherited = "inherited-secret \t\n=a=b";
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::set_var("BWRAP_TEST_INHERITED", inherited) };
     let declaration = Declaration {
         env: BTreeMap::from([
             ("DECLARED".into(), "declared-secret \t\n=a=b".into()),
@@ -496,8 +496,6 @@ fn environment_arguments_are_private_and_preserve_values() {
         ..Default::default()
     };
     let command = env.command(&declaration, &env.root, false).unwrap();
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::remove_var("BWRAP_TEST_INHERITED") };
     let args: Vec<_> = command
         .get_args()
         .map(|arg| arg.to_str().unwrap())
@@ -509,10 +507,10 @@ fn environment_arguments_are_private_and_preserve_values() {
     let index = args.iter().position(|arg| *arg == "--args").unwrap();
     assert_eq!(args[index - 1], "--clearenv");
     let fd: i32 = args[index + 1].parse().unwrap();
-    assert_ne!(
-        unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
-        0
-    );
+    let state = fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
+    let flags = state.lines().find_map(|line| line.strip_prefix("flags:"));
+    let flags = i32::from_str_radix(flags.unwrap().trim(), 8).unwrap();
+    assert_ne!(flags & libc::O_CLOEXEC, 0);
     let path = format!("/proc/self/fd/{fd}");
     let metadata = fs::metadata(&path).unwrap();
     assert_eq!(metadata.mode() & 0o777, 0o600);
@@ -602,8 +600,7 @@ fn environment_arguments_reject_nuls_and_missing_inherited_variables() {
         inherit: vec!["BWRAP_TEST_MISSING_VARIABLE".into()],
         ..Default::default()
     };
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::remove_var("BWRAP_TEST_MISSING_VARIABLE") };
+    assert_eq!(std::env::var_os("BWRAP_TEST_MISSING_VARIABLE"), None);
     assert!(env
         .command(&declaration, &env.root, false)
         .unwrap_err()
@@ -615,7 +612,10 @@ fn environment_arguments_reject_nuls_and_missing_inherited_variables() {
 #[test]
 #[ignore = "requires real Bubblewrap user namespaces; run explicitly on Linux"]
 fn real_bubblewrap_delivers_environment_without_secrets_in_argv() {
-    if yinz_test_support::reexec_test() {
+    let inherited = "inherited-sentinel-secret \t\n=c=d";
+    if yinz_test_support::reexec_test_with(|test| {
+        test.env("BWRAP_TEST_LIVE_INHERITED", inherited);
+    }) {
         return;
     }
     use std::io::Read;
@@ -624,9 +624,6 @@ fn real_bubblewrap_delivers_environment_without_secrets_in_argv() {
     let (_temp, env) = fixture();
     env.prepare(None).unwrap();
     let declared = "declared-sentinel-secret \t\n=a=b";
-    let inherited = "inherited-sentinel-secret \t\n=c=d";
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::set_var("BWRAP_TEST_LIVE_INHERITED", inherited) };
     let declaration = Declaration {
         env: BTreeMap::from([
             ("DECLARED".into(), declared.into()),
@@ -636,8 +633,7 @@ fn real_bubblewrap_delivers_environment_without_secrets_in_argv() {
         ..Default::default()
     };
     let mut command = env.command(&declaration, &env.root, false).unwrap();
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::remove_var("BWRAP_TEST_LIVE_INHERITED") };
+    command.env_remove("BWRAP_TEST_LIVE_INHERITED");
     command.env("BWRAP_TEST_UNDECLARED", "host-only-secret");
     command.args([
         "--", "sh", "-eu", "-c",
@@ -787,13 +783,11 @@ fn minimum_bubblewrap_version() {
 // Only the descendant owns the FIFO writer: EOF proves it died, not just its parent.
 fn blocked_descendant(directory: &Path) -> (Vec<String>, std::sync::mpsc::Receiver<&'static str>) {
     use std::io::Read;
-    use std::os::unix::ffi::OsStrExt;
 
     let ready = directory.join("descendant-ready");
     let gate = directory.join("descendant-gate");
     for path in [&ready, &gate] {
-        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        nix::unistd::mkfifo(path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
     }
     let (sender, receiver) = std::sync::mpsc::channel();
     let reader_path = ready.clone();

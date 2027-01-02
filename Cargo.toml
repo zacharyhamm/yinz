@@ -59,10 +59,12 @@ log = { workspace = true }
 miette = { workspace = true }
 names = { workspace = true }
 nix = { workspace = true, features = ["fs", "poll", "process", "signal", "term"] }
+rustix = { workspace = true, features = ["fs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tempfile = { workspace = true }
+yinz-sys = { workspace = true }
 # Static libcurl and OpenSSL for the isahc clients in yinz-bus, enabled by
 # `vendored_curl`. Nothing here uses them directly.
 openssl-sys = { workspace = true, optional = true }
@@ -114,7 +116,8 @@ yinz-panes = { path = "yinz-panes" }
 regex = { workspace = true }
 vte = { workspace = true }
 # The agent_report test starts reporters in their own session and finds the socket directory by uid.
-nix = { workspace = true, features = ["fs", "process", "signal", "user", "time"] }
+nix = { workspace = true, features = ["fs", "process", "signal", "socket", "user", "time"] }
+rustix = { workspace = true, features = ["termios"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The source-update desktop acceptance types into the native window with XTEST and reads its
@@ -164,6 +167,7 @@ members = [
     "yinz-session",
     "yinz-cli",
     "yinz-storage",
+    "yinz-sys",
     "yinz-types",
     "yinz-core",
     "yinz-display",
@@ -198,7 +202,16 @@ rust-version = "1.100.1"
 # Unused dependencies can change feature resolution and mask missing direct dependencies.
 unused_dependencies = "deny"
 
+[workspace.lints.rust]
+# A crate with no unsafe code says `#![forbid(unsafe_code)]`. The others need
+# `#[expect(unsafe_code, reason = "...")]` on each item that uses it. See docs/UNSAFE.md.
+unsafe_code = "deny"
+
 [workspace.lints.clippy]
+# Every unsafe block and impl must say why it is sound.
+undocumented_unsafe_blocks = "deny"
+# A public unsafe function must say what its caller has to guarantee.
+missing_safety_doc = "deny"
 # Discarding an error through .ok() hid supervisor timeout and launch failures.
 # Handle it, log it, or explicitly discard an expected disconnect.
 unused_result_ok = "deny"
@@ -244,6 +257,7 @@ yinz-builtins = { path = "yinz-builtins", version = "0.1.8" }
 yinz-config = { path = "yinz-config", version = "0.1.8" }
 yinz-project-config = { path = "yinz-project-config", version = "0.1.8" }
 yinz-storage = { path = "yinz-storage", version = "0.1.8" }
+yinz-sys = { path = "yinz-sys", version = "0.1.8" }
 yinz-types = { path = "yinz-types", version = "0.1.8" }
 yinz-core = { path = "yinz-core", version = "0.1.8" }
 yinz-agent-types = { path = "yinz-agent-types", version = "0.1.8" }
@@ -302,6 +316,9 @@ prost = { version = "0.12.6", default-features = false, features = ["std", "pros
 # Tungstenite enables these defaults in the binary; request the same features in shared runtimes.
 rand = { version = "0.10.2" }
 regex = { version = "1.5.5", default-features = false, features = ["perf", "std", "unicode-perl"] }
+# `use-libc-auxv` asks the C library for the page size and clock rate. rustix's own lookup panics
+# on a kernel older than 6.4 where the process cannot read /proc/self/auxv.
+rustix = { version = "1.1", default-features = false, features = ["std", "use-libc-auxv"] }
 schemars = { version = "=1.2.2", default-features = false, features = ["std", "derive"] }
 serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
 # Preserve the JSON ordering and float parsing used before the runtime dependency was removed.

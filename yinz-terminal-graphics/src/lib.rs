@@ -5,6 +5,8 @@
 //! `yinz-terminal`'s `Grid` owns a [`kitty_graphics::KittyGrid`] and a [`sixel::SixelGrid`] and
 //! re-exports both modules as `yinz_terminal::panes::{kitty_graphics, sixel}`, which is the path
 //! the rest of the workspace uses.
+#![forbid(unsafe_code)]
+
 mod frame_scale;
 pub mod kitty_graphics;
 pub mod parallel;

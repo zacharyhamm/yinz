@@ -12,7 +12,7 @@
 //! remote pane that reports the same argv a local one would is classified
 //! identically, with nothing in the detection layer aware of the difference.
 
-use std::os::fd::{BorrowedFd, RawFd};
+use std::os::fd::AsFd;
 use yinz_types::internal_ids::ProcessId;
 
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -54,8 +54,8 @@ impl Probe {
 /// Mirrors `ServerOsInputOutput::get_foreground_cmds`: a pgid equal to the
 /// pane's own pid means nothing else has taken the terminal, and reporting it
 /// would just be the shell again.
-pub(super) fn foreground_pid(master_fd: RawFd, child_pid: ProcessId) -> Option<ProcessId> {
-    let pgid = nix::unistd::tcgetpgrp(unsafe { BorrowedFd::borrow_raw(master_fd) }).ok()?;
+pub(super) fn foreground_pid(master: impl AsFd, child_pid: ProcessId) -> Option<ProcessId> {
+    let pgid = nix::unistd::tcgetpgrp(master).ok()?;
     let pgid = pgid.as_raw();
     let pgid = ProcessId::try_from(pgid).ok()?;
     if pgid.get() > 0 && pgid != child_pid {
@@ -65,8 +65,8 @@ pub(super) fn foreground_pid(master_fd: RawFd, child_pid: ProcessId) -> Option<P
     }
 }
 
-pub fn probe(master_fd: RawFd, child_pid: ProcessId) -> Probe {
-    let foreground = foreground_pid(master_fd, child_pid);
+pub fn probe(master: impl AsFd, child_pid: ProcessId) -> Probe {
+    let foreground = foreground_pid(master, child_pid);
 
     let mut wanted = vec![sysinfo::Pid::from_u32(child_pid.get())];
     if let Some(fg) = foreground {

@@ -1219,20 +1219,9 @@ done
         return;
     }
     let tty_extent = || {
-        use std::os::fd::AsRawFd;
         let tty = fs::read_to_string(root.join("pane-ACTIVE-CLIENT.tty")).unwrap();
         let tty = fs::File::open(tty.trim()).unwrap();
-        let mut extent = libc::winsize {
-            ws_row: 0,
-            ws_col: 0,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: the descriptor is an open terminal and the ioctl writes one winsize.
-        assert_eq!(
-            unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCGWINSZ, &mut extent) },
-            0
-        );
+        let extent = rustix::termios::tcgetwinsize(&tty).unwrap();
         (
             extent.ws_row,
             extent.ws_col,

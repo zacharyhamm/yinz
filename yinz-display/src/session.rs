@@ -259,8 +259,13 @@ impl Session {
         session.insert(
             Generic::new(clients, Interest::READ, Mode::Level),
             |_, clients, display| {
+                #[expect(
+                    unsafe_code,
+                    reason = "calloop cannot tell that a source keeps its descriptor"
+                )]
                 // SAFETY: the display stays where it is, and keeps its descriptor.
-                unsafe { clients.get_mut() }.dispatch_clients(display)?;
+                let clients = unsafe { clients.get_mut() };
+                clients.dispatch_clients(display)?;
                 Ok(PostAction::Continue)
             },
         )?;

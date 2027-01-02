@@ -2,8 +2,6 @@ use super::*;
 use nix::fcntl::{fcntl, FcntlArg};
 use nix::sys::termios::{tcgetattr, LocalFlags};
 
-nix::ioctl_read_bad!(tiocgwinsz, libc::TIOCGWINSZ, Winsize);
-
 #[test]
 fn allocation_preserves_settings_and_protects_both_descriptors() {
     let source = nix::pty::openpty(None, None).unwrap();
@@ -21,13 +19,7 @@ fn allocation_preserves_settings_and_protects_both_descriptors() {
         assert_ne!(fcntl(fd, FcntlArg::F_GETFD).unwrap() & libc::FD_CLOEXEC, 0);
     }
     assert_eq!(tcgetattr(&pty.slave).unwrap(), termios);
-    let mut reported = Winsize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    unsafe { tiocgwinsz(pty.slave.as_raw_fd(), &mut reported) }.unwrap();
+    let reported = rustix::termios::tcgetwinsize(&pty.slave).unwrap();
     assert_eq!(
         (
             reported.ws_col,
@@ -48,14 +40,8 @@ fn a_winsize_set_on_the_pty_master_is_what_the_pty_reports() {
         ws_xpixel: 728,
         ws_ypixel: 666,
     };
-    resize(pty.master.as_raw_fd(), &size).unwrap();
-    let mut reported = Winsize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    unsafe { tiocgwinsz(pty.slave.as_raw_fd(), &mut reported) }.unwrap();
+    resize(&pty.master, &size).unwrap();
+    let reported = rustix::termios::tcgetwinsize(&pty.slave).unwrap();
     assert_eq!(
         (
             reported.ws_col,
@@ -69,9 +55,10 @@ fn a_winsize_set_on_the_pty_master_is_what_the_pty_reports() {
 
 #[test]
 fn a_failed_winsize_ioctl_is_reported_rather_than_dropped() {
+    let not_a_terminal = tempfile::tempfile().unwrap();
     assert_eq!(
         resize(
-            -1,
+            &not_a_terminal,
             &Winsize {
                 ws_row: 24,
                 ws_col: 80,
@@ -79,7 +66,7 @@ fn a_failed_winsize_ioctl_is_reported_rather_than_dropped() {
                 ws_ypixel: 0
             }
         ),
-        Err(Errno::EBADF)
+        Err(Errno::ENOTTY)
     );
 }
 

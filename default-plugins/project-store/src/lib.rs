@@ -1,6 +1,8 @@
 //! The `yinz:project-store` service: typed project registry and agent archive operations for a
 //! single SDK turn, and the headless plugin that answers the CLI with them.
 
+#![forbid(unsafe_code)]
+
 mod archive;
 mod import;
 mod plugin;

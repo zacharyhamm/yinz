@@ -134,25 +134,13 @@ impl Call<'_> {
     }
 }
 
-fn checked_return(raw: i32) -> Result<i32, i32> {
-    if raw < 0 {
-        Err(errno())
-    } else {
-        Ok(raw)
-    }
-}
-
 #[cfg(target_os = "linux")]
-fn statx(fd: RawFd, name: &CStr, flags: i32) -> NativeResult {
+fn statx(fd: BorrowedFd<'_>, name: &CStr, flags: i32) -> NativeResult {
     // STATX_MNT_ID_UNIQUE is newer than the pinned libc constants.
     const UNIQUE: u32 = 0x4000;
     const REQUEST: u32 = libc::STATX_TYPE | libc::STATX_INO | libc::STATX_MNT_ID | UNIQUE;
-    // SAFETY: statx is a plain C output buffer. Zero unreported fields and
-    // padding. Call the syscall directly to avoid libc's ENOSYS emulation.
-    let mut st: libc::statx = unsafe { std::mem::zeroed() };
-    checked_return(unsafe {
-        libc::syscall(libc::SYS_statx, fd, name.as_ptr(), flags, REQUEST, &mut st)
-    } as i32)?;
+    let st = yinz_sys::linux::statx(fd, name, flags, REQUEST)
+        .map_err(|error| error.raw_os_error().expect("native error has an errno"))?;
     let mask = st.stx_mask;
     let mount = if mask & UNIQUE != 0 {
         Some((MountIdKind::Unique, st.stx_mnt_id))
@@ -188,51 +176,25 @@ fn statx(fd: RawFd, name: &CStr, flags: i32) -> NativeResult {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn filesystem(fd: RawFd) -> NativeResult {
-    let mut stat = MaybeUninit::<libc::statfs>::zeroed();
-    // SAFETY: fstatfs writes into a full sized statfs. Darwin fsid_t
-    // is a C struct containing int32_t val[2], private in libc. Copy only
-    // this initialized field by value. transmute enforces equal sizes.
-    if unsafe { libc::fstatfs(fd, stat.as_mut_ptr()) } < 0 {
-        return Err(errno());
-    }
-    let words = unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>((*stat.as_ptr()).f_fsid) };
-    Ok(Reply::Filesystem(Some(words)))
-}
-
-fn open(fd: RawFd, name: &CStr, flags: i32) -> NativeResult {
-    // SAFETY: names are terminated and no creation flags are used.
-    let raw = unsafe { libc::openat(fd, name.as_ptr(), flags, 0u32) };
-    if raw < 0 {
-        return Err(errno());
-    }
-    // SAFETY: a successful open transfers the new directory fd to us.
-    Ok(Reply::Directory(unsafe { OwnedFd::from_raw_fd(raw) }))
-}
-
 pub(in super::super) fn dispatch(request: Request<'_>) -> NativeResult {
-    let fd = request.fd;
-    let mut stat = MaybeUninit::<libc::stat>::uninit();
-    let stat_at = |name: &CStr, flags, out| {
-        // SAFETY: name is terminated and out points to the stat buffer below.
-        unsafe { libc::fstatat(fd, name.as_ptr(), out, flags) }
+    use nix::{
+        fcntl::{openat, AtFlags, OFlag},
+        sys::stat::{fstat, fstatat, Mode},
     };
-    let status = match request.call {
-        // SAFETY: fstat writes the whole stat buffer on success.
-        Call::Liveness => unsafe { libc::fstat(fd, stat.as_mut_ptr()) },
-        Call::OpenAt { name, flags } => return open(fd, name, flags),
+    let fd = request.fd;
+    let stat = match request.call {
+        Call::Liveness => fstat(fd),
+        Call::OpenAt { name, flags } => {
+            let flags = OFlag::from_bits_retain(flags);
+            return openat(fd, name, flags, Mode::empty())
+                .map(Reply::Directory)
+                .map_err(errno);
+        },
         #[cfg(target_os = "linux")]
         Call::ReadLink { name, capacity } => {
-            let mut bytes = vec![0u8; capacity];
-            // SAFETY: the single name is terminated and the prepaid buffer is
-            // writable for capacity bytes. readlinkat does not append a NUL.
-            let count =
-                unsafe { libc::readlinkat(fd, name.as_ptr(), bytes.as_mut_ptr().cast(), capacity) };
-            if count < 0 {
-                return Err(errno());
-            }
-            bytes.truncate(count as usize);
+            let mut bytes = Vec::with_capacity(capacity);
+            rustix::fs::readlinkat_raw(fd, name, rustix::buffer::spare_capacity(&mut bytes))
+                .map_err(rustix::io::Errno::raw_os_error)?;
             return Ok(Reply::Link(ManifestLinkTarget(std::sync::Arc::new(bytes))));
         },
         #[cfg(target_os = "linux")]
@@ -240,17 +202,19 @@ pub(in super::super) fn dispatch(request: Request<'_>) -> NativeResult {
         #[cfg(target_os = "linux")]
         Call::Stat => return statx(fd, c"", libc::AT_EMPTY_PATH),
         #[cfg(target_os = "linux")]
-        Call::Fallback(name) => stat_at(name, 0, stat.as_mut_ptr()),
+        Call::Fallback(name) => fstatat(fd, name, AtFlags::empty()),
         #[cfg(target_os = "macos")]
-        Call::Filesystem => return filesystem(fd),
+        Call::Filesystem => {
+            return yinz_sys::macos::filesystem_id(fd)
+                .map(|words| Reply::Filesystem(Some(words)))
+                .map_err(|error| error.raw_os_error().expect("native error has an errno"))
+        },
         #[cfg(target_os = "macos")]
-        Call::StatAt { name, flags } => stat_at(name, flags, stat.as_mut_ptr()),
+        Call::StatAt { name, flags } => fstatat(fd, name, AtFlags::from_bits_retain(flags)),
         #[cfg(target_os = "macos")]
-        Call::Stat => unsafe { libc::fstat(fd, stat.as_mut_ptr()) },
-    };
-    checked_return(status)?;
-    // SAFETY: fstatat or fstat initialized the buffer.
-    let stat = unsafe { stat.assume_init() };
+        Call::Stat => fstat(fd),
+    }
+    .map_err(errno)?;
     if request.call == Call::Liveness {
         return Ok(Reply::Liveness(
             NativePathMetadata {
@@ -366,10 +330,7 @@ pub(in super::super) fn held_file(
 
 fn file_metadata(fd: BorrowedFd<'_>, call: Call<'_>) -> io::Result<NativePathMetadata> {
     use std::io::Error;
-    let request = Request {
-        fd: fd.as_raw_fd(),
-        call,
-    };
+    let request = Request { fd, call };
     let reply =
         acquire(request, |request| Some(dispatch(request))).map_err(|failure| {
             match failure.cause {

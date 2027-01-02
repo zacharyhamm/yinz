@@ -3,9 +3,8 @@
 //! same `quit_cb` the in-process waiter thread used to invoke.
 
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,9 +20,10 @@ use yinz_types::internal_ids::TerminalId;
 
 use nix::sys::signal::{kill, Signal};
 use yinz_runtime::errors::prelude::*;
+use yinz_sys::child::{ChildSetup, Step};
 use {yinz_runtime::consts::VERSION, yinz_types::input::command::RunCommand};
 
-use super::fdpass::{clear_cloexec, recv_fd};
+use super::fdpass::recv_fd;
 use super::protocol::{
     self, read_msg, write_msg, AttachRefusal, HostStatus, HostToServerMsg, ServerToHostMsg,
     SpawnFailureKind, WireTermios, WireWinsize, CONTROL_FD, PROTOCOL_VERSION,
@@ -349,7 +349,6 @@ pub fn spawn(mut params: SpawnParams<'_>) -> Result<PendingHost> {
         None => format!("{}", params.terminal_id),
     };
 
-    let host_raw = host_end.as_raw_fd();
     let mut command = Command::new(params.host_bin);
     command
         .arg(PTY_HOST_FLAG)
@@ -360,16 +359,12 @@ pub fn spawn(mut params: SpawnParams<'_>) -> Result<PendingHost> {
     if params.broker_pane.is_some() {
         command.arg(super::BROKER_PANE_FLAG);
     }
-    unsafe {
-        command.pre_exec(move || -> std::io::Result<()> {
-            place_control_fd(host_raw)?;
-            Ok(())
-        });
-    }
+    // The supervisor looks for the control socket on this number after exec.
+    command.child_setup([Step::Place(Arc::new(host_end.into()), CONTROL_FD)]);
     let host_child = command.spawn().with_context(err_context)?;
-    // The parent must not keep the supervisor's end open, or our own reads would
-    // never see EOF when it dies.
-    drop(host_end);
+    // The command owns the supervisor's end. The parent must not keep it open, or
+    // our own reads would never see EOF when it dies.
+    drop(command);
 
     let mut guard = HostGuard {
         child: Some(host_child),
@@ -483,8 +478,7 @@ fn handshake_and_spawn(
     if let Some(directory) = &params.cmd.project_directory {
         write_msg(&mut stream, &ServerToHostMsg::ProjectDirectory)
             .context("announce project directory")?;
-        super::fdpass::send_fd(control, directory.0.as_raw_fd())
-            .context("send project directory")?;
+        super::fdpass::send_fd(control, &directory.0).context("send project directory")?;
     }
     write_msg(
         &mut stream,
@@ -891,23 +885,6 @@ fn attach_on(params: &AttachParams<'_>, control: UnixStream) -> Result<PendingAt
         dropped_bytes,
         status,
     })
-}
-
-/// Put the control socket on fd 3 for the supervisor to find after exec.
-///
-/// Runs between fork and exec, so it must stay to raw syscalls.
-fn place_control_fd(host_raw: RawFd) -> std::io::Result<()> {
-    if host_raw == CONTROL_FD {
-        // `dup2(fd, fd)` is a no-op that does *not* clear FD_CLOEXEC, so the
-        // supervisor would exec with fd 3 already closed and then block forever
-        // on a read. Clear it explicitly instead.
-        clear_cloexec(host_raw).map_err(|e| std::io::Error::other(format!("{e:#}")))?;
-        return Ok(());
-    }
-    if unsafe { libc::dup2(host_raw, CONTROL_FD) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1721,13 +1721,13 @@ fn palette_worktree_base_prefers_main_and_falls_back_to_primary_head() {
 
 #[test]
 fn palette_current_directory_and_fresh_duplicate_targets() {
-    if yinz_test_support::reexec_test() {
+    let storage = tempfile::tempdir().unwrap();
+    if yinz_test_support::reexec_test_with(|child| {
+        child.env("XDG_DATA_HOME", storage.path());
+    }) {
         return;
     }
     let (repo, data) = repository();
-    let storage = tempfile::tempdir().unwrap();
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::set_var("XDG_DATA_HOME", storage.path()) };
     let metadata = crate::test_env::test_paths()
         .xdg_data_dir()
         .to_path_buf()

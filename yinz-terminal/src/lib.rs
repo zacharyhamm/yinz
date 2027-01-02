@@ -2,6 +2,7 @@
 //! `yinz-terminal-graphics` and the host query types in `yinz-host-protocol`; both are
 //! re-exported here.
 
+#![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub use yinz_host_protocol::host_query;

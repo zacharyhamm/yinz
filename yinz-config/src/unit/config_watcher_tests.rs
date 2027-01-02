@@ -603,10 +603,7 @@ fn underline_metrics_managed_write_is_published_when_missing_main_returns() {
 #[cfg(unix)]
 #[test]
 fn underline_metrics_managed_write_is_published_when_nonregular_main_is_restored() {
-    use std::{
-        fs,
-        os::unix::{ffi::OsStrExt, fs::symlink},
-    };
+    use std::{fs, os::unix::fs::symlink};
 
     struct UnblockOnFailure<'a> {
         main: &'a Path,
@@ -639,8 +636,7 @@ fn underline_metrics_managed_write_is_published_when_nonregular_main_is_restored
         // Restore the very same bytes and mtime. The refused observation must
         // still count as a transition when readable input returns.
         fs::hard_link(&main, &restored).unwrap();
-        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
         if use_symlink {
             symlink(&pipe, &replacement).unwrap();
         } else {
@@ -838,10 +834,7 @@ fn underline_metrics_watcher_settles_in_place_main_edits() {
 #[cfg(unix)]
 #[test]
 fn underline_metrics_watcher_rejects_nonregular_layout_inputs_and_recovers() {
-    use std::{
-        fs,
-        os::unix::{ffi::OsStrExt, fs::symlink},
-    };
+    use std::{fs, os::unix::fs::symlink};
     use yinz_types::{data::InputMode, data::LayoutInfo, input::actions::Action};
 
     struct UnblockOnFailure<'a> {
@@ -903,8 +896,7 @@ keybinds {{ normal {{ bind "Ctrl Alt y" {{ SwitchSession {{ name "other"; layout
                 .replace("\"adwaita\"", "\"watcher-control\""),
         )
         .unwrap();
-        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
         let place_pipe = |path: &Path| {
             if use_symlink {
                 symlink(&pipe, path).unwrap();
@@ -1012,7 +1004,7 @@ fn underline_metrics_watcher_recovers_after_initial_layout_parse_error() {
 
 #[cfg(unix)]
 fn watcher_recovers_after_swap_parse_error(io_failure_first: bool) {
-    use std::{fs, os::unix::ffi::OsStrExt};
+    use std::fs;
 
     for restore_swap in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -1059,8 +1051,7 @@ fn watcher_recovers_after_swap_parse_error(io_failure_first: bool) {
         watching.clear();
 
         if io_failure_first {
-            let name = std::ffi::CString::new(swap.as_os_str().as_bytes()).unwrap();
-            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            nix::unistd::mkfifo(&swap, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
             save(4);
             wait_for_diagnostic("not a regular file");
             // Keep the swap continuously present during the transition.

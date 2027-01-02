@@ -1,4 +1,5 @@
 use libc::{c_int, id_t, idtype_t, pid_t, siginfo_t};
+use nix::errno::Errno;
 use std::cell::RefCell;
 use std::io;
 use yinz_plugin_protocol::supervisor::{probe_signal_binding, NativeExit};
@@ -17,14 +18,12 @@ impl Call {
     fn capture(returned: c_int) -> Self {
         Self {
             returned,
-            // SAFETY: errno() returns this thread's live errno slot.
-            errno: unsafe { *errno() },
+            errno: Errno::last_raw(),
         }
     }
 
     fn restore(self) -> c_int {
-        // SAFETY: errno() returns this thread's writable errno slot.
-        unsafe { *errno() = self.errno };
+        Errno::set_raw(self.errno);
         self.returned
     }
 
@@ -42,16 +41,6 @@ impl Call {
             Ok(self.returned)
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-unsafe fn errno() -> *mut c_int {
-    unsafe { libc::__errno_location() }
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn errno() -> *mut c_int {
-    unsafe { libc::__error() }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,11 +129,8 @@ impl Enrollment {
             Ok(None) if !final_group => None,
             _ => return Err(Refusal::LeaderNotReserved(witness)),
         };
-        // SAFETY: The enrolled selector just passed the independent wait check.
-        let call = unsafe {
-            *errno() = incoming_errno;
-            Call::capture(real::kill(selector, signal))
-        };
+        Errno::set_raw(incoming_errno);
+        let call = Call::capture(real::kill(selector, signal));
         self.next_signal += 1;
         Ok(Event::Signal {
             selector,
@@ -203,7 +189,7 @@ pub(super) struct Guard;
 
 impl Guard {
     pub fn arm() -> Self {
-        let pid = unsafe { libc::getpid() };
+        let pid = nix::unistd::getpid().as_raw();
         STATE.with_borrow_mut(|slot| {
             assert!(slot.is_none(), "native observation is already active");
             *slot = Some(State {
@@ -223,9 +209,8 @@ impl Guard {
         );
         assert_eq!(guard.trace(), [Event::SignalProbe(pid, 0)]);
         with_state(|state| state.mode = Mode::LookupProbe).expect("lookup probe state");
-        let result = Call::capture(unsafe { libc::getpgid(0) });
-        assert_eq!(result.returned, -1);
-        assert_eq!(result.errno, PROBE_ERRNO);
+        let result = nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(0)));
+        assert_eq!(result, Err(Errno::from_raw(PROBE_ERRNO)));
         assert_eq!(
             guard.trace(),
             [Event::SignalProbe(pid, 0), Event::Lookup(0)]
@@ -244,7 +229,7 @@ impl Guard {
             "unexpected native operations during spawn"
         );
         assert!(leader > 1 && group == leader && member > 1 && member != leader);
-        assert_ne!(group, unsafe { libc::getpgrp() });
+        assert_ne!(group, nix::unistd::getpgrp().as_raw());
         assert_eq!(peek(leader), Ok(None));
         assert_eq!(peek(member), Ok(None));
         assert_eq!(group_of(leader), Ok(group));
@@ -281,11 +266,18 @@ impl Drop for Guard {
     }
 }
 
-// SAFETY: These executable-local definitions match their corresponding libc
-// symbols. Native forwarding bypasses them, including all fixture-side waits.
+// The definitions below replace libc's for this whole executable, including
+// std and every dependency. Each has libc's signature and passes its arguments
+// on unchanged, or fails without touching them. Native forwarding bypasses the
+// definitions, and so do all fixture-side waits.
+
+#[expect(
+    unsafe_code,
+    reason = "replaces the libc symbol to observe its callers"
+)]
 #[unsafe(no_mangle)]
-unsafe extern "C" fn kill(selector: pid_t, signal: c_int) -> c_int {
-    let incoming_errno = unsafe { *errno() };
+extern "C" fn kill(selector: pid_t, signal: c_int) -> c_int {
+    let incoming_errno = Errno::last_raw();
     with_state(|state| {
         let (event, call) = match &mut state.mode {
             Mode::SignalProbe(pid) if (selector, signal) == (*pid, 0) => (
@@ -312,9 +304,13 @@ unsafe extern "C" fn kill(selector: pid_t, signal: c_int) -> c_int {
     .restore()
 }
 
+#[expect(
+    unsafe_code,
+    reason = "replaces the libc symbol to observe its callers"
+)]
 #[unsafe(no_mangle)]
-unsafe extern "C" fn getpgid(pid: pid_t) -> pid_t {
-    let incoming_errno = unsafe { *errno() };
+extern "C" fn getpgid(pid: pid_t) -> pid_t {
+    let incoming_errno = Errno::last_raw();
     let denied = with_state(|state| {
         state.record(Event::Lookup(pid));
         Call::denied(if matches!(state.mode, Mode::LookupProbe) && pid == 0 {
@@ -325,15 +321,23 @@ unsafe extern "C" fn getpgid(pid: pid_t) -> pid_t {
     });
     match denied {
         Some(call) => call.restore(),
-        None => unsafe {
-            *errno() = incoming_errno;
+        None => {
+            Errno::set_raw(incoming_errno);
             real::getpgid(pid)
         },
     }
 }
 
+/// # Safety
+///
+/// As for libc's waitid: `info` is null or points to a writable `siginfo_t`.
+#[expect(
+    unsafe_code,
+    reason = "replaces the libc symbol to observe its callers"
+)]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn waitid(kind: idtype_t, id: id_t, info: *mut siginfo_t, flags: c_int) -> c_int {
+    // SAFETY: the caller meets the same requirement.
     let call = Call::capture(unsafe { real::waitid(kind, id, info, flags) });
     with_state(|state| {
         state.record(Event::Observe {
@@ -346,15 +350,23 @@ unsafe extern "C" fn waitid(kind: idtype_t, id: id_t, info: *mut siginfo_t, flag
     call.restore()
 }
 
+/// # Safety
+///
+/// As for libc's waitpid: `status` is null or points to a writable `c_int`.
+#[expect(
+    unsafe_code,
+    reason = "replaces the libc symbol to observe its callers"
+)]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn waitpid(pid: pid_t, status: *mut c_int, flags: c_int) -> pid_t {
+    // SAFETY: the caller meets the same requirement.
     let call = Call::capture(unsafe { real::waitpid(pid, status, flags) });
     with_state(|state| state.record(Event::Reap { pid, flags, call }));
     call.restore()
 }
 
 pub(super) fn group_of(pid: pid_t) -> Result<pid_t, c_int> {
-    let call = Call::capture(unsafe { real::getpgid(pid) });
+    let call = Call::capture(real::getpgid(pid));
     if call.returned == -1 {
         Err(call.errno)
     } else {
@@ -362,13 +374,19 @@ pub(super) fn group_of(pid: pid_t) -> Result<pid_t, c_int> {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "a safe wrapper would call the replaced waitid and record this wait"
+)]
 pub(super) fn peek(pid: pid_t) -> Result<Option<NativeExit>, c_int> {
     if pid <= 1 {
         return Err(libc::EINVAL);
     }
     // Retry EINTR without allowing an indefinitely interrupted guard to forward.
     for _ in 0..8 {
+        // SAFETY: siginfo_t is plain integers and pointers, which accept zero.
         let mut info: siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is writable for the whole call.
         let call =
             Call::capture(unsafe { real::waitid(libc::P_PID, pid as id_t, &mut info, PEEK) });
         if call.returned == -1 {
@@ -380,10 +398,11 @@ pub(super) fn peek(pid: pid_t) -> Result<Option<NativeExit>, c_int> {
         if info.si_signo == 0 {
             return Ok(None);
         }
-        if info.si_signo != libc::SIGCHLD || unsafe { info.si_pid() } != pid {
+        // SAFETY: waitid fills in the SIGCHLD fields, and zeroes are valid too.
+        let (waited, status) = unsafe { (info.si_pid(), info.si_status()) };
+        if info.si_signo != libc::SIGCHLD || waited != pid {
             return Err(libc::EINVAL);
         }
-        let status = unsafe { info.si_status() };
         return match info.si_code {
             libc::CLD_EXITED => Ok(Some(NativeExit::Exited(status))),
             libc::CLD_KILLED | libc::CLD_DUMPED => Ok(Some(NativeExit::Signaled(status))),
@@ -394,11 +413,16 @@ pub(super) fn peek(pid: pid_t) -> Result<Option<NativeExit>, c_int> {
 }
 
 // Used only for an already-terminal direct child established by peek().
+#[expect(
+    unsafe_code,
+    reason = "a safe wrapper would call the replaced waitpid and record this wait"
+)]
 pub(super) fn consume(pid: pid_t) -> io::Result<std::process::ExitStatus> {
     use std::os::unix::process::ExitStatusExt;
     let mut status = 0;
     // WNOHANG bounds fallback even if a fixture assertion failed.
     for _ in 0..8 {
+        // SAFETY: `status` is writable for the whole call.
         let call = Call::capture(unsafe { real::waitpid(pid, &mut status, libc::WNOHANG) });
         match call.result() {
             Ok(waited) if waited == pid => return Ok(std::process::ExitStatus::from_raw(status)),
@@ -411,25 +435,36 @@ pub(super) fn consume(pid: pid_t) -> io::Result<std::process::ExitStatus> {
 }
 
 #[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "reaches the kernel without the libc functions replaced above"
+)]
 mod real {
     use super::*;
 
     pub(super) fn prepare() {}
 
-    pub(super) unsafe fn kill(pid: pid_t, signal: c_int) -> c_int {
+    pub(super) fn kill(pid: pid_t, signal: c_int) -> c_int {
+        // SAFETY: kill takes two integers and touches no memory.
         unsafe { libc::syscall(libc::SYS_kill, pid, signal) as c_int }
     }
 
-    pub(super) unsafe fn getpgid(pid: pid_t) -> pid_t {
+    pub(super) fn getpgid(pid: pid_t) -> pid_t {
+        // SAFETY: getpgid takes an integer and touches no memory.
         unsafe { libc::syscall(libc::SYS_getpgid, pid) as pid_t }
     }
 
+    /// # Safety
+    ///
+    /// `info` is null or points to a writable `siginfo_t`.
     pub(super) unsafe fn waitid(
         kind: idtype_t,
         id: id_t,
         info: *mut siginfo_t,
         flags: c_int,
     ) -> c_int {
+        // SAFETY: the kernel writes only to `info`, as the caller allows. It
+        // skips the null usage record.
         unsafe {
             libc::syscall(
                 libc::SYS_waitid,
@@ -442,7 +477,12 @@ mod real {
         }
     }
 
+    /// # Safety
+    ///
+    /// `status` is null or points to a writable `c_int`.
     pub(super) unsafe fn waitpid(pid: pid_t, status: *mut c_int, flags: c_int) -> pid_t {
+        // SAFETY: the kernel writes only to `status`, as the caller allows. It
+        // skips the null usage record.
         unsafe {
             libc::syscall(
                 libc::SYS_wait4,
@@ -456,6 +496,10 @@ mod real {
 }
 
 #[cfg(target_os = "macos")]
+#[expect(
+    unsafe_code,
+    reason = "reaches libSystem's functions behind the ones replaced above"
+)]
 mod real {
     use super::*;
     use std::ffi::{c_void, CStr};
@@ -511,20 +555,25 @@ mod real {
         }
     }
 
-    pub(super) unsafe fn kill(pid: pid_t, signal: c_int) -> c_int {
+    pub(super) fn kill(pid: pid_t, signal: c_int) -> c_int {
         match KILL.get() {
+            // SAFETY: kill takes two integers and touches no memory.
             Some(call) => unsafe { call(pid, signal) },
             None => Call::denied(libc::ENOSYS).restore(),
         }
     }
 
-    pub(super) unsafe fn getpgid(pid: pid_t) -> pid_t {
+    pub(super) fn getpgid(pid: pid_t) -> pid_t {
         match GETPGID.get() {
+            // SAFETY: getpgid takes an integer and touches no memory.
             Some(call) => unsafe { call(pid) },
             None => Call::denied(libc::ENOSYS).restore(),
         }
     }
 
+    /// # Safety
+    ///
+    /// `info` is null or points to a writable `siginfo_t`.
     pub(super) unsafe fn waitid(
         kind: idtype_t,
         id: id_t,
@@ -532,13 +581,18 @@ mod real {
         flags: c_int,
     ) -> c_int {
         match WAITID.get() {
+            // SAFETY: the caller meets the same requirement.
             Some(call) => unsafe { call(kind, id, info, flags) },
             None => Call::denied(libc::ENOSYS).restore(),
         }
     }
 
+    /// # Safety
+    ///
+    /// `status` is null or points to a writable `c_int`.
     pub(super) unsafe fn waitpid(pid: pid_t, status: *mut c_int, flags: c_int) -> pid_t {
         match WAITPID.get() {
+            // SAFETY: the caller meets the same requirement.
             Some(call) => unsafe { call(pid, status, flags) },
             None => Call::denied(libc::ENOSYS).restore(),
         }

@@ -49,6 +49,10 @@ impl Picture {
 
     /// Copy a shared memory buffer. A buffer with a scale keeps one pixel for each unit of the
     /// surface, because the output's scale is 1.
+    #[expect(
+        unsafe_code,
+        reason = "Smithay lends the app's memory as a raw pointer, because the app can write to it"
+    )]
     pub(crate) fn copy(buffer: &WlBuffer, scale: i32) -> anyhow::Result<Self> {
         with_buffer_contents(buffer, |pool, length, spec| {
             // SAFETY: Smithay maps `length` bytes at `pool` for the duration of this call, and
@@ -61,6 +65,10 @@ impl Picture {
 
     /// # Safety
     /// `pool` must be valid for reads of `length` bytes. The app can change them at any time.
+    #[expect(
+        unsafe_code,
+        reason = "a slice of the pool would promise that the app does not write to it"
+    )]
     unsafe fn copy_pool(
         pool: *const u8,
         length: usize,

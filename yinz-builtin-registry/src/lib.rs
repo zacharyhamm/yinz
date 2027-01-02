@@ -1,5 +1,7 @@
 //! Supported builtin plugin tags and pane policies.
 
+#![forbid(unsafe_code)]
+
 /// Private first argument for running a registered SDK builtin in a child.
 pub const BUILTIN_SDK_RUNNER_ARG: &str = "--builtin-sdk-runner";
 

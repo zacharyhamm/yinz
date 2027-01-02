@@ -1,4 +1,7 @@
 //! Independent native payloads. See docs/render-profiling.md for interpretation.
+
+#![forbid(unsafe_code)]
+
 mod frames;
 
 use nix::sys::time::TimeValLike;

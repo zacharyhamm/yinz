@@ -1,9 +1,13 @@
 //! Stationary directory fixtures. Only the exact child tests change cwd or permissions.
+#[cfg(target_os = "linux")]
+use super::super::paths::binding::physical;
 use super::super::paths::binding::{
     bind, Binding, Completion, Directory, Event, Gap, Initial, Mode, Operands, Pass, Probe,
     Refusal, Relation, Role, Source,
 };
 use super::*;
+#[cfg(target_os = "linux")]
+use nix::sched::{unshare, CloneFlags};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     Arc, Mutex,
@@ -37,7 +41,7 @@ fn sources() -> Vec<Source> {
         let mut sources = Vec::new();
         let cwd = File::open(".").unwrap();
         let fd = cwd.as_raw_fd();
-        let complete = audit::probe(fd, c"", libc::AT_EMPTY_PATH, audit::DUAL)
+        let complete = audit::probe(cwd.as_fd(), c"", libc::AT_EMPTY_PATH, audit::DUAL)
             .is_ok_and(|st| st.stx_mask & 0x101 == 0x101 && audit::mount(&st).is_some());
         if !available(complete, "statx object and mount identity") {
             return sources;
@@ -48,7 +52,7 @@ fn sources() -> Vec<Source> {
         ) {
             sources.push(PRIMARY);
         }
-        let isolated = std::thread::spawn(|| unsafe { libc::unshare(libc::CLONE_FS) == 0 })
+        let isolated = std::thread::spawn(|| unshare(CloneFlags::CLONE_FS).is_ok())
             .join()
             .unwrap();
         if available(isolated, "private cwd") {
@@ -105,6 +109,7 @@ impl Calls {
             let mut log = log.lock().unwrap();
             match event {
                 Event::Native(Request { fd, call, .. }, result) => {
+                    let fd = fd.as_raw_fd();
                     assert_eq!(std::thread::current().id(), caller);
                     match call {
                         Call::OpenAt { name, flags } => {
@@ -113,10 +118,9 @@ impl Calls {
                                 panic!("{name:?} {result:?}")
                             };
                             let raw = dir.as_raw_fd();
-                            assert_eq!(
-                                unsafe { libc::fcntl(raw, libc::F_GETFD) } & libc::FD_CLOEXEC,
-                                libc::FD_CLOEXEC
-                            );
+                            assert!(rustix::io::fcntl_getfd(&*dir)
+                                .unwrap()
+                                .contains(rustix::io::FdFlags::CLOEXEC));
                             #[cfg(target_os = "linux")]
                             if name == c"/proc/thread-self/fd" {
                                 assert_eq!(source, PRIMARY);
@@ -289,10 +293,10 @@ fn exercise<'a>(
     let parent_fd = binding.parent().as_raw_fd();
     let root_fd = binding.root().as_raw_fd();
     let mut owners = vec![parent_fd];
-    assert_eq!(held(parent_fd), base.identity);
+    assert_eq!(held(binding.parent()), base.identity);
     if let Some(root) = root {
         assert_ne!(parent_fd, root_fd);
-        assert_eq!(held(root_fd), root.identity);
+        assert_eq!(held(binding.root()), root.identity);
         owners.push(root_fd);
     } else {
         assert_eq!(parent_fd, root_fd);
@@ -614,7 +618,9 @@ fn completion_native_failures() {
                         },
                         Detached => call == Call::Liveness,
                         Identity => call == Call::Stat,
-                        Search => matches!(call, Call::StatAt { .. }) && fd != libc::AT_FDCWD,
+                        Search => {
+                            matches!(call, Call::StatAt { .. }) && fd.as_raw_fd() != libc::AT_FDCWD
+                        },
                         #[cfg(target_os = "linux")]
                         Attachment | Partial => call == Call::Stat,
                         #[cfg(target_os = "macos")]
@@ -883,16 +889,14 @@ fn ordinary_private_cwd_errors() {
         }
         for raw in [
             b"".as_slice(),
-            b"/",
-            b"a\0",
-            b"/a\0b\0",
-            b"(unreachable)/dir\0",
-            b"/a/../b\0",
-            b"//\0",
+            b"a",
+            b"/a\0b",
+            b"(unreachable)/dir",
+            b"/a/../b",
+            b"//",
         ] {
-            assert_eq!(Probe::cwd_bytes(raw, raw.len()), Err(Gap::Malformed));
+            assert_eq!(physical(raw), Err(Gap::Malformed));
         }
-        assert_eq!(Probe::cwd_bytes(b"/\0", 3), Err(Gap::Truncated));
         t.dir.close().unwrap();
     });
 }
@@ -946,7 +950,7 @@ struct RestoreCwd(File);
 
 impl Drop for RestoreCwd {
     fn drop(&mut self) {
-        assert_eq!(unsafe { libc::fchdir(self.0.as_raw_fd()) }, 0);
+        nix::unistd::fchdir(&self.0).unwrap();
     }
 }
 
@@ -1087,7 +1091,7 @@ fn restricted_matrix(census: &Census, control: &Path, ancestor: File) {
     let mut guard = RestrictedMode::new(ancestor, 0o600);
     let denied = |path: &Path| {
         let name = cstr(path.as_os_str().as_bytes());
-        open_at(libc::AT_FDCWD, &name, SEARCH).is_err_and(|e| e == libc::EACCES)
+        open_at(nix::fcntl::AT_FDCWD, &name, SEARCH).is_err_and(|e| e == libc::EACCES)
     };
     if !available(denied(&repo.path), "effective absolute search denial") {
         guard.restore().unwrap();
@@ -1107,8 +1111,8 @@ fn restricted_matrix(census: &Census, control: &Path, ancestor: File) {
             ("tools/detour", &detour),
             ("link/..", &tools),
         ] {
-            let fd = open_at(libc::AT_FDCWD, &cstr(name), SEARCH).unwrap();
-            assert_eq!(held(fd.as_raw_fd()), w.identity);
+            let fd = open_at(nix::fcntl::AT_FDCWD, &cstr(name), SEARCH).unwrap();
+            assert_eq!(held(&fd), w.identity);
         }
         assert_eq!(path_stat(control), accessible.identity);
         assert_eq!(
@@ -1218,7 +1222,7 @@ fn restricted_cwd() {
     const OWNER: &str = "YINZ_BINDING_ANCESTOR";
     let key = |file: &File| {
         let st = file.metadata().unwrap();
-        assert_eq!(st.uid(), unsafe { libc::geteuid() });
+        assert_eq!(st.uid(), nix::unistd::geteuid().as_raw());
         format!("{}:{}", st.dev(), st.ino())
     };
     if std::env::var(CENSUS_MARKER).as_deref() == Ok(NAME) {
@@ -1251,7 +1255,7 @@ fn restricted_cwd() {
         .output()
         .unwrap();
     restore.restore().unwrap();
-    assert_eq!(path_stat(&repo), held(t.repo.as_raw_fd()));
+    assert_eq!(path_stat(&repo), held(&t.repo));
     t.dir.close().unwrap();
     control.close().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1314,12 +1318,13 @@ fn ordinary_initial_disagreement() {
         let probe = hook(|event| {
             if let Event::Native(
                 Request {
-                    fd: libc::AT_FDCWD,
+                    fd,
                     call: Call::StatAt { .. },
                     ..
                 },
                 Ok(Reply::Metadata(m)),
             ) = event
+                && fd.as_raw_fd() == libc::AT_FDCWD
             {
                 m.inode ^= 1;
             }
@@ -1362,17 +1367,14 @@ fn ordinary_proc_thread_table() {
         let slots = controls.each_ref().map(AsRawFd::as_raw_fd);
         let leader = census.inventory();
         let census = std::thread::spawn(move || {
-            // SAFETY: detach only this thread's descriptor table.
-            if !available(
-                unsafe { libc::unshare(libc::CLONE_FILES) } == 0,
-                "private fd table",
-            ) {
+            // Detach only this thread's descriptor table.
+            if !available(unshare(CloneFlags::CLONE_FILES).is_ok(), "private fd table") {
                 return census;
             }
             for (fd, expected) in slots.into_iter().zip([&tools, &tools, &repo, &repo]) {
-                // SAFETY: unshare gave us a separate copy of each owned
-                // control. The original File stays live in the leader.
-                drop(unsafe { OwnedFd::from_raw_fd(fd) });
+                // unshare gave us a separate copy of each owned control. The
+                // original File stays live in the leader.
+                nix::unistd::close(fd).unwrap();
                 assert_eq!(
                     fs::read_link(format!("/proc/self/fd/{fd}")).unwrap(),
                     expected.path

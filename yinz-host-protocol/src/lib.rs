@@ -9,6 +9,8 @@
 //! The terminal emulator produces these types, the thread bus carries them and the screen acts
 //! on them. Keeping them here lets the bus build without the emulator.
 
+#![forbid(unsafe_code)]
+
 pub mod host_query;
 pub mod nested_session;
 pub mod nested_session_contract;

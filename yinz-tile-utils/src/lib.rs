@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 

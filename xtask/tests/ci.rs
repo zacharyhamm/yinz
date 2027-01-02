@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{env, fs, process::Command};
 use yinz_test_support::write_warm_script;
 

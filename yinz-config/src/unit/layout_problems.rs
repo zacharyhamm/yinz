@@ -690,7 +690,6 @@ fn diagnostics_and_transfer_keep_the_directory_of_the_failed_layer() {
 #[cfg(unix)]
 #[test]
 fn a_transfer_skips_a_fifo_in_the_unused_session_folder() {
-    use std::os::unix::ffi::OsStrExt;
     for path in ["layouts/dev.kdl", "layouts/dev.swap.kdl"] {
         let dir = Dir::new();
         dir.write("other/dev.kdl", TAB_LAYOUT);
@@ -698,8 +697,11 @@ fn a_transfer_skips_a_fifo_in_the_unused_session_folder() {
             dir.write("layouts/dev.kdl", TAB_LAYOUT);
         }
         let config = dir.parse(&format!("{}{}", dir.configured(), bound_to(NAMED[0])));
-        let pipe = std::ffi::CString::new(dir.path(path).as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        nix::unistd::mkfifo(
+            &dir.path(path),
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+        .unwrap();
         let sent = config.to_transfer_string(Some(&dir.layouts())).unwrap();
         // Directing the ordinary reader to the FIFO would block the receiver.
         assert_eq!(sent, config.to_string(false).unwrap());

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 
 //! An overlay - a pane placed against the whole session surface, above a tab's own panes, rather

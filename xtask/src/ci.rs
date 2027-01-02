@@ -17,6 +17,7 @@ pub fn main(sh: &Shell, flags: flags::Ci) -> anyhow::Result<()> {
         CiCmd::Check(Check {}) => check(sh),
         CiCmd::Packages(_) => crate::metadata::check_packages(sh),
         CiCmd::Regressions(flags) => crate::regressions::verify(sh, flags.run),
+        CiCmd::Miri(_) => miri(sh),
         CiCmd::PreviousRelease(flags) => previous_release(sh, flags),
         CiCmd::E2e(E2e {
             build: false,
@@ -192,9 +193,7 @@ pub fn build_linux_release(sh: &Shell) -> anyhow::Result<PathBuf> {
     let target_mount = format!("{}:{}", target_dir.display(), target_dir.display());
     let home = format!("HOME={}", cache.join("home").display());
     let cargo_home = format!("CARGO_HOME={}", cache.join("cargo").display());
-    let user = format!("{}:{}", unsafe { libc::getuid() }, unsafe {
-        libc::getgid()
-    });
+    let user = format!("{}:{}", nix::unistd::getuid(), nix::unistd::getgid());
     let image = "yinz-test-builder:trixie-slim";
     cmd!(
         sh,
@@ -394,6 +393,39 @@ fn deno_tests(sh: &Shell) -> anyhow::Result<()> {
     cmd!(sh, "python3 -B -m scripts.check_tool_tests deno {report}")
         .run()
         .context("verify Deno regression inventory")
+}
+
+/// The tests that Miri can run and that reach memory through raw pointers, here or in a crate
+/// that does it for us. Most of the unsafe code left calls the kernel, OpenGL or fontconfig,
+/// which Miri cannot run. docs/UNSAFE.md says what covers that instead.
+const MIRI_SUITES: &[(&str, &str)] = &[
+    ("yinz-sys", "all()"),
+    ("yinz-types", "test(structured_render)"),
+];
+
+fn miri(sh: &Shell) -> anyhow::Result<()> {
+    let _root = sh.push_dir(crate::project_root());
+    // The version of Miri that matches the active nightly, whatever rust-toolchain.toml selects.
+    cmd!(sh, "rustup run nightly cargo miri --version")
+        .quiet()
+        .run()
+        .context(
+            "Miri needs a nightly toolchain: rustup toolchain install nightly --component miri,rust-src",
+        )?;
+    let mut failed = Vec::new();
+    for (package, filter) in MIRI_SUITES {
+        // Miri runs one thread at a time, so separate test processes are what makes it bearable.
+        let suite = cmd!(
+            sh,
+            "rustup run nightly cargo miri nextest run --no-fail-fast -p {package} -E {filter}"
+        );
+        if let Err(error) = suite.run() {
+            eprintln!("{error}");
+            failed.push(*package);
+        }
+    }
+    anyhow::ensure!(failed.is_empty(), "Miri failed: {}", failed.join(", "));
+    Ok(())
 }
 
 /// Run every phase of the local merge gate so one failure cannot hide another.

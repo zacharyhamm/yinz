@@ -1,4 +1,5 @@
 use super::*;
+use nix::unistd::{getpid, getppid};
 use tokio::sync::{mpsc, oneshot};
 
 struct JobChange {
@@ -50,15 +51,16 @@ impl LaunchGuard {
         let result = (|| -> Result<Run> {
             let context = LaunchContext::current(executable, arguments)?;
             let socket = supervisor_socket(sockets);
-            let sid = unsafe { libc::getsid(0) };
+            let sid = nix::unistd::getsid(None)
+                .context("read the session leader")?
+                .as_raw();
             let host_pid = std::env::var("YINZ_AGENT_THEME_HOST_PID")
                 .ok()
                 .and_then(|pid| pid.parse::<i32>().ok());
             let current_host = host_pid == Some(sid);
             // login_tty makes a dedicated command its own session leader.
             // With job control, the supervisor is its parent and session leader.
-            let dedicated =
-                unsafe { sid == libc::getpid() || (current_host && sid == libc::getppid()) };
+            let dedicated = sid == getpid().as_raw() || (current_host && sid == getppid().as_raw());
             let local = (socket.is_none() || !current_host)
                 && !matches!(context.target, ExecutionTarget::Remote);
             let id = uuid::Uuid::new_v4();
@@ -163,11 +165,11 @@ impl LaunchGuard {
 // shell may also be both parent and session leader.
 fn legacy_command_pane() -> bool {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let parent = unsafe { libc::getppid() };
-    if parent != unsafe { libc::getsid(0) } {
+    let parent = getppid();
+    if nix::unistd::getsid(None) != Ok(parent) {
         return false;
     }
-    let pid = Pid::from_u32(parent as u32);
+    let pid = Pid::from_u32(parent.as_raw() as u32);
     let mut system = System::new();
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),

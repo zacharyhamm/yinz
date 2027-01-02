@@ -1,9 +1,9 @@
+use nix::fcntl::{openat, readlinkat, AtFlags, OFlag};
+use nix::sys::stat::{fstatat, mkdirat, Mode};
 use std::collections::VecDeque;
-use std::ffi::{CString, OsString};
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions, Permissions};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path};
 
@@ -26,8 +26,7 @@ pub(super) fn ensure(path: &Path) -> io::Result<()> {
         .custom_flags(ANCESTOR_ACCESS | DIRECTORY_FLAGS)
         .open("/")?;
     let mut directory = root.try_clone()?;
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
+    let uid = nix::unistd::geteuid().as_raw();
     #[cfg(target_os = "linux")]
     let unmapped_uid = unmapped_ancestor_uid();
     #[cfg(not(target_os = "linux"))]
@@ -46,40 +45,26 @@ pub(super) fn ensure(path: &Path) -> io::Result<()> {
         if last && part == ".." {
             return Err(io::Error::other("private directory must have a final name"));
         }
-        let name = CString::new(part.as_bytes())?;
-        let mut opened = open_directory(&directory, &name, last);
+        let mut opened = open_directory(&directory, &part, last);
         if opened
             .as_ref()
             .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
         {
-            // SAFETY: the directory descriptor and NUL-terminated name are valid.
-            if unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(error);
-                }
+            match mkdirat(&directory, part.as_os_str(), Mode::S_IRWXU) {
+                Ok(()) | Err(nix::errno::Errno::EEXIST) => {},
+                Err(error) => return Err(error.into()),
             }
-            opened = open_directory(&directory, &name, last);
+            opened = open_directory(&directory, &part, last);
         }
         let child = match opened {
             Ok(child) => child,
             Err(error) if !last => {
                 // Trusted aliases (including macOS /tmp and /var) still traverse checked targets.
-                let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
-                // SAFETY: fstatat initializes metadata on success; the other pointers are valid.
-                if unsafe {
-                    libc::fstatat(
-                        directory.as_raw_fd(),
-                        name.as_ptr(),
-                        metadata.as_mut_ptr(),
-                        libc::AT_SYMLINK_NOFOLLOW,
-                    )
-                } != 0
-                {
+                let Ok(metadata) =
+                    fstatat(&directory, part.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
+                else {
                     return Err(error);
-                }
-                // SAFETY: fstatat succeeded.
-                let metadata = unsafe { metadata.assume_init() };
+                };
                 if metadata.st_mode & libc::S_IFMT != libc::S_IFLNK
                     || !trusted_ancestor_owner(metadata.st_uid, uid, unmapped_uid)
                 {
@@ -89,24 +74,7 @@ pub(super) fn ensure(path: &Path) -> io::Result<()> {
                 if links > 40 {
                     return Err(io::Error::other("too many directory symlinks"));
                 }
-                let mut target = vec![0; libc::PATH_MAX as usize];
-                // SAFETY: the name, directory and writable target buffer remain valid.
-                let length = unsafe {
-                    libc::readlinkat(
-                        directory.as_raw_fd(),
-                        name.as_ptr(),
-                        target.as_mut_ptr().cast(),
-                        target.len(),
-                    )
-                };
-                if length < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if length as usize == target.len() {
-                    return Err(io::Error::other("directory symlink target is too long"));
-                }
-                target.truncate(length as usize);
-                let target = OsString::from_vec(target);
+                let target: OsString = readlinkat(&directory, part.as_os_str())?;
                 for component in Path::new(&target).components().rev() {
                     if component != Component::CurDir {
                         pending.push_front(component.as_os_str().to_owned());
@@ -128,20 +96,16 @@ pub(super) fn ensure(path: &Path) -> io::Result<()> {
     Err(io::Error::other("private directory must have a final name"))
 }
 
-fn open_directory(parent: &File, name: &CString, last: bool) -> io::Result<File> {
+fn open_directory(parent: &File, name: &OsStr, last: bool) -> io::Result<File> {
     // Only the final directory needs a descriptor that supports fchmod.
     let access = if last {
         libc::O_RDONLY
     } else {
         ANCESTOR_ACCESS
     };
-    // SAFETY: parent remains open and name is NUL-terminated. Success transfers a new descriptor.
-    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), access | DIRECTORY_FLAGS) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: openat returned a new owned descriptor.
-    Ok(unsafe { File::from_raw_fd(fd) })
+    // nix has no name for O_SEARCH.
+    let flags = OFlag::from_bits_retain(access | DIRECTORY_FLAGS);
+    Ok(openat(parent, name, flags, Mode::empty())?.into())
 }
 
 #[cfg(target_os = "linux")]

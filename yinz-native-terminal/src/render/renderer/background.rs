@@ -5,9 +5,9 @@ use super::{
     programs::{draw_pass, premultiplied_blending},
     Renderer, GLYPH_STRIDE,
 };
+use crate::render::gl::PixelFormat;
 use crate::render::image_io::Image;
 use anyhow::{anyhow, Result};
-use glow::HasContext;
 
 pub(super) struct Background {
     texture: glow::Texture,
@@ -27,62 +27,57 @@ impl Renderer {
     /// Keep `image` for the frames with [`super::Frame::background`], instead of the last one.
     pub fn set_background(&mut self, image: Option<&Image>) -> Result<()> {
         if let Some(previous) = self.background.take() {
-            unsafe { self.gl.delete_texture(previous.texture) };
+            self.gl.delete_texture(previous.texture);
         }
         let Some(image) = image else { return Ok(()) };
-        unsafe {
-            let limit = self.gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE);
-            if image.width.max(image.height) as i32 > limit {
-                return Err(anyhow!(
-                    "the image is larger than a texture of {limit} pixels"
-                ));
-            }
-            // GL error flags persist across calls. Isolate this upload from earlier draws.
-            while self.gl.get_error() != glow::NO_ERROR {}
-            let texture = self.gl.create_texture().map_err(|e| anyhow!(e))?;
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            for (parameter, value) in [
-                (glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32),
-                (glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32),
-                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32),
-                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32),
-            ] {
-                self.gl
-                    .tex_parameter_i32(glow::TEXTURE_2D, parameter, value);
-            }
-            self.gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA8 as i32,
-                image.width as i32,
-                image.height as i32,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&image.pixels)),
-            );
-            let mut error = self.gl.get_error();
-            if error == glow::NO_ERROR {
-                self.gl.generate_mipmap(glow::TEXTURE_2D);
-                error = self.gl.get_error();
-            }
-            if error != glow::NO_ERROR {
-                self.gl.delete_texture(texture);
-                return Err(anyhow!(
-                    "background texture upload failed (GL error {error:#x})"
-                ));
-            }
-            self.background = Some(Background {
-                texture,
-                size: (image.width, image.height),
-            });
+        let limit = self.gl.max_texture_size();
+        if image.width.max(image.height) as i32 > limit {
+            return Err(anyhow!(
+                "the image is larger than a texture of {limit} pixels"
+            ));
         }
+        // GL error flags persist across calls. Isolate this upload from earlier draws.
+        while self.gl.error() != glow::NO_ERROR {}
+        let texture = self.gl.create_texture()?;
+        self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        for (parameter, value) in [
+            (glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32),
+            (glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32),
+            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32),
+            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32),
+        ] {
+            self.gl
+                .tex_parameter_i32(glow::TEXTURE_2D, parameter, value);
+        }
+        if let Err(error) = self.gl.texture_image(
+            PixelFormat::Rgba,
+            (image.width, image.height),
+            Some(&image.pixels),
+        ) {
+            self.gl.delete_texture(texture);
+            return Err(error);
+        }
+        let mut error = self.gl.error();
+        if error == glow::NO_ERROR {
+            self.gl.generate_mipmap(glow::TEXTURE_2D);
+            error = self.gl.error();
+        }
+        if error != glow::NO_ERROR {
+            self.gl.delete_texture(texture);
+            return Err(anyhow!(
+                "background texture upload failed (GL error {error:#x})"
+            ));
+        }
+        self.background = Some(Background {
+            texture,
+            size: (image.width, image.height),
+        });
         Ok(())
     }
 
     /// Add the image to a target whose pixels are already faded to `opacity`. It fills in the
     /// rest, whether or not the target keeps an alpha channel.
-    pub(super) unsafe fn draw_background(&self, opacity: f32, viewport: (f32, f32)) {
+    pub(super) fn draw_background(&self, opacity: f32, viewport: (f32, f32)) {
         let Some(background) = &self.background else {
             return;
         };
@@ -92,26 +87,24 @@ impl Renderer {
             .zip(quad_corners(left, top, right, bottom))
             .flat_map(|((x, y), (u, v))| [x, y, u, v, 1.0, 1.0, 1.0])
             .collect();
-        unsafe {
-            self.gl.active_texture(glow::TEXTURE0);
-            self.gl
-                .bind_texture(glow::TEXTURE_2D, Some(background.texture));
-            self.gl.blend_color(0.0, 0.0, 0.0, 1.0 - opacity);
-            self.gl.blend_func_separate(
-                glow::CONSTANT_ALPHA,
-                glow::ONE,
-                glow::CONSTANT_ALPHA,
-                glow::ONE,
-            );
-            draw_pass(
-                &self.gl,
-                &self.copy,
-                &vertices,
-                GLYPH_STRIDE,
-                viewport,
-                (0.0, 0.0),
-            );
-            premultiplied_blending(&self.gl);
-        }
+        self.gl.active_texture(glow::TEXTURE0);
+        self.gl
+            .bind_texture(glow::TEXTURE_2D, Some(background.texture));
+        self.gl.blend_color(0.0, 0.0, 0.0, 1.0 - opacity);
+        self.gl.blend_func_separate(
+            glow::CONSTANT_ALPHA,
+            glow::ONE,
+            glow::CONSTANT_ALPHA,
+            glow::ONE,
+        );
+        draw_pass(
+            &self.gl,
+            &self.copy,
+            &vertices,
+            GLYPH_STRIDE,
+            viewport,
+            (0.0, 0.0),
+        );
+        premultiplied_blending(&self.gl);
     }
 }

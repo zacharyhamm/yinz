@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 
 use yinz_integration_tests::{claim_first_terminal_and_wait_for_prompt, keys, start_yinz};

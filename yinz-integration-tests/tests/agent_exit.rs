@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 //! The default `agent_exit` hook over a held agent pane, with real Git repositories.
 //! The view runs from the verified server image, as it does for users.

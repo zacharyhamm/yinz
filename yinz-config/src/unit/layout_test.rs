@@ -3572,6 +3572,18 @@ fn run_plugin_location_parsing() {
 #[cfg(unix)]
 #[test]
 fn env_var_expansion() {
+    let env_vars = [
+        ("TEST_GLOBAL_CWD", "/abs/path"),
+        ("TEST_LOCAL_CWD", "/another/abs"),
+        ("TEST_RELATIVE", "relative"),
+        ("TEST_ABSOLUTE", "/somewhere"),
+        ("HOME", "/home/aram"),
+    ];
+    if yinz_test_support::reexec_test_with(|test| {
+        test.envs(env_vars);
+    }) {
+        return;
+    }
     let raw_layout = r#"
         layout {
             // cwd tests + composition
@@ -3589,39 +3601,15 @@ fn env_var_expansion() {
             pane edit="~/backup/foo.txt"  // -> /home/aram/backup/foo.txt
         }
     "#;
-    let env_vars = [
-        ("TEST_GLOBAL_CWD", "/abs/path"),
-        ("TEST_LOCAL_CWD", "/another/abs"),
-        ("TEST_RELATIVE", "relative"),
-        ("TEST_ABSOLUTE", "/somewhere"),
-        ("HOME", "/home/aram"),
-    ];
-    let mut old_vars = Vec::new();
-    // set environment variables for test, keeping track of existing values.
-    for (key, value) in env_vars {
-        old_vars.push((key, std::env::var(key).ok()));
-        // FIXME: Audit that the environment access only happens in single-threaded code.
-        unsafe { std::env::set_var(key, value) };
-    }
     let layout =
         crate::kdl::layout::from_kdl(raw_layout, Some("layout_file_name".into()), None, None);
-    // restore environment.
-    for (key, opt) in old_vars {
-        match opt {
-            // FIXME: Audit that the environment access only happens in single-threaded code.
-            Some(value) => unsafe { std::env::set_var(key, &value) },
-            // FIXME: Audit that the environment access only happens in single-threaded code.
-            None => unsafe { std::env::remove_var(key) },
-        }
-    }
     let layout = layout.unwrap();
     assert_snapshot!(normalize_layout_debug(format!("{layout:#?}")));
 }
 
 #[test]
 fn env_var_missing() {
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::remove_var("SOME_UNIQUE_VALUE") };
+    assert_eq!(std::env::var_os("SOME_UNIQUE_VALUE"), None);
     let kdl_layout = r#"
         layout {
             cwd "$SOME_UNIQUE_VALUE"

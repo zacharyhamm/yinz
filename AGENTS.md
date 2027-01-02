@@ -65,6 +65,7 @@ See [regression checks](docs/CI_REGRESSIONS.md) for the inventory and
 [Linux desktop](docs/native-terminal.md#real-process-acceptance),
 [browser](docs/PLUGIN_TESTING.md#builtin-web-app) and Docker terminal tests separately.
 Use the [bench skill](.agents/skills/bench/SKILL.md) for render benchmarks.
+Run `cargo x ci miri` (nightly) after changing [unsafe code](docs/UNSAFE.md).
 
 ```sh
 # Docker terminal tests

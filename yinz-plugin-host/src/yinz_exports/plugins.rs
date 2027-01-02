@@ -5,6 +5,7 @@ use crate::plugin_bridge::handle_plugin_crash;
 use crate::plugin_map::PluginEnv;
 use crate::plugin_panes::Surface;
 use crate::{LoadPluginRequest, PaneId, PluginInstruction};
+use jiff::{tz::TimeZone, Timestamp};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -943,27 +944,13 @@ pub(super) fn report_panic(env: &PluginEnv, msg: &str) {
 
 /// Use the host timezone database: an offset alone cannot distinguish CDT from other zones.
 fn local_time(epoch_ms: SignedUnixMillis) -> Result<String> {
-    let seconds = epoch_ms.get().div_euclid(1000);
-    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
-    // SAFETY: both pointers refer to valid storage; localtime_r initializes local on success.
-    let result = unsafe { libc::localtime_r(&seconds, local.as_mut_ptr()) };
-    anyhow::ensure!(!result.is_null(), "local timestamp is out of range");
-    let mut text = [0_u8; 256];
-    // SAFETY: local was initialized above and strftime receives the buffer's actual size.
-    let len = unsafe {
-        libc::strftime(
-            text.as_mut_ptr().cast(),
-            text.len(),
-            c"%b %e, %Y, %l:%M %p %Z".as_ptr(),
-            local.as_ptr(),
-        )
-    };
-    anyhow::ensure!(len > 0, "local date exceeded formatting buffer");
-    Ok(std::str::from_utf8(&text[..len])
-        .context("decoding local date")?
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" "))
+    let at = Timestamp::from_second(epoch_ms.get().div_euclid(1000))
+        .context("local timestamp is out of range")?;
+    // Like libc, use UTC if the host configures no usable time zone. Unlike libc, jiff also counts
+    // a `TZ` with a DST name but no rule (`CET-1CEST`) or under `right/` or `posix/` as unusable.
+    let zone = TimeZone::try_system().unwrap_or(TimeZone::UTC);
+    jiff::fmt::strtime::format("%b %-d, %Y, %-I:%M %p %Z", &at.to_zoned(zone))
+        .context("formatting local date")
 }
 
 pub(super) fn get_local_time(epoch_ms: SignedUnixMillis) -> Result<TypedReply> {

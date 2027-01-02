@@ -1,11 +1,7 @@
+use crate::render::gl::Gl;
 use crate::render::graphics::ShaderDialect;
-use crate::render::renderer::bytemuck_cast;
 use crate::render::renderer::Pass;
-use crate::render::renderer::GLYPH_STRIDE;
-use crate::render::renderer::SOLID_STRIDE;
-use crate::render::renderer::TRAIL_STRIDE;
-use anyhow::{anyhow, Result};
-use glow::HasContext;
+use anyhow::Result;
 
 pub(crate) const SOLID_VERTEX: &str = r#"uniform vec2 u_viewport;
 uniform vec2 u_origin;
@@ -97,152 +93,64 @@ void main() {
 }
 "#;
 
-pub(super) unsafe fn premultiplied_blending(gl: &glow::Context) {
-    unsafe {
-        gl.blend_func_separate(
-            glow::ONE,
-            glow::ONE_MINUS_SRC_ALPHA,
-            glow::ONE,
-            glow::ONE_MINUS_SRC_ALPHA,
-        );
-    }
+pub(super) fn premultiplied_blending(gl: &Gl) {
+    gl.blend_func_separate(
+        glow::ONE,
+        glow::ONE_MINUS_SRC_ALPHA,
+        glow::ONE,
+        glow::ONE_MINUS_SRC_ALPHA,
+    );
 }
 
-pub(super) unsafe fn solid_pass(gl: &glow::Context, program: glow::Program) -> Result<Pass> {
-    unsafe {
-        let pass = Pass {
-            viewport: gl.get_uniform_location(program, "u_viewport"),
-            origin: gl.get_uniform_location(program, "u_origin"),
-            program,
-            vertex_array: gl.create_vertex_array().map_err(|e| anyhow!(e))?,
-            buffer: gl.create_buffer().map_err(|e| anyhow!(e))?,
-        };
-        gl.bind_vertex_array(Some(pass.vertex_array));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(pass.buffer));
-        attribute(gl, program, "a_position", 2, SOLID_STRIDE, 0);
-        attribute(gl, program, "a_color", 3, SOLID_STRIDE, 2 * 4);
-        Ok(pass)
-    }
+fn pass(gl: &Gl, program: glow::Program, inputs: &[(&str, usize)]) -> Result<Pass> {
+    Ok(Pass {
+        viewport: gl.uniform(program, "u_viewport"),
+        origin: gl.uniform(program, "u_origin"),
+        program,
+        vertices: gl.vertex_buffer(program, inputs)?,
+    })
 }
 
-pub(super) unsafe fn trail_pass(gl: &glow::Context, program: glow::Program) -> Result<Pass> {
-    unsafe {
-        let pass = Pass {
-            viewport: gl.get_uniform_location(program, "u_viewport"),
-            origin: gl.get_uniform_location(program, "u_origin"),
-            program,
-            vertex_array: gl.create_vertex_array().map_err(|e| anyhow!(e))?,
-            buffer: gl.create_buffer().map_err(|e| anyhow!(e))?,
-        };
-        gl.bind_vertex_array(Some(pass.vertex_array));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(pass.buffer));
-        attribute(gl, program, "a_position", 2, TRAIL_STRIDE, 0);
-        attribute(gl, program, "a_color", 4, TRAIL_STRIDE, 2 * 4);
-        Ok(pass)
-    }
+/// Vertices of [`super::SOLID_STRIDE`].
+pub(super) fn solid_pass(gl: &Gl, program: glow::Program) -> Result<Pass> {
+    pass(gl, program, &[("a_position", 2), ("a_color", 3)])
 }
 
-pub(super) unsafe fn textured_pass(gl: &glow::Context, program: glow::Program) -> Result<Pass> {
-    unsafe {
-        let pass = Pass {
-            viewport: gl.get_uniform_location(program, "u_viewport"),
-            origin: gl.get_uniform_location(program, "u_origin"),
-            program,
-            vertex_array: gl.create_vertex_array().map_err(|e| anyhow!(e))?,
-            buffer: gl.create_buffer().map_err(|e| anyhow!(e))?,
-        };
-        gl.bind_vertex_array(Some(pass.vertex_array));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(pass.buffer));
-        attribute(gl, program, "a_position", 2, GLYPH_STRIDE, 0);
-        attribute(gl, program, "a_texcoord", 2, GLYPH_STRIDE, 2 * 4);
-        attribute(gl, program, "a_color", 3, GLYPH_STRIDE, 4 * 4);
-        Ok(pass)
-    }
+/// Vertices of [`super::TRAIL_STRIDE`].
+pub(super) fn trail_pass(gl: &Gl, program: glow::Program) -> Result<Pass> {
+    pass(gl, program, &[("a_position", 2), ("a_color", 4)])
 }
 
-pub(super) unsafe fn draw_pass(
-    gl: &glow::Context,
+/// Vertices of [`super::GLYPH_STRIDE`].
+pub(super) fn textured_pass(gl: &Gl, program: glow::Program) -> Result<Pass> {
+    pass(
+        gl,
+        program,
+        &[("a_position", 2), ("a_texcoord", 2), ("a_color", 3)],
+    )
+}
+
+pub(super) fn draw_pass(
+    gl: &Gl,
     pass: &Pass,
     vertices: &[f32],
     stride: i32,
     viewport: (f32, f32),
     origin: (f32, f32),
 ) {
-    unsafe {
-        if vertices.is_empty() {
-            return;
-        }
-        gl.use_program(Some(pass.program));
-        gl.uniform_2_f32(pass.viewport.as_ref(), viewport.0, viewport.1);
-        gl.uniform_2_f32(pass.origin.as_ref(), origin.0, origin.1);
-        gl.bind_vertex_array(Some(pass.vertex_array));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(pass.buffer));
-        gl.buffer_data_u8_slice(
-            glow::ARRAY_BUFFER,
-            bytemuck_cast(vertices),
-            glow::DYNAMIC_DRAW,
-        );
-        let count = vertices.len() as i32 / (stride / 4);
-        gl.draw_arrays(glow::TRIANGLES, 0, count);
+    if vertices.is_empty() {
+        return;
     }
+    let bound = pass.select(gl, viewport, origin);
+    bound.write(vertices);
+    bound.draw(0, vertices.len() as i32 / (stride / 4));
 }
 
-pub(super) unsafe fn attribute(
-    gl: &glow::Context,
-    program: glow::Program,
-    name: &str,
-    size: i32,
-    stride: i32,
-    offset: i32,
-) {
-    unsafe {
-        let location = gl.get_attrib_location(program, name);
-        if let Some(location) = location {
-            gl.enable_vertex_attrib_array(location);
-            gl.vertex_attrib_pointer_f32(location, size, glow::FLOAT, false, stride, offset);
-        }
-    }
-}
-
-pub(super) unsafe fn link(
-    gl: &glow::Context,
+pub(super) fn link(
+    gl: &Gl,
     dialect: ShaderDialect,
     vertex: &str,
     fragment: &str,
 ) -> Result<glow::Program> {
-    unsafe {
-        let program = gl.create_program().map_err(|e| anyhow!(e))?;
-        let mut shaders = Vec::new();
-
-        for (kind, source) in [
-            (glow::VERTEX_SHADER, vertex),
-            (glow::FRAGMENT_SHADER, fragment),
-        ] {
-            let shader = gl.create_shader(kind).map_err(|e| anyhow!(e))?;
-            gl.shader_source(shader, &dialect.source(source));
-            gl.compile_shader(shader);
-            if !gl.get_shader_compile_status(shader) {
-                return Err(anyhow!(
-                    "shader compilation failed: {}",
-                    gl.get_shader_info_log(shader)
-                ));
-            }
-            gl.attach_shader(program, shader);
-            shaders.push(shader);
-        }
-
-        gl.link_program(program);
-        if !gl.get_program_link_status(program) {
-            return Err(anyhow!(
-                "program link failed: {}",
-                gl.get_program_info_log(program)
-            ));
-        }
-        for shader in shaders {
-            gl.detach_shader(program, shader);
-            gl.delete_shader(shader);
-        }
-
-        Ok(program)
-    }
+    gl.link(&dialect.source(vertex), &dialect.source(fragment))
 }

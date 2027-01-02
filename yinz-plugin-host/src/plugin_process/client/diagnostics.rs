@@ -1,6 +1,6 @@
 use std::{
     io,
-    os::fd::AsRawFd,
+    os::fd::AsFd,
     panic::{catch_unwind, AssertUnwindSafe},
 };
 const MAX_ERRORS: usize = 65536;
@@ -60,13 +60,8 @@ pub(super) enum Drain {
     Status,
 }
 
-pub(super) fn queued(pipe: &impl AsRawFd) -> usize {
-    let mut count: libc::c_int = 0;
-    if unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut count) } == 0 {
-        count.max(0) as usize
-    } else {
-        0
-    }
+pub(super) fn queued(pipe: &impl AsFd) -> usize {
+    rustix::io::ioctl_fionread(pipe).map_or(0, |count| count as usize)
 }
 
 impl Diagnostics {

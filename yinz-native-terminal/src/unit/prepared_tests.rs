@@ -1,6 +1,11 @@
 //! `run_prepared` owns its forward for exactly the attachment's lifetime. The forward is served
 //! by this test binary, re-executed as the `ssh` on the prepared environment's `PATH` or as the
 //! helper of a tunnel.
+use nix::{
+    errno::Errno,
+    sys::wait::{waitpid, WaitPidFlag, WaitStatus},
+    unistd::Pid,
+};
 use std::{
     io::{BufRead, BufReader, Write},
     os::unix::net::{UnixListener, UnixStream},
@@ -321,11 +326,8 @@ impl Fixture {
         move || {
             assert!(!socket.exists());
             assert_eq!(
-                nix::sys::wait::waitpid(
-                    nix::unistd::Pid::from_raw(pid),
-                    Some(nix::sys::wait::WaitPidFlag::WNOHANG)
-                ),
-                Err(nix::errno::Errno::ECHILD)
+                waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG)),
+                Err(Errno::ECHILD)
             );
         }
     }
@@ -347,15 +349,16 @@ impl Fixture {
     }
 
     pub(crate) fn alive(&self) -> bool {
-        let mut status = 0;
-        unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) == 0 }
+        self.poll() == Ok(WaitStatus::StillAlive)
     }
 
     /// Killed and waited for by its owner, so no longer this process's child.
     pub(crate) fn reaped(&self) -> bool {
-        let mut status = 0;
-        let result = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
-        result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+        self.poll() == Err(Errno::ECHILD)
+    }
+
+    fn poll(&self) -> nix::Result<WaitStatus> {
+        waitpid(Pid::from_raw(self.pid), Some(WaitPidFlag::WNOHANG))
     }
 
     pub(crate) fn socket(&self) -> &Path {

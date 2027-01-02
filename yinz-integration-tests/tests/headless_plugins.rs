@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 
 //! A plugin gets a pane only when it declares one in `plugin.kdl`. One that does not

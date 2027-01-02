@@ -33,16 +33,15 @@ impl WireTermios {
         // `From<Termios> for libc::termios` hands back the inner struct, which is
         // where the baud rate lives on platforms that keep it out of `c_cflag`.
         let inner: libc::termios = termios.clone().into();
-        let ispeed = unsafe { libc::cfgetispeed(&inner) } as u64;
-        let ospeed = unsafe { libc::cfgetospeed(&inner) } as u64;
+        let (ispeed, ospeed) = yinz_sys::termios::speeds(&inner);
         WireTermios {
             iflag: termios.input_flags.bits() as u64,
             oflag: termios.output_flags.bits() as u64,
             cflag: termios.control_flags.bits() as u64,
             lflag: termios.local_flags.bits() as u64,
             control_chars: termios.control_chars.to_vec(),
-            ispeed,
-            ospeed,
+            ispeed: ispeed as u64,
+            ospeed: ospeed as u64,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             line_discipline: termios.line_discipline,
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -51,7 +50,7 @@ impl WireTermios {
     }
 
     pub fn to_termios(&self) -> nix::sys::termios::Termios {
-        let mut raw: libc::termios = unsafe { std::mem::zeroed() };
+        let mut raw = yinz_sys::termios::zeroed();
         raw.c_iflag = self.iflag as libc::tcflag_t;
         raw.c_oflag = self.oflag as libc::tcflag_t;
         raw.c_cflag = self.cflag as libc::tcflag_t;
@@ -64,10 +63,11 @@ impl WireTermios {
         }
         // After the flag words, never before: on Linux the baud rate is encoded
         // into `c_cflag`, so setting it first would be overwritten above.
-        unsafe {
-            libc::cfsetispeed(&mut raw, self.ispeed as libc::speed_t);
-            libc::cfsetospeed(&mut raw, self.ospeed as libc::speed_t);
-        }
+        yinz_sys::termios::set_speeds(
+            &mut raw,
+            self.ispeed as libc::speed_t,
+            self.ospeed as libc::speed_t,
+        );
         nix::sys::termios::Termios::from(raw)
     }
 }

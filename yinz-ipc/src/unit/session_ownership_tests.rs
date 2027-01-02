@@ -383,12 +383,11 @@ fn process_death_releases_claim() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_full_live_backlog_is_not_reclaimed() {
-    use std::os::fd::AsRawFd;
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("session");
     let listener = UnixListener::bind(&path).unwrap();
-    // Safety: the listener owns this live socket; only its backlog limit changes.
-    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+    // Only the backlog limit changes.
+    rustix::net::listen(&listener, 1).unwrap();
     let _first = crate::consts::ipc_connect(&path).unwrap();
     let _second = crate::consts::ipc_connect(&path).unwrap();
     let owner = SessionOwnership::acquire(&path).unwrap().unwrap();

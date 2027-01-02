@@ -23,11 +23,15 @@ pub(super) fn font_file(path: &Path) -> Option<&'static [u8]> {
     Some(data)
 }
 
+#[expect(unsafe_code, reason = "a mapped file can change under its slice")]
 pub(super) fn map_font_file(path: &Path) -> std::io::Result<&'static [u8]> {
     if !safe_to_map(path) {
         return Ok(Box::leak(std::fs::read(path)?.into_boxed_slice()));
     }
     let file = std::fs::File::open(path)?;
+    // SAFETY: the mapping is never unmapped, and this process cannot write to the file. The system
+    // or an administrator can. Package managers replace a font file by renaming a new one over it,
+    // which leaves the mapped one unchanged.
     match unsafe { memmap2::Mmap::map(&file) } {
         Ok(mapped) => Ok(&**Box::leak(Box::new(mapped))),
         Err(_) => Ok(Box::leak(std::fs::read(path)?.into_boxed_slice())),
@@ -36,11 +40,12 @@ pub(super) fn map_font_file(path: &Path) -> std::io::Result<&'static [u8]> {
 
 #[cfg(unix)]
 pub(super) fn safe_to_map(path: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    unsafe { libc::access(path.as_ptr(), libc::W_OK) != 0 }
+    use nix::{errno::Errno, unistd::AccessFlags};
+    // EINVAL is a path that no file can have.
+    !matches!(
+        nix::unistd::access(path, AccessFlags::W_OK),
+        Ok(()) | Err(Errno::EINVAL)
+    )
 }
 
 /// Windows keeps a mapped file from being overwritten, so a font installer could not update a

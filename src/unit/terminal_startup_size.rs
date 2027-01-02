@@ -1,14 +1,12 @@
 //! Real commands read their assigned geometry before doing any application work.
 use super::*;
-use nix::libc;
 
 #[test]
 fn first_winsize_child() {
     if std::env::var_os("YINZ_FIRST_WINSIZE_CHILD").is_none() {
         return;
     }
-    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-    assert_eq!(unsafe { libc::ioctl(0, libc::TIOCGWINSZ, &mut size) }, 0);
+    let size = rustix::termios::tcgetwinsize(std::io::stdin()).unwrap();
     println!(
         "W={},{},{},{}",
         size.ws_col, size.ws_row, size.ws_xpixel, size.ws_ypixel

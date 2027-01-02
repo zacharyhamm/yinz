@@ -2,6 +2,7 @@
 use super::*;
 use base64::Engine;
 use nix::libc;
+use yinz_sys::child::{ChildSetup, Step};
 use yinz_types::agent::theme::{AgentThemeEvent, AgentThemeSnapshot, Availability, SourceColor};
 
 fn provider_command(root: &Path, executable: &Path, kind: &str) -> Command {
@@ -38,12 +39,21 @@ fn supervised_run(root: &Path, command: &mut Command) -> (Output, AgentThemeSnap
     (output, snapshot.unwrap())
 }
 
+/// Makes the child a session leader that `terminal` controls.
+fn own_terminal(terminal: std::os::fd::OwnedFd) -> [Step; 2] {
+    [
+        Step::NewSession,
+        Step::ControllingTerminal(std::sync::Arc::new(terminal)),
+    ]
+}
+
+/// Runs `command` on a terminal of its own, which uses the command up.
 fn terminal_run(
     command: &mut Command,
     input: &[u8],
     supervisor: Option<std::os::unix::net::UnixListener>,
 ) -> (Output, Option<AgentThemeSnapshot>) {
-    use std::{io::Read, os::unix::process::CommandExt};
+    use std::io::Read;
     let pty = nix::pty::openpty(None, None).unwrap();
     let mut termios = nix::sys::termios::tcgetattr(&pty.slave).unwrap();
     nix::sys::termios::cfmakeraw(&mut termios);
@@ -53,21 +63,11 @@ fn terminal_run(
     command
         .stdin(slave.try_clone().unwrap())
         .stderr(slave.try_clone().unwrap())
-        .stdout(slave);
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+        .stdout(slave.try_clone().unwrap())
+        .child_setup(own_terminal(slave.into()));
     let child = command.spawn().unwrap();
     // Close the Command's slave handles before waiting for PTY EOF.
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    drop(std::mem::replace(command, Command::new("/usr/bin/true")));
     let mut master = std::fs::File::from(pty.master);
     master.write_all(input).unwrap();
     let mut writer = master.try_clone().unwrap();
@@ -729,6 +729,9 @@ fn local_theme_repaints_while_idle_and_keeps_split_csi_intact_through_dedicated_
 
 fn check_local_theme_delivery(legacy: bool, listener_failed: bool) {
     use nix::poll::{poll, PollFd, PollFlags};
+    use nix::sys::signal::{kill, Signal};
+    use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+    use nix::unistd::Pid;
     use std::os::fd::AsFd;
     use std::sync::Arc;
     use yinz_bus::os_input_output::{SupervisorThemeHooks, TerminalSupervision};
@@ -766,14 +769,7 @@ printf '5;42mTEXT'
         // A v2 supervisor accepts a start and cannot return a resolution.
         command.env("YINZ_AGENT_THEME_REF", "abcdef012345");
     }
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    command.child_setup(own_terminal(pty.slave.try_clone().unwrap()));
     let child = command
         .stdin(std::fs::File::from(pty.slave.try_clone().unwrap()))
         .stdout(std::fs::File::from(pty.slave))
@@ -786,14 +782,12 @@ printf '5;42mTEXT'
         master.read_exact(&mut byte).unwrap();
         bytes.push(byte[0]);
     }
-    let mut status = 0;
-    let pid = child.id() as i32;
-    assert_eq!(
-        unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) },
-        pid
-    );
-    assert!(libc::WIFSTOPPED(status));
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    let pid = Pid::from_raw(child.id() as i32);
+    assert!(matches!(
+        waitpid(pid, Some(WaitPidFlag::WUNTRACED)).unwrap(),
+        WaitStatus::Stopped(..)
+    ));
+    kill(pid, Signal::SIGCONT).unwrap();
     let mut inputs = PathInputs::for_root(root.path());
     inputs.socket_dir = Some(root.path().to_owned());
     let paths = Arc::new(RuntimePaths::resolve(&inputs).unwrap());

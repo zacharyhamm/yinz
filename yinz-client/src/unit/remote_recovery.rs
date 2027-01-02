@@ -287,33 +287,32 @@ fn replay_merges_partial_pixel_reports_in_either_order() {
 
 #[test]
 fn recovery_deadline_is_shared_with_bootstrap_and_forwarding_and_cancellation_reaps_children() {
-    if yinz_test_support::reexec_test() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let args = dir.path().join("args");
-    let endpoint = serde_json::json!({ "session_name": "work", "socket": "/remote/work",
-        "yinz_version": yinz_runtime::consts::VERSION,
-        "contract_version": yinz_runtime::consts::CLIENT_SERVER_CONTRACT_VERSION,
-        "bootstrap_version": yinz_runtime::consts::REMOTE_BOOTSTRAP_VERSION,
-    });
-    yinz_test_support::write_warm_script(
-        &dir.path().join("ssh"),
-        r#"
+    let Some(dir) = crate::test_support::isolated_test(|dir, command| {
+        // Written here because the child's PATH has no shell to write it with.
+        yinz_test_support::write_warm_script(
+            &dir.join("ssh"),
+            r#"
 printf '%s\n' "$*" >> "$YINZ_TEST_SSH_ARGS"
 case "$*" in
     *remote-session*) printf '%s\n' "$YINZ_TEST_ENDPOINT" ;;
     *) printf '%s\n' "$$" > "$YINZ_TEST_FORWARD_PID"; read -r blocked ;;
 esac
 "#,
-    );
-    unsafe {
-        std::env::set_var("PATH", dir.path());
-        std::env::set_var("YINZ_SOCKET_DIR", dir.path().join("sockets"));
-        std::env::set_var("YINZ_TEST_SSH_ARGS", &args);
-        std::env::set_var("YINZ_TEST_ENDPOINT", endpoint.to_string());
-        std::env::set_var("YINZ_TEST_FORWARD_PID", dir.path().join("pid"));
-    }
+        );
+        let endpoint = serde_json::json!({ "session_name": "work", "socket": "/remote/work",
+            "yinz_version": yinz_runtime::consts::VERSION,
+            "contract_version": yinz_runtime::consts::CLIENT_SERVER_CONTRACT_VERSION,
+            "bootstrap_version": yinz_runtime::consts::REMOTE_BOOTSTRAP_VERSION,
+        });
+        command
+            .env("PATH", dir)
+            .env("YINZ_SOCKET_DIR", dir.join("sockets"))
+            .env("YINZ_TEST_SSH_ARGS", dir.join("args"))
+            .env("YINZ_TEST_ENDPOINT", endpoint.to_string())
+            .env("YINZ_TEST_FORWARD_PID", dir.join("pid"));
+    }) else {
+        return;
+    };
     for cancel in [false, true] {
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = stop.clone();
@@ -343,7 +342,7 @@ esac
             started.elapsed() < Duration::from_secs(5),
             "the forward must use the attempt's deadline"
         );
-        if let Ok(pid) = std::fs::read_to_string(dir.path().join("pid")) {
+        if let Ok(pid) = std::fs::read_to_string(dir.join("pid")) {
             assert_eq!(
                 nix::sys::signal::kill(
                     nix::unistd::Pid::from_raw(pid.trim().parse().unwrap()),
@@ -353,11 +352,11 @@ esac
             );
         }
     }
-    let calls = std::fs::read_to_string(args).unwrap();
+    let calls = std::fs::read_to_string(dir.join("args")).unwrap();
     assert!(calls.contains("remote-session"));
     assert!(!calls.contains("--create"));
     assert_eq!(
-        std::fs::read_dir(dir.path().join("sockets/client"))
+        std::fs::read_dir(dir.join("sockets/client"))
             .unwrap()
             .count(),
         0

@@ -36,10 +36,8 @@ fn process() {
         let window = std::io::stdin().as_fd().try_clone_to_owned()?;
         run_detached(launch, window, || {
             let null = std::fs::File::open("/dev/null")?;
-            for descriptor in [0, 2] {
-                // SAFETY: both are open, and nothing in this process owns the second.
-                unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&null), descriptor) };
-            }
+            rustix::stdio::dup2_stdin(&null)?;
+            rustix::stdio::dup2_stderr(&null)?;
             Ok(())
         })
     };

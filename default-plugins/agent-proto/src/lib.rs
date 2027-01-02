@@ -1,5 +1,7 @@
 //! Agent models, planning helpers and wire types shared by the host and plugins.
 
+#![forbid(unsafe_code)]
+
 /// The session's reading of a Claude Code hook event, for plugins that link only this crate.
 pub use yinz_agent_runtime as agent;
 pub mod agents;

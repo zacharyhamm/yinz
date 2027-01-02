@@ -10,8 +10,7 @@
 //! what is typed next must not wait for output to drain.
 
 use std::collections::VecDeque;
-use std::io::Write;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -328,23 +327,20 @@ impl Writer {
         if self.session.is_superseded(self.generation) {
             return Ok(Written::Superseded);
         }
-        let mut master = super::broker::borrow_fd(self.session.master_fd());
         loop {
-            return match master.write(bytes) {
+            return match nix::unistd::write(self.session.master(), bytes) {
                 Ok(0) => Ok(Written::Full),
                 Ok(written) => Ok(Written::Bytes(written)),
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(Written::Full),
-                Err(error) => Err(error),
+                Err(Errno::EINTR) => continue,
+                Err(Errno::EAGAIN) => Ok(Written::Full),
+                Err(error) => Err(error.into()),
             };
         }
     }
 
     /// Wait until the terminal may have room. False if that no longer matters.
     fn wait_for_room(&self, stopping: Option<Instant>) -> bool {
-        // SAFETY: `self.session` keeps the master open.
-        let master = unsafe { BorrowedFd::borrow_raw(self.session.master_fd()) };
-        let mut ready = vec![PollFd::new(master, PollFlags::POLLOUT)];
+        let mut ready = vec![PollFd::new(self.session.master(), PollFlags::POLLOUT)];
         let timeout = match stopping {
             Some(deadline) => {
                 let left = deadline.saturating_duration_since(Instant::now());

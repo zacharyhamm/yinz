@@ -157,7 +157,7 @@ impl ButtonCell {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct WireCell {
     pub ch: u32,
     pub fg: u32,
@@ -2140,13 +2140,8 @@ impl<'a> FrameView<'a> {
         if start + len > destination.len() {
             return;
         }
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.buffer.as_ptr().add(at),
-                destination.as_mut_ptr().add(start) as *mut u8,
-                bytes,
-            );
-        }
+        bytemuck::cast_slice_mut::<_, u8>(&mut destination[start..start + len])
+            .copy_from_slice(&self.buffer[at..at + bytes]);
     }
 
     pub fn apply(&self, destination: &mut [WireCell], cols: usize, rows: usize) {

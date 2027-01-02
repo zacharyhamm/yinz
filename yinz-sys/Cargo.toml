@@ -1,0 +1,18 @@
+[package]
+name = "yinz-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe wrappers for operating-system calls that third-party crates leave unsafe"
+
+[lints]
+workspace = true
+
+# Keep this small: the plugin SDK links it.
+[target.'cfg(unix)'.dependencies]
+close_fds = "0.3.2"
+libc = { workspace = true }
+rustix = { workspace = true, features = ["fs", "param", "process", "termios"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

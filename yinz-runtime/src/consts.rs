@@ -58,12 +58,10 @@ pub use crate::shared::set_permissions;
 
 /// The platform's actual socket path capacity, including the trailing NUL.
 #[cfg(unix)]
-pub const YINZ_SOCK_MAX_LENGTH: usize = {
-    // SAFETY: sockaddr_un is a C struct of integers and a character array.
-    // All fields accept zero. Only the array length is used.
-    let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    address.sun_path.len()
-};
+pub const YINZ_SOCK_MAX_LENGTH: usize =
+    // The path is the last field, and nothing pads the structure after it.
+    std::mem::size_of::<libc::sockaddr_un>()
+        - std::mem::offset_of!(libc::sockaddr_un, sun_path);
 #[cfg(not(unix))]
 pub const YINZ_SOCK_MAX_LENGTH: usize = 256;
 

@@ -3,6 +3,7 @@ use std::net::{SocketAddr, TcpListener};
 
 #[test]
 #[ignore = "requires the remote SSH fixture"]
+#[expect(unsafe_code, reason = "test_env picks the PATH that this one extends")]
 fn configured_local_forward_allows_pane_creation_and_reconnection() {
     if yinz_test_support::reexec_test() {
         return;
@@ -32,7 +33,8 @@ fn configured_local_forward_allows_pane_creation_and_reconnection() {
     );
     let mut path = vec![root.path().to_path_buf()];
     path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-    // Only this isolated test process reads the overridden environment.
+    // SAFETY: this process runs only this test, which has started no threads. libtest's main
+    // thread waits for it without reading the environment.
     unsafe {
         std::env::set_var("PATH", std::env::join_paths(path).unwrap());
         std::env::set_var("YINZ_SOCKET_DIR", root.path().join("sockets"));
@@ -53,6 +55,7 @@ fn configured_local_forward_allows_pane_creation_and_reconnection() {
 
 #[test]
 #[ignore = "requires the remote SSH fixture"]
+#[expect(unsafe_code, reason = "test_env sets the directory that this replaces")]
 fn relative_socket_directory_allows_pane_creation_and_reconnection() {
     if yinz_test_support::reexec_test() {
         return;
@@ -63,7 +66,8 @@ fn relative_socket_directory_allows_pane_creation_and_reconnection() {
         .tempdir_in("/tmp")
         .unwrap();
     std::env::set_current_dir(root.path()).unwrap();
-    // Set before the socket dir initializes, in this isolated test process.
+    // SAFETY: this process runs only this test, which has started no threads. libtest's main
+    // thread waits for it without reading the environment.
     unsafe { std::env::set_var("YINZ_SOCKET_DIR", "./sockets") };
 
     assert_pane_forward_lifecycle(None);

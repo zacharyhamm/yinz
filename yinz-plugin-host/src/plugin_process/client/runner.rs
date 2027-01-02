@@ -6,11 +6,11 @@ use anyhow::ensure;
 use std::{
     collections::BTreeMap,
     ffi::{CString, OsStr},
-    io,
     os::unix::ffi::OsStrExt,
 };
-use std::{ffi::OsString, os::unix::process::CommandExt, path::PathBuf};
+use std::{ffi::OsString, path::PathBuf};
 use yinz_plugin_protocol::v1 as v;
+use yinz_sys::child::{ChildSetup, Program, Step};
 
 #[derive(Clone, Copy, Default)]
 pub enum PostcardPolicy {
@@ -61,34 +61,11 @@ pub struct CommandLaunch<'a> {
     pub postcard: PostcardPolicy,
 }
 
-// Keep the immutable backing allocations alive through the pre_exec callback.
-struct Strings {
-    _storage: Vec<CString>,
-    pointers: Vec<*const libc::c_char>,
-}
-// SAFETY: each pointer refers to an immutable CString owned by this same object,
-// or is the null terminator. Moving the vector never relocates its allocations.
-unsafe impl Send for Strings {}
-unsafe impl Sync for Strings {}
-impl Strings {
-    fn new(values: impl Iterator<Item = OsString>) -> Result<Self> {
-        let storage = values
-            .map(|v| CString::new(v.as_bytes()))
-            .collect::<Result<Vec<_>, _>>()
-            .context("NUL in runner command or environment")?;
-        let pointers = storage
-            .iter()
-            .map(|s| s.as_ptr())
-            .chain(std::iter::once(std::ptr::null()))
-            .collect();
-        Ok(Self {
-            _storage: storage,
-            pointers,
-        })
-    }
-    fn as_ptr(&self) -> *const *const libc::c_char {
-        self.pointers.as_ptr()
-    }
+fn strings(values: impl Iterator<Item = OsString>) -> Result<Vec<CString>> {
+    values
+        .map(|v| CString::new(v.as_bytes()))
+        .collect::<Result<_, _>>()
+        .context("NUL in runner command or environment")
 }
 
 struct Candidates {
@@ -107,14 +84,6 @@ fn candidates(program: &Path, root: &Path, path: Option<&OsStr>) -> Candidates {
             .collect()
     };
     Candidates { direct, paths }
-}
-
-fn search_error(prior: i32, next: i32) -> io::Result<i32> {
-    match next {
-        libc::ENOENT | libc::ENOTDIR => Ok(prior),
-        libc::EACCES => Ok(next),
-        other => Err(io::Error::from_raw_os_error(other)),
-    }
 }
 
 impl CommandLaunch<'_> {
@@ -138,33 +107,26 @@ impl CommandLaunch<'_> {
             .map(|p| CString::new(p.as_os_str().as_bytes()))
             .collect::<Result<Vec<_>, _>>()
             .context("invalid executable path")?;
-        let argv = Strings::new(
+        let argv = strings(
             std::iter::once(self.program.as_os_str().to_owned()).chain(self.args.iter().cloned()),
         )?;
-        let envp = Strings::new(self.inherited.into_iter().map(|(mut key, value)| {
+        let envp = strings(self.inherited.into_iter().map(|(mut key, value)| {
             key.push("=");
             key.push(value);
             key
         }))?;
         let mut command = Command::new(self.program);
         command.current_dir(self.root);
-        // SAFETY: all allocation and path preparation happen in the parent. On success
-        // execve never returns. Keep the spawn error pipe usable on every failure.
-        unsafe {
-            command.pre_exec(move || {
-                close_fds::set_fds_cloexec(3, &[]);
-                let mut error = libc::ENOENT;
-                for path in &paths {
-                    libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
-                    let failure = io::Error::last_os_error();
-                    if direct {
-                        return Err(failure);
-                    }
-                    error = search_error(error, failure.raw_os_error().unwrap_or(libc::EIO))?;
-                }
-                Err(io::Error::from_raw_os_error(error))
-            });
-        }
+        let program = if direct {
+            let path = paths.into_iter().next().context("no executable path")?;
+            Program::at(path, argv)
+        } else {
+            Program::search(paths, argv)
+        };
+        command.child_setup([
+            Step::CloseOnExecFrom(3),
+            Step::Exec(program.environment(envp)),
+        ]);
         Ok(command)
     }
 }
@@ -595,14 +557,4 @@ fn plugin_runners_path_candidates() {
     assert_eq!(paths[0], root.join("rel/tool"));
     assert_eq!(paths[1], root.join("tool"));
     assert_eq!(paths[2].as_os_str().as_bytes(), b"/\xff/tool");
-    assert_eq!(
-        search_error(libc::EACCES, libc::ENOENT).unwrap(),
-        libc::EACCES
-    );
-    assert_eq!(
-        search_error(libc::EACCES, libc::ENOEXEC)
-            .unwrap_err()
-            .raw_os_error(),
-        Some(libc::ENOEXEC)
-    );
 }

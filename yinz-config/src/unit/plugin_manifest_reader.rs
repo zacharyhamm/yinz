@@ -116,10 +116,7 @@ fn rejects_an_opened_directory_and_writerless_fifo_before_reading() {
         FileError::NotRegular
     ));
     fs::remove_dir(&path).unwrap();
-    let path = CString::new(path.as_os_str().as_bytes()).unwrap();
-    // SAFETY: path is a live, NUL-terminated string in our temporary directory.
-    let status = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
-    assert_eq!(status, 0, "mkfifo: {}", io::Error::last_os_error());
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
     assert!(matches!(
         file_error(&parent, NAME, label()),
         FileError::NotRegular
@@ -131,10 +128,8 @@ fn opens_close_on_exec() {
     let (dir, parent) = fixture();
     fs::write(dir.path().join(NAME), VALID).unwrap();
     let file = open_manifest(parent.as_fd(), OsStr::new(NAME), label()).unwrap();
-    // SAFETY: file owns the live descriptor and F_GETFD needs no third argument.
-    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
-    assert!(flags >= 0, "fcntl: {}", io::Error::last_os_error());
-    assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    let flags = rustix::io::fcntl_getfd(&file).unwrap();
+    assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
 }
 
 #[test]

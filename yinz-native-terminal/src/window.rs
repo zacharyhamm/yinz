@@ -23,6 +23,7 @@ use crate::platform::Platform;
 use crate::render::atlas::GlyphCache;
 use crate::render::bar_rows::FrameGrid;
 use crate::render::cursor_trail::{CursorTrail, TrailMesh};
+use crate::render::gl::Gl;
 use crate::render::pacing::{usable_refresh, Decision, Pacer};
 use crate::render::renderer::{Band, Frame, Renderer, SwipeSide};
 use crate::render::retained::{blink_active, blink_damage, RetainedScene};
@@ -531,18 +532,20 @@ impl std::fmt::Display for MalformedAttachment {
 
 impl std::error::Error for MalformedAttachment {}
 
-struct AttachedSender(Sender);
+/// A sender, and whether to detach when this wrapper is dropped.
+struct AttachedSender(Sender, bool);
 
 impl AttachedSender {
-    /// The sender, without the detach this wrapper sends when dropped: the caller detaches.
-    fn into_inner(self) -> Sender {
-        let this = std::mem::ManuallyDrop::new(self);
-        // SAFETY: `this` is never dropped, so its only field is moved out exactly once.
-        unsafe { std::ptr::read(&this.0) }
+    fn new(sender: Sender) -> Self {
+        Self(sender, true)
     }
-}
 
-impl AttachedSender {
+    /// The sender, without the detach this wrapper sends when dropped: the caller detaches.
+    fn into_inner(mut self) -> Sender {
+        self.1 = false;
+        self.0.clone()
+    }
+
     fn detach(connection: &Sender, deadline: Instant) {
         if let Ok(mut sender) = connection.lock() {
             if Instant::now() < deadline {
@@ -567,7 +570,9 @@ impl AttachedSender {
 
 impl Drop for AttachedSender {
     fn drop(&mut self) {
-        Self::detach(&self.0, Instant::now() + restart::DETACH_WRITE_LIMIT);
+        if self.1 {
+            Self::detach(&self.0, Instant::now() + restart::DETACH_WRITE_LIMIT);
+        }
     }
 }
 
@@ -819,7 +824,7 @@ impl PendingSwitch {
                 let wake = || wake_reader(id);
                 match connect(&paths, &args, &opts, size, deadline, participation) {
                     Ok(connection) => {
-                        let opened = Ok((connection.name, AttachedSender(connection.sender)));
+                        let opened = Ok((connection.name, AttachedSender::new(connection.sender)));
                         if opened_tx.send(opened).is_ok() && wake() {
                             read_session(connection.receiver, tx, wake, false);
                         }
@@ -3343,7 +3348,7 @@ impl App {
         });
         self.handshake = self.opening_handshake(&self.endpoint);
         let (tx, rx) = reader_queue();
-        let sender = AttachedSender(connection.sender);
+        let sender = AttachedSender::new(connection.sender);
         self.requests.shutdown.install(&sender.0)?;
         let wake_reader = self.wake_reader.clone();
         let id = self.connection_id;
@@ -3438,15 +3443,11 @@ impl App {
         // capability is checked once per window.
         #[cfg(target_os = "linux")]
         let wayland_interfaces = (backend == WindowBackend::Wayland).then(|| {
-            use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-            match event_loop
+            use winit::raw_window_handle::HasDisplayHandle;
+            let display = event_loop
                 .display_handle()
-                .context("get the Wayland display handle")?
-                .as_raw()
-            {
-                RawDisplayHandle::Wayland(handle) => blur::probe_wayland_interfaces(handle.display),
-                other => Err(anyhow!("expected a Wayland display handle, got {other:?}")),
-            }
+                .context("get the Wayland display handle")?;
+            blur::probe_wayland_interfaces(display)
         });
         #[cfg(not(target_os = "linux"))]
         let wayland_interfaces: Option<Result<Vec<String>>> = None;
@@ -3554,24 +3555,23 @@ impl App {
             self.opening = Some(OpeningGeometry::new(backend, correction, Instant::now()));
             self.last_measured_geometry = self.measure_geometry(extent)?;
         }
-        let raw_handle = window
-            .window_handle()
-            .context("get native window handle")?
-            .as_raw();
+        let handle = window.window_handle().context("get native window handle")?;
         let display = config.display();
-        let context = crate::render::graphics::create_context(
-            &display,
-            &config,
-            raw_handle,
-            Platform::current(),
-        )
-        .context("create GPU context")?;
+        let context =
+            crate::render::graphics::create_context(&display, &config, handle, Platform::current())
+                .context("create GPU context")?;
         let width =
             NonZeroU32::new(extent.width).context("zero native window width at creation")?;
         let height =
             NonZeroU32::new(extent.height).context("zero native window height at creation")?;
         let attrs =
-            SurfaceAttributesBuilder::<WindowSurface>::new().build(raw_handle, width, height);
+            SurfaceAttributesBuilder::<WindowSurface>::new().build(handle.as_raw(), width, height);
+        #[expect(
+            unsafe_code,
+            reason = "glutin leaves the validity of a window handle to its caller"
+        )]
+        // SAFETY: the handle borrows the window. `Surfaces` takes both and drops the surface
+        // first.
         let surface = unsafe { display.create_window_surface(&config, &attrs) }
             .context("create GPU surface")?;
         let context = context
@@ -3581,9 +3581,17 @@ impl App {
             .set_swap_interval(&context, SwapInterval::DontWait)
             .context("set GPU swap interval")
             .non_fatal();
+        #[expect(unsafe_code, reason = "glow cannot check the functions it is given")]
+        // SAFETY: this display created the context that is now current, so these are the
+        // addresses of its functions.
         let gl = unsafe {
             glow::Context::from_loader_function_cstr(|symbol| display.get_proc_address(symbol))
         };
+        #[expect(unsafe_code, reason = "no type shows that a context is current")]
+        // SAFETY: nothing has used the new context yet, and only the renderer draws with it.
+        // The app makes no other context current on this thread. `Surfaces` drops the renderer
+        // before the context.
+        let gl = unsafe { Gl::new(gl) };
         let renderer = Renderer::new(gl).context("initialize GPU renderer")?;
         self.configure_pending = true;
         self.surfaces = Some(Surfaces {

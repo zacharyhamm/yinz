@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[cfg(not(feature = "builtin-sdk-fixture"))]

@@ -517,7 +517,7 @@ impl RemoteOpening {
                         }
                         Ok((
                             connection.name,
-                            AttachedSender(connection.sender),
+                            AttachedSender::new(connection.sender),
                             connection.receiver,
                         ))
                     })();

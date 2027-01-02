@@ -1,4 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
+#![forbid(unsafe_code)]
+
 #[path = "v1_conformance/sdk.rs"]
 mod sdk;
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -26,6 +28,8 @@ struct Hooks {
     expire: bool,
     expired: bool,
     waiting: Option<sdk::Waiting>,
+    /// How many waits ended because the runner's stderr was ready.
+    stderr_wakes: usize,
 }
 impl OrderedHooks for Hooks {
     fn live(&mut self, pipe: DiagnosticPipe<'_>) -> Result<()> {
@@ -50,6 +54,13 @@ impl OrderedHooks for Hooks {
     fn observe(&mut self, event: Transfer<'_>) -> Result<()> {
         if self.expire && matches!(event, Transfer::Read(_, Ok(1), _)) {
             self.expired = true
+        }
+        if let Transfer::Poll(writing, [stdin, stdout, stderr], ..) = event {
+            // The guest's stdin is writable almost always. A wait for its reply that watches it
+            // never sleeps, and neither does a write that watches output nobody reads yet.
+            let unread = if writing { stdout } else { stdin };
+            ensure!(unread.revents == 0, "a wait watched a pipe it does not use");
+            self.stderr_wakes += usize::from(stderr.revents != 0);
         }
         Ok(())
     }
@@ -309,6 +320,24 @@ fn v1_lifecycle_one_host_call() -> Result<()> {
             ('<', 8)
         ]
     );
+    p.retire();
+    Ok(())
+}
+/// A closed pipe stays ready for good, so watching it would keep the host from ever sleeping.
+#[test]
+fn v1_closed_stderr_ends_only_one_wait() -> Result<()> {
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", r#"exec 2>/dev/null; exec "$0" normal"#])
+        .arg(env!("CARGO_BIN_EXE_v1_runner"));
+    let mut p = Peer::spawn(command);
+    p.start(false)?;
+    p.call(Operation::Load(Load {
+        configuration: json!({}),
+        initial_render: true,
+    }))?;
+    p.call(Operation::Unload)?;
+    assert!(p.hooks.stderr_wakes <= 1, "{}", p.hooks.stderr_wakes);
     p.retire();
     Ok(())
 }

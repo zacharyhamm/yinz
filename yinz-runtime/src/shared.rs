@@ -29,8 +29,7 @@ pub mod heap_trim {
     pub async fn run_if_requested() {
         if REQUESTED.swap(false, Ordering::Acquire) {
             tokio::task::spawn_blocking(|| {
-                // SAFETY: malloc_trim is thread-safe and accepts any amount of top padding.
-                unsafe { libc::malloc_trim(0) };
+                yinz_sys::heap::trim();
             })
             .await
             .context("join heap trim")

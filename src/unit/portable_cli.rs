@@ -1,4 +1,7 @@
 //! Process-level acceptance: stdin, JSON, live background services, and installation.
+
+#![forbid(unsafe_code)]
+
 use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
@@ -834,15 +837,14 @@ fn underline_metrics_setup_validation_points_to_a_copyable_example() {
 #[cfg(unix)]
 #[test]
 fn underline_metrics_reconfigure_reaches_session_lookup_with_a_fifo_main() {
-    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    use std::os::unix::fs::symlink;
     use std::time::{Duration, Instant};
 
     let dir = tempfile::tempdir().unwrap();
     let regular = dir.path().join("regular.kdl");
     std::fs::write(&regular, "terminal { underline_offset -2; }").unwrap();
     let fifo = dir.path().join("fifo.kdl");
-    let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-    assert_eq!(unsafe { nix::libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
     let regular_link = dir.path().join("regular-link.kdl");
     let fifo_link = dir.path().join("fifo-link.kdl");
     symlink(&regular, &regular_link).unwrap();
@@ -4591,7 +4593,7 @@ plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }
         "{failed}"
     );
     let output = failed["output"].as_str().unwrap();
-    let pids: Vec<i32> = output
+    let pids: Vec<nix::unistd::Pid> = output
         .lines()
         .filter(|line| line.contains("sdk-load fail-reload"))
         .filter_map(|line| {
@@ -4601,16 +4603,15 @@ plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }
                 .next()?
                 .parse()
                 .ok()
+                .map(nix::unistd::Pid::from_raw)
         })
         .collect();
     assert!(!pids.is_empty(), "{output}");
     let retired_by = deadline();
     for pid in pids {
         loop {
-            // Signal zero probes liveness without sending a signal.
-            if unsafe { nix::libc::kill(pid, 0) } == -1
-                && std::io::Error::last_os_error().raw_os_error() == Some(nix::libc::ESRCH)
-            {
+            // No signal only probes liveness.
+            if nix::sys::signal::kill(pid, None) == Err(nix::errno::Errno::ESRCH) {
                 break;
             }
             assert!(

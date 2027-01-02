@@ -6,27 +6,26 @@ use yinz_types::data::{LayoutInfo, SessionConnection};
 #[test]
 fn enclosing_local_session_is_rejected_before_preparation_even_from_a_remote_session() {
     use yinz_process::pty_host::{protocol, PANE_REF_ENV_KEY};
-    if yinz_test_support::reexec_test() {
+    let Some(_dir) = crate::test_support::isolated_test(|dir, command| {
+        command
+            .env("YINZ_SOCKET_DIR", dir)
+            .env("YINZ_TEST_CACHE_DIR", dir.join("cache"))
+            .env(PANE_REF_ENV_KEY, "abcdef012345")
+            .env("YINZ_SESSION_NAME", "stale-owner")
+            // Accepted remote requests must not contact a real SSH host.
+            .env("PATH", dir);
+    }) else {
         return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    unsafe {
-        std::env::set_var("YINZ_SOCKET_DIR", dir.path());
-        std::env::set_var("YINZ_TEST_CACHE_DIR", dir.path().join("cache"));
-        std::env::set_var(PANE_REF_ENV_KEY, "abcdef012345");
-        std::env::set_var("YINZ_SESSION_NAME", "stale-owner");
-        // Accepted remote requests must not contact a real SSH host.
-        std::env::set_var("PATH", dir.path());
-    }
+    };
     std::fs::create_dir_all(protocol::socket_dir(
         crate::test_support::test_paths().socket_dir(),
     ))
     .unwrap();
-    let listener = std::os::unix::net::UnixListener::bind(protocol::socket_path(
+    let supervisor = protocol::socket_path(
         crate::test_support::test_paths().socket_dir(),
         &yinz_types::internal_ids::SupervisorId::new("abcdef012345"),
-    ))
-    .unwrap();
+    );
+    let listener = std::os::unix::net::UnixListener::bind(&supervisor).unwrap();
     let peer = std::thread::spawn(move || {
         for _ in 0..5 {
             let (mut stream, _) = listener.accept().unwrap();
@@ -134,7 +133,8 @@ fn enclosing_local_session_is_rejected_before_preparation_even_from_a_remote_ses
     assert!(format!("{error:#}").contains("bootstrap"));
     peer.join().unwrap();
 
-    unsafe { std::env::set_var(PANE_REF_ENV_KEY, "unavailable") };
+    // Without its supervisor, the pane reference no longer says which session encloses this one.
+    std::fs::remove_file(supervisor).unwrap();
     let args = Default::default();
     let mut local_config = LocalConfig::default();
     let mut local = Sessions::new(
@@ -355,14 +355,13 @@ fn client_loop_rename_updates_current_identity_without_cancelling_preparation() 
         stdin_ansi_parser::StdinAnsiParser, terminal_escapes::ClientTeardown, ClientInstruction,
     };
     use yinz_runtime::channels::{self, SenderWithContext};
-    if yinz_test_support::reexec_test() {
+    let Some(_dir) = crate::test_support::isolated_test(|dir, command| {
+        command
+            .env("PATH", dir)
+            .env(yinz_process::pty_host::PANE_REF_ENV_KEY, "unavailable");
+    }) else {
         return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    unsafe {
-        std::env::set_var("PATH", dir.path());
-        std::env::set_var(yinz_process::pty_host::PANE_REF_ENV_KEY, "unavailable");
-    }
+    };
     for host in [None, Some("host-a".into())] {
         let args = Default::default();
         let mut local_config = LocalConfig::default();
@@ -577,7 +576,11 @@ fn cancellation_does_not_wait_for_a_blocked_worker_and_releases_its_late_result(
     assert!(was_cancelled);
 }
 
-fn blocked_ssh(root: &std::path::Path, phase: &str) -> std::fs::File {
+/// An SSH stub that blocks in `phase`, and the configuration and paths to run it with.
+fn blocked_ssh(
+    root: &std::path::Path,
+    phase: &str,
+) -> (std::fs::File, LocalConfig, Arc<RuntimePaths>) {
     use std::os::unix::fs::OpenOptionsExt;
     let ready = root.join("ready");
     nix::unistd::mkfifo(&ready, nix::sys::stat::Mode::S_IRWXU).unwrap();
@@ -618,13 +621,24 @@ exec sleep 60
     path.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     ));
-    unsafe {
-        std::env::set_var("PATH", std::env::join_paths(path).unwrap());
-        std::env::set_var("YINZ_TEST_PREPARATION_ROOT", root);
-        std::env::set_var("YINZ_TEST_PREPARATION_PHASE", phase);
-        std::env::set_var("YINZ_SOCKET_DIR", root.join("sessions"));
-    }
-    fifo
+    let mut config = LocalConfig::default();
+    config.config.env = EnvironmentVariables::from_data(
+        [
+            (
+                "PATH".to_owned(),
+                std::env::join_paths(path).unwrap().into_string().unwrap(),
+            ),
+            (
+                "YINZ_TEST_PREPARATION_ROOT".to_owned(),
+                root.display().to_string(),
+            ),
+            ("YINZ_TEST_PREPARATION_PHASE".to_owned(), phase.to_owned()),
+        ]
+        .into(),
+    );
+    let paths = RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root)).unwrap();
+    std::fs::create_dir_all(paths.socket_dir()).unwrap();
+    (fifo, config, Arc::new(paths))
 }
 
 fn prepare_blocked_ssh(sessions: &mut Sessions<'_>, fifo: &std::fs::File) -> nix::unistd::Pid {
@@ -660,17 +674,13 @@ fn ssh_child_is_reaped(pid: nix::unistd::Pid) -> bool {
 
 #[test]
 fn shutdown_and_drop_reap_active_and_cancelled_preparation_children() {
-    if yinz_test_support::reexec_test() {
-        return;
-    }
     for phase in ["bootstrap", "forward"] {
         let dir = tempfile::tempdir().unwrap();
-        let fifo = blocked_ssh(dir.path(), phase);
+        let (fifo, mut local_config, paths) = blocked_ssh(dir.path(), phase);
         for drop_sessions in [false, true] {
             let args = Default::default();
-            let mut local_config = LocalConfig::default();
             let mut sessions = Sessions::new(
-                crate::test_support::test_paths(),
+                paths.clone(),
                 Some("host".into()),
                 "source".into(),
                 &args,
@@ -769,11 +779,10 @@ fn fatal_client_exit_reaps_preparation_children() {
         }
         let root =
             std::path::PathBuf::from(std::env::var_os("YINZ_TEST_PREPARATION_ROOT").unwrap());
-        let fifo = blocked_ssh(&root, &phase);
+        let (fifo, mut local_config, paths) = blocked_ssh(&root, &phase);
         let args = Default::default();
-        let mut local_config = LocalConfig::default();
         let mut sessions = Sessions::new(
-            crate::test_support::test_paths(),
+            paths,
             Some("host".into()),
             "source".into(),
             &args,
@@ -788,7 +797,7 @@ fn fatal_client_exit_reaps_preparation_children() {
             .lock()
             .unwrap()
             .push(prepare_blocked_ssh(&mut sessions, &fifo));
-        assert_eq!(unsafe { nix::libc::atexit(check_reaped) }, 0);
+        crate::test_support::at_exit(check_reaped);
         let os = FakeClientOsApi::new().capturing_stdout();
         let (tx, rx) = channels::unbounded();
         let instruction = if std::env::var_os("YINZ_TEST_FATAL_EXIT_REASON").is_some() {
@@ -1428,17 +1437,16 @@ fn local_switch_options_exclude_the_source_layout_and_reload_without_losing_cli_
         data::{InputMode, SessionConnection},
         input::options::Options,
     };
-    if yinz_test_support::reexec_test() {
+    let Some(dir) = crate::test_support::isolated_test(|dir, command| {
+        command
+            .env("YINZ_SOCKET_DIR", dir)
+            .env(yinz_process::pty_host::PANE_REF_ENV_KEY, "unavailable");
+    }) else {
         return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    unsafe {
-        std::env::set_var("YINZ_SOCKET_DIR", dir.path());
-        std::env::set_var(yinz_process::pty_host::PANE_REF_ENV_KEY, "unavailable");
-    }
+    };
     std::fs::create_dir_all(crate::test_support::test_paths().socket_dir()).unwrap();
-    let config = dir.path().join("config.kdl");
-    let theme_dir = dir.path().join("themes");
+    let config = dir.join("config.kdl");
+    let theme_dir = dir.join("themes");
     std::fs::create_dir(&theme_dir).unwrap();
     std::fs::write(
         theme_dir.join("custom.kdl"),
@@ -1467,7 +1475,7 @@ fn local_switch_options_exclude_the_source_layout_and_reload_without_losing_cli_
         std::fs::write(&config, "").unwrap();
         let args = CliArgs {
             config: Some(config.clone()),
-            config_dir: Some(dir.path().into()),
+            config_dir: Some(dir.clone()),
             command,
             layout_string: Some("default_mode \"locked\"\nlayout { pane; }".into()),
             ..Default::default()
@@ -1633,12 +1641,10 @@ fn legacy_remote_bootstrap_signals_restore_the_terminal_and_clean_up_children() 
     use std::{
         fs::File,
         io::{BufRead, Read, Write},
-        os::{
-            fd::AsFd,
-            unix::{fs::OpenOptionsExt, process::CommandExt},
-        },
+        os::{fd::AsFd, unix::fs::OpenOptionsExt},
         process::{Command, Stdio},
     };
+    use yinz_sys::child::{ChildSetup, Step};
     const PHASE: &str = "YINZ_TEST_RECONNECT_PHASE";
     const TEST: &str = "session_switch::tests::legacy_remote_bootstrap_signals_restore_the_terminal_and_clean_up_children";
     if let Ok(phase) = std::env::var(PHASE) {
@@ -1751,15 +1757,10 @@ exec sleep 60
             .stdin(Stdio::from(pty.slave.try_clone().unwrap()))
             .stdout(Stdio::from(pty.slave.try_clone().unwrap()))
             .stderr(Stdio::from(pty.slave.try_clone().unwrap()));
-        unsafe {
-            command.pre_exec(|| {
-                nix::unistd::setsid()?;
-                if nix::libc::ioctl(0, nix::libc::TIOCSCTTY as _, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        command.child_setup([
+            Step::NewSession,
+            Step::ControllingTerminal(Arc::new(pty.slave.try_clone().unwrap())),
+        ]);
         let mut child = command.spawn().unwrap();
         let pid = Pid::from_raw(child.id() as i32);
         let group = Group(pid);
@@ -2499,15 +2500,20 @@ fn new_remote_prepares_once_and_commits_the_name_returned_by_ssh() {
 /// The value describes the connection that the switch opens, whichever session it leaves.
 #[test]
 fn over_ssh_follows_the_destination_of_a_switch() {
-    if yinz_test_support::reexec_test() {
-        return;
-    }
-    let fixture = SwitchFixture::new();
-    unsafe {
-        std::env::set_var(yinz_process::pty_host::PANE_REF_ENV_KEY, "unavailable");
+    let Some(_dir) = crate::test_support::isolated_test(|dir, command| {
         // Nothing here may contact a real SSH host.
-        std::env::set_var("PATH", fixture.dir.path());
-    }
+        yinz_test_support::write_warm_script(&dir.join("ssh"), "exit 1");
+        let mut path = vec![dir.to_path_buf()];
+        path.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        command
+            .env(yinz_process::pty_host::PANE_REF_ENV_KEY, "unavailable")
+            .env("PATH", std::env::join_paths(path).unwrap());
+    }) else {
+        return;
+    };
+    let fixture = SwitchFixture::new();
     let args = Default::default();
     let os = FakeClientOsApi::new();
     for host in ["host-a", "host-b"] {

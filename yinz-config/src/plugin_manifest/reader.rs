@@ -3,11 +3,12 @@
 use super::{leaf::MAX_SOURCE_BYTES, Excerpt, ManifestTextError};
 #[cfg(test)]
 use super::{parse_manifest, PluginManifest};
+use nix::fcntl::OFlag;
 use std::ffi::{CStr, CString, OsStr};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -100,24 +101,17 @@ fn open_manifest(
         _ => return Err(FileError::NameMismatch),
     }
 
-    let file = open_relative(parent, &name, libc::O_NOFOLLOW).map_err(FileError::Open)?;
+    let file = open_relative(parent, &name, OFlag::O_NOFOLLOW).map_err(FileError::Open)?;
     if !file.metadata().map_err(FileError::Metadata)?.is_file() {
         return Err(FileError::NotRegular);
     }
     Ok(file)
 }
 
-fn open_relative(parent: BorrowedFd<'_>, name: &CStr, extra_flags: i32) -> io::Result<File> {
-    let flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY | extra_flags;
-    // SAFETY: The borrowed descriptor and NUL-terminated name live through
-    // openat, and these flags do not require a mode argument.
-    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: openat returned a fresh descriptor. File takes sole ownership.
-    let file = unsafe { File::from_raw_fd(fd) };
-    Ok(file)
+fn open_relative(parent: BorrowedFd<'_>, name: &CStr, extra_flags: OFlag) -> io::Result<File> {
+    let flags =
+        OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC | OFlag::O_NOCTTY | extra_flags;
+    Ok(nix::fcntl::openat(parent, name, flags, nix::sys::stat::Mode::empty())?.into())
 }
 
 pub(super) fn read_provider(
@@ -128,7 +122,7 @@ pub(super) fn read_provider(
     // Nested names and contained links are valid. Check the actual descriptor
     // against the confirmed endpoint before consuming any bytes.
     let name = CString::new(name)?;
-    let mut file = open_relative(parent, &name, 0)?;
+    let mut file = open_relative(parent, &name, OFlag::empty())?;
     let actual = super::paths::native::held_file(file.as_fd())?;
     if actual.file_type != libc::S_IFREG || actual.agrees(expected) != Ok(true) {
         return Err(io::Error::other(

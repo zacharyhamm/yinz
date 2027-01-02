@@ -1,4 +1,7 @@
 //! Disposable process-level regressions for deletion and same-name resurrection.
+
+#![forbid(unsafe_code)]
+
 use interprocess::local_socket::traits::Listener;
 use std::{
     fs,
@@ -482,29 +485,9 @@ fn startup_traces_identify_processes_and_stages_without_config_values() {
 
 #[cfg(target_os = "linux")]
 fn server_pid(session: &Session) -> Option<i32> {
-    use nix::libc;
-    use std::os::fd::AsRawFd;
+    use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
     let socket = std::os::unix::net::UnixStream::connect(session.socket()).unwrap();
-    let mut credentials = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut size = std::mem::size_of_val(&credentials) as libc::socklen_t;
-    // Both pointers refer to initialized, correctly sized values for SO_PEERCRED.
-    assert_eq!(
-        unsafe {
-            libc::getsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut credentials as *mut libc::ucred).cast(),
-                &mut size,
-            )
-        },
-        0
-    );
-    Some(credentials.pid)
+    Some(getsockopt(&socket, PeerCredentials).unwrap().pid())
 }
 #[cfg(not(target_os = "linux"))]
 fn server_pid(_session: &Session) -> Option<i32> {

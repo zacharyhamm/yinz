@@ -104,11 +104,8 @@ struct Prompt {
 }
 impl Prompt {
     fn new(dir: &Path) -> Self {
-        use std::{
-            io::Read,
-            os::unix::process::CommandExt,
-            process::{Command, Stdio},
-        };
+        use std::{io::Read, process::Command, sync::Arc};
+        use yinz_sys::child::{ChildSetup, Step};
         let pty = nix::pty::openpty(None, None).unwrap();
         let slave = std::fs::File::from(pty.slave);
         let original = nix::sys::termios::tcgetattr(&slave).unwrap();
@@ -120,20 +117,13 @@ impl Prompt {
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave.try_clone().unwrap());
-        // SAFETY: only async-signal-safe session/terminal syscalls run after fork.
-        unsafe {
-            cmd.pre_exec(|| {
-                if nix::libc::setsid() < 0 || nix::libc::ioctl(0, nix::libc::TIOCSCTTY as _, 0) < 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        cmd.child_setup([
+            Step::NewSession,
+            Step::ControllingTerminal(Arc::new(slave.try_clone().unwrap().into())),
+        ]);
         let child = cmd.spawn().unwrap();
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        // The command's copies of the slave would keep the reader from seeing the end.
+        drop(cmd);
         let master = std::fs::File::from(pty.master);
         let mut read = master.try_clone().unwrap();
         let output = yinz_test_support::Watched::new(Vec::new());
@@ -225,6 +215,13 @@ fn set_password_pty_confirmation_no_echo_and_ctrl_c_restores_terminal() {
     {
         let mut prompt = Prompt::new(temp.path());
         prompt.wait("Web password");
+        // The handler has to stop the prompt itself. A prompt that runs on beside it can turn
+        // echo off again after the terminal was restored, and leave the shell without echo.
+        #[cfg(target_os = "linux")]
+        {
+            let threads = std::fs::read_dir(format!("/proc/{}/task", prompt.child.id())).unwrap();
+            assert_eq!(threads.count(), 1, "the prompt shares its process");
+        }
         prompt.input(b"\x03");
         prompt.wait("Password entry cancelled");
         assert_eq!(prompt.child.wait().unwrap().code(), Some(130));

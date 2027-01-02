@@ -1,5 +1,6 @@
 //! Synchronous action dispatch over the thread bus, shared by the server and plugin host.
 
+#![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod completion;

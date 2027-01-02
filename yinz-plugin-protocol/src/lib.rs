@@ -4,6 +4,8 @@
 //! the `supervisor` module for child and process-group cleanup and owned
 //! nonblocking standard streams.
 
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 mod action_versions;
 mod binary_data;
 mod command;

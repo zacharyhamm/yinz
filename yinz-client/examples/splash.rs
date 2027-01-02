@@ -1,5 +1,8 @@
 //! Preview the startup animation: cargo run -p yinz-client --example splash
 //! Add --light for Ayu Light instead of Dracula, or --frames to emit frames without pacing.
+
+#![forbid(unsafe_code)]
+
 #[path = "../src/splash/geometry.rs"]
 mod geometry;
 #[path = "../src/splash/outlines.rs"]

@@ -1,7 +1,11 @@
 //! Executable pinning and bounded subprocess supervision.
+use rustix::{
+    fs::{fcntl_getfl, fcntl_setfl, OFlags},
+    process::{kill_process_group, Pid, Signal},
+};
 use std::{
     io::{Read, Write},
-    os::{fd::AsRawFd, unix::process::CommandExt},
+    os::{fd::AsFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -178,24 +182,19 @@ impl Drop for Reap {
     fn drop(&mut self) {
         // All worker descendants share this process group.
         if self.1 {
-            unsafe {
-                libc::kill(-(self.0.id() as i32), libc::SIGKILL);
-            }
+            let _ = kill_process_group(Pid::from_child(&self.0), Signal::KILL);
         }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
 
-fn nonblocking(fd: &impl AsRawFd) -> Result<()> {
+fn nonblocking(fd: &impl AsFd) -> Result<()> {
     // These are our newly created pipes, with no other users of their flags.
-    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0
-        || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-    {
-        return Err(std::io::Error::last_os_error()).context("set worker pipe nonblocking");
-    }
-    Ok(())
+    fcntl_getfl(fd)
+        .and_then(|flags| fcntl_setfl(fd, flags | OFlags::NONBLOCK))
+        .map_err(std::io::Error::from)
+        .context("set worker pipe nonblocking")
 }
 
 fn drain(pipe: &mut impl Read, bytes: &mut Vec<u8>) -> Result<bool> {
@@ -317,9 +316,11 @@ pub fn supervise_cancel(
         if !stderr_done {
             stderr_done = drain(&mut stderr, &mut errors)?;
         }
-        if let Some(status) = child.0.try_wait().context("wait for worker")?
-            && stdout_done
+        // Reap only once both pipes are done. Until then the leader reserves the number of its
+        // group, which `Reap` signals even if a helper that left the group keeps a pipe open.
+        if stdout_done
             && stderr_done
+            && let Some(status) = child.0.try_wait().context("wait for worker")?
         {
             if !remaining.is_empty() {
                 bail!(

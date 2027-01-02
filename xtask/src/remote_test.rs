@@ -174,9 +174,7 @@ fn build_update_fixture(sh: &Shell, native: bool) -> anyhow::Result<()> {
     };
     let _pd = sh.push_dir(checkout);
     let project_mount = format!("{}:{}", root.display(), root.display());
-    let user = format!("{}:{}", unsafe { libc::getuid() }, unsafe {
-        libc::getgid()
-    });
+    let user = format!("{}:{}", nix::unistd::getuid(), nix::unistd::getgid());
     let home = format!("HOME={}", root.join("target/linux-build/home").display());
     let cargo_home = format!(
         "CARGO_HOME={}",

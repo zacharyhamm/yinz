@@ -3,7 +3,6 @@ use super::*;
 use nix::pty::openpty;
 use nix::sys::stat::fstat;
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, IntoRawFd};
 use std::time::{Duration, Instant};
 
 fn stream_pair() -> (UnixStream, UnixStream) {
@@ -12,9 +11,8 @@ fn stream_pair() -> (UnixStream, UnixStream) {
     UnixStream::pair().expect("socketpair failed")
 }
 
-fn is_cloexec(fd: RawFd) -> bool {
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    let flags = fcntl(borrowed, FcntlArg::F_GETFD).expect("F_GETFD failed");
+fn is_cloexec(fd: impl AsFd) -> bool {
+    let flags = fcntl(&fd, FcntlArg::F_GETFD).expect("F_GETFD failed");
     FdFlag::from_bits_truncate(flags).contains(FdFlag::FD_CLOEXEC)
 }
 
@@ -25,18 +23,18 @@ fn a_handed_off_pty_master_is_usable_by_the_receiver() {
     let (sender, receiver) = stream_pair();
     let pty = openpty(None, &None).expect("openpty failed");
 
-    send_fd(&sender, pty.master.as_fd().as_raw_fd()).expect("send_fd failed");
+    send_fd(&sender, &pty.master).expect("send_fd failed");
     let received = recv_fd(&receiver).expect("recv_fd failed");
 
     // Writing to the received master must show up on the slave, proving it is the
     // same pty and not a copy of something else.
-    let mut master = unsafe { std::fs::File::from_raw_fd(received.into_raw_fd()) };
+    let mut master = std::fs::File::from(received);
     master
         .write_all(b"hello\n")
         .expect("write to master failed");
     master.flush().expect("flush failed");
 
-    let mut slave = unsafe { std::fs::File::from_raw_fd(pty.slave.into_raw_fd()) };
+    let mut slave = std::fs::File::from(pty.slave);
     let mut buf = [0u8; 6];
     slave.read_exact(&mut buf).expect("read from slave failed");
     assert_eq!(&buf, b"hello\n");
@@ -50,11 +48,11 @@ fn received_descriptors_are_close_on_exec() {
     let (sender, receiver) = stream_pair();
     let pty = openpty(None, &None).expect("openpty failed");
 
-    send_fd(&sender, pty.master.as_fd().as_raw_fd()).expect("send_fd failed");
+    send_fd(&sender, &pty.master).expect("send_fd failed");
     let received = recv_fd(&receiver).expect("recv_fd failed");
 
     assert!(
-        is_cloexec(received.as_raw_fd()),
+        is_cloexec(&received),
         "handed-off pty master must not be inheritable across exec"
     );
 }
@@ -70,43 +68,16 @@ fn recv_fd_reports_a_closed_channel_rather_than_blocking() {
     );
 }
 
+/// `recv_fd` also calls this on a descriptor that `MSG_CMSG_CLOEXEC` already marked.
 #[test]
-fn cloexec_helpers_round_trip() {
+fn set_cloexec_is_idempotent() {
     let (sock, _peer) = stream_pair();
-    let fd = sock.as_raw_fd();
-    assert!(is_cloexec(fd), "socketpair was created with SOCK_CLOEXEC");
-    clear_cloexec(fd).expect("clear_cloexec failed");
-    assert!(!is_cloexec(fd));
-    set_cloexec(fd).expect("set_cloexec failed");
-    assert!(is_cloexec(fd));
-}
-
-/// `set_cloexec` returns early when the flag is already set while `clear_cloexec`
-/// always writes, so the two are not symmetric in shape. Both are called on
-/// descriptors whose state we do not know — `recv_fd` calls `set_cloexec` on one
-/// that `MSG_CMSG_CLOEXEC` may already have marked — so both have to be safe to
-/// repeat.
-#[test]
-fn the_cloexec_helpers_are_idempotent() {
-    let (sock, _peer) = stream_pair();
-    let fd = sock.as_raw_fd();
-
-    set_cloexec(fd).expect("set_cloexec failed");
-    set_cloexec(fd).expect("set_cloexec should be repeatable");
-    assert!(
-        is_cloexec(fd),
-        "set_cloexec twice should leave the flag set"
-    );
-
-    clear_cloexec(fd).expect("clear_cloexec failed");
-    clear_cloexec(fd).expect("clear_cloexec should be repeatable");
-    assert!(
-        !is_cloexec(fd),
-        "clear_cloexec twice should leave the flag clear"
-    );
-
-    set_cloexec(fd).expect("set_cloexec failed");
-    assert!(is_cloexec(fd), "the pair should compose back to set");
+    fcntl(&sock, FcntlArg::F_SETFD(FdFlag::empty())).unwrap();
+    assert!(!is_cloexec(&sock));
+    for _ in 0..2 {
+        set_cloexec(&sock).expect("set_cloexec failed");
+        assert!(is_cloexec(&sock));
+    }
 }
 
 /// A peer that sends the sentinel byte without attaching a descriptor — a
@@ -125,8 +96,8 @@ fn a_handoff_that_carries_no_descriptor_is_reported() {
     );
 }
 
-fn send_two_fds(sock: &UnixStream, first: RawFd, second: RawFd) {
-    let fds = [first, second];
+fn send_two_fds(sock: &UnixStream, first: impl AsFd, second: impl AsFd) {
+    let fds = [first.as_fd().as_raw_fd(), second.as_fd().as_raw_fd()];
     let cmsgs = [ControlMessage::ScmRights(&fds)];
     let payload = *b"F";
     let iov = [IoSlice::new(&payload)];
@@ -161,14 +132,14 @@ fn only_the_first_descriptor_of_a_handoff_is_kept() {
         .set_nonblocking(true)
         .expect("set_nonblocking failed on the probe");
 
-    send_two_fds(&sender, pty.master.as_fd().as_raw_fd(), extra.as_raw_fd());
+    send_two_fds(&sender, &pty.master, &extra);
     // Our own copy goes, so the descriptor the kernel installed for `recv_fd` is
     // the only one left holding the probe's peer open.
     drop(extra);
 
     let received = recv_fd(&receiver).expect("recv_fd failed");
     assert!(
-        is_cloexec(received.as_raw_fd()),
+        is_cloexec(&received),
         "the descriptor that was kept must not be inheritable across exec"
     );
 

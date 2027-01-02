@@ -813,14 +813,14 @@ fn queued_palette_close_preserves_replacement_mode_and_preparation() {
     use yinz_types::session_destination::{
         ClientReply, ClientRequest, Destination, Request, SwitchRequest, SwitchTarget,
     };
-    if yinz_test_support::reexec_test() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
-    unsafe {
-        std::env::set_var("YINZ_SOCKET_DIR", dir.path());
-        std::env::set_var("YINZ_TEST_CACHE_DIR", dir.path().join("cache"));
-        std::env::remove_var(yinz_process::pty_host::PANE_REF_ENV_KEY);
+    if yinz_test_support::reexec_test_with(|command| {
+        command
+            .env("YINZ_SOCKET_DIR", dir.path())
+            .env("YINZ_TEST_CACHE_DIR", dir.path().join("cache"))
+            .env_remove(yinz_process::pty_host::PANE_REF_ENV_KEY);
+    }) {
+        return;
     }
     let sockets = &yinz_runtime::RuntimePaths::from_process()
         .unwrap()

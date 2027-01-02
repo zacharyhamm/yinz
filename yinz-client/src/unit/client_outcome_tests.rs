@@ -455,13 +455,11 @@ fn startup_cancellation_stays_armed_until_the_regular_signal_listener_registers(
 
 #[test]
 fn remote_hosts_are_remembered_only_after_a_successful_render() {
-    if yinz_test_support::reexec_test() {
+    let Some(_cache) = crate::test_support::isolated_test(|cache, command| {
+        command.env("YINZ_TEST_CACHE_ROOT", cache);
+    }) else {
         return;
-    }
-    let cache = tempfile::tempdir().unwrap();
-    unsafe {
-        std::env::set_var("YINZ_TEST_CACHE_ROOT", cache.path());
-    }
+    };
     for (host, render, fail) in [
         ("no-render", false, false),
         ("failed-render", true, true),

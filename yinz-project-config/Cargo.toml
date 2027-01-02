@@ -19,6 +19,8 @@ serde_json = { workspace = true }
 # The filesystem readers and writers use these dependencies on non-Wasm targets.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 libc = { workspace = true }
+nix = { workspace = true, features = ["fs", "signal", "user"] }
+yinz-sys = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 

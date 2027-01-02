@@ -8,9 +8,12 @@ description = "A private Wayland display for one app in a Yinz pane (Linux)"
 [lints]
 workspace = true
 
-# The crate is empty on other systems. No workspace crates: `yinz open` passes in its paths.
+# The crate is empty on other systems. Of the workspace it uses only
+# `yinz-sys`: `yinz open` passes in its paths.
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow = { workspace = true }
+# Only to view pixels as bytes. Already locked through the image decoders.
+bytemuck = { version = "1", default-features = false }
 getrandom = { workspace = true }
 log = { workspace = true }
 nix = { workspace = true, features = ["process", "term"] }
@@ -20,12 +23,14 @@ signal-hook = { workspace = true }
 # Exact, because Smithay's API changes between minor releases.
 smithay = { version = "=0.7.1", default-features = false, features = ["wayland_frontend"] }
 tempfile = { workspace = true }
+yinz-sys = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The test app. Already locked through winit.
 libc = { workspace = true }
 wayland-client = { version = "0.31", default-features = false }
 wayland-protocols = { version = "0.32", default-features = false, features = ["client"] }
+rustix = { workspace = true, features = ["process", "stdio"] }
 yinz-test-support = { path = "../yinz-test-support" }
 
 [build-dependencies]

@@ -2,7 +2,7 @@
 //! the plugin. Each client has its own text sizes, and all of them share the shell's pty.
 use super::*;
 use base64::Engine;
-use std::{fs::File, os::fd::AsRawFd};
+use std::fs::File;
 use yinz_types::{
     input::actions::Action,
     keys::{BareKey, KeyWithModifier},
@@ -22,17 +22,7 @@ struct Tty(File);
 impl Tty {
     /// Columns, rows and both pixel sizes.
     fn window(&self) -> (u16, u16, u16, u16) {
-        let mut size = libc::winsize {
-            ws_row: 0,
-            ws_col: 0,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: the descriptor is an open terminal and the ioctl writes one winsize.
-        assert_eq!(
-            unsafe { libc::ioctl(self.0.as_raw_fd(), libc::TIOCGWINSZ, &mut size) },
-            0
-        );
+        let size = rustix::termios::tcgetwinsize(&self.0).unwrap();
         (size.ws_col, size.ws_row, size.ws_xpixel, size.ws_ypixel)
     }
 

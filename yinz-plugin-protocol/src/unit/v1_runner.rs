@@ -1,4 +1,6 @@
 //! Independent, bounded public peer. Deliberately no host session implementation.
+#![forbid(unsafe_code)]
+
 use std::io::{self, Read, Write};
 use yinz_plugin_protocol::{decode_command, decode_typed_reply, v1::*, TypedReply};
 
@@ -490,30 +492,25 @@ fn host_script(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod registry {
     use super::*;
+    use nix::unistd::{alarm, dup2_stdin, getpgrp, pause, Pid};
     use std::{env, fs, os::unix::ffi::OsStrExt};
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     fn hold() -> ! {
         loop {
-            unsafe {
-                libc::pause();
-            }
+            pause();
         }
     }
     pub(super) fn run(mode: &str) -> Result<()> {
         if mode == "registry-test-child" {
-            unsafe {
-                libc::alarm(120);
-            }
-            println!("{} {}", std::process::id(), unsafe { libc::getpgrp() });
+            alarm::set(120);
+            println!("{} {}", std::process::id(), getpgrp());
             io::stdout().flush()?;
             hold()
         }
         // Bound every wait, including an abandoned test rendezvous.
-        unsafe {
-            libc::alarm(45);
-        }
+        alarm::set(45);
         if mode == "registry-member" || mode == "registry-leader" {
-            println!("{}", unsafe { libc::getpgrp() });
+            println!("{}", getpgrp());
             io::stdout().flush()?;
             io::stdin().read_exact(&mut [0])?;
             std::process::exit(23);
@@ -528,21 +525,16 @@ mod registry {
             };
             let fds = fs::read_dir(directory)?
                 .map(|item| {
-                    item.unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .parse::<i32>()
-                        .unwrap()
+                    let item = item.unwrap();
+                    let fd = item.file_name().to_string_lossy().parse::<i32>();
+                    (fd.unwrap(), item.path())
                 })
                 .collect::<Vec<_>>();
-            for fd in fds.into_iter().filter(|fd| *fd > 2) {
-                assert_eq!(
-                    unsafe { libc::fcntl(fd, libc::F_GETFD) },
-                    -1,
-                    "inherited fd {fd}"
-                );
+            // Only an open descriptor has an entry.
+            for (fd, entry) in fds.into_iter().filter(|(fd, _)| *fd > 2) {
+                assert!(fs::symlink_metadata(entry).is_err(), "inherited fd {fd}");
             }
-            assert_eq!(unsafe { libc::getpgrp() }, std::process::id() as i32);
+            assert_eq!(getpgrp(), Pid::this());
         }
         let args = env::args_os()
             .map(|arg| arg.as_bytes().to_vec())
@@ -563,7 +555,8 @@ mod registry {
         }
         if mode == "registry-closed" {
             marker()?;
-            assert_eq!(unsafe { libc::close(0) }, 0);
+            // Close the host's pipe. Nothing reads the replacement.
+            dup2_stdin(fs::File::open("/dev/null")?)?;
             fs::write("closed", b"ready")?;
             hold()
         }
@@ -786,10 +779,9 @@ fn manifest(
     )?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if matches!(mode, "manifest-hang" | "manifest-keyboard") {
-        assert_eq!(unsafe { libc::getpgrp() }, std::process::id() as i32);
-        writeln!(log, "process {} {}", std::process::id(), unsafe {
-            libc::getppid()
-        })?;
+        use nix::unistd::{getpgrp, getppid, Pid};
+        assert_eq!(getpgrp(), Pid::this());
+        writeln!(log, "process {} {}", Pid::this(), getppid())?;
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let _member = if session_test {
@@ -798,9 +790,7 @@ fn manifest(
             process::{Command, Stdio},
         };
         // The supervisor must retire this member even if the leader sees EOF.
-        unsafe {
-            libc::alarm(120);
-        }
+        nix::unistd::alarm::set(120);
         let mut child = Command::new(std::env::current_exe()?)
             .arg("registry-test-child")
             .stdin(Stdio::null())
@@ -810,7 +800,7 @@ fn manifest(
         io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line)?;
         let leader = std::process::id();
         assert_eq!(line.trim(), format!("{} {leader}", child.id()));
-        assert_eq!(unsafe { libc::getpgrp() }, leader as i32);
+        assert_eq!(nix::unistd::getpgrp().as_raw(), leader as i32);
         std::fs::write("group.tmp", format!("{leader} {line}"))?;
         std::fs::rename("group.tmp", "group")?;
         Some(child)

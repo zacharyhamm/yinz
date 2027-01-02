@@ -7,57 +7,61 @@ use nix::{
 };
 use std::{
     io,
-    os::fd::{AsRawFd, RawFd},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::process::CommandExt,
+    },
+    process::Command,
+    sync::Arc,
 };
 use yinz_runtime::errors::prelude::*;
+use yinz_sys::child::{ChildSetup, Step};
 use yinz_types::internal_ids::ProcessId;
 
 pub fn open(size: Option<&Winsize>, termios: Option<&Termios>) -> Result<OpenptyResult> {
     let pty = nix::pty::openpty(size, termios).context("failed to open pty")?;
     // An inherited slave would suppress EOF after the pane's own child exits.
-    super::fdpass::set_cloexec(pty.master.as_raw_fd()).context("failed to protect pty master")?;
-    super::fdpass::set_cloexec(pty.slave.as_raw_fd()).context("failed to protect pty slave")?;
+    super::fdpass::set_cloexec(&pty.master).context("failed to protect pty master")?;
+    super::fdpass::set_cloexec(&pty.slave).context("failed to protect pty slave")?;
     Ok(pty)
 }
 
-nix::ioctl_write_ptr_bad!(tiocswinsz, libc::TIOCSWINSZ, Winsize);
-
-pub fn resize(fd: RawFd, size: &Winsize) -> nix::Result<()> {
-    // SAFETY: the ioctl reads one Winsize, which outlives the call.
-    unsafe { tiocswinsz(fd, size) }.map(|_| ())
+pub fn resize(terminal: impl AsFd, size: &Winsize) -> nix::Result<()> {
+    rustix::termios::tcsetwinsize(
+        terminal,
+        rustix::termios::Winsize {
+            ws_row: size.ws_row,
+            ws_col: size.ws_col,
+            ws_xpixel: size.ws_xpixel,
+            ws_ypixel: size.ws_ypixel,
+        },
+    )
+    .map_err(|error| Errno::from_raw(error.raw_os_error()))
 }
 
-/// Attach the pane terminal and prevent unrelated descriptors from surviving exec.
+/// Attach the child of `command` to the pane terminal and prevent unrelated descriptors from
+/// surviving exec. Job control requires this process to have acquired the terminal in its own
+/// session.
 ///
-/// # Safety
-/// Call only in the child's pre_exec hook, with an open slave descriptor. Job control
-/// requires the parent to have acquired this terminal in its own session.
-pub unsafe fn prepare_child(slave: RawFd, job_control: bool) -> io::Result<()> {
-    unsafe {
-        if job_control {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SIGTTOU must stay ignored until this background group claims the terminal.
-            if libc::tcsetpgrp(slave, libc::getpid()) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            for signal in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
-                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-            for target in [0, 1, 2] {
-                if libc::dup2(slave, target) != target {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-        } else if libc::login_tty(slave) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // Keep std's exec-error pipe usable until exec succeeds.
-        close_fds::set_fds_cloexec(3, &[]);
+/// The command holds the terminal open until it is dropped.
+pub fn attach(command: &mut Command, slave: &OwnedFd, job_control: bool) -> io::Result<()> {
+    let slave = Arc::new(slave.try_clone()?);
+    if job_control {
+        command.process_group(0).child_setup([
+            Step::Foreground {
+                terminal: slave.clone(),
+                required: true,
+            },
+            // The supervisor ignores these, and an ignored signal stays ignored across exec.
+            Step::ResetSignals(vec![libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU]),
+        ]);
+    } else {
+        // Here those signals stay ignored. An agent launcher puts its agent in another group,
+        // which `^Z` could stop, and nothing can wake a pane without job control.
+        command.child_setup([Step::NewSession, Step::ControllingTerminal(slave.clone())]);
     }
+    // Keep std's exec-error pipe usable until exec succeeds.
+    command.child_setup([Step::Stdio(slave), Step::CloseOnExecFrom(3)]);
     Ok(())
 }
 

@@ -136,7 +136,8 @@ impl Remote {
     fn stop(&mut self) {
         if let Some(mut server) = self.server.take() {
             // Git spawns git-daemon, which can spawn connection workers.
-            unsafe { libc::kill(-(server.id() as i32), libc::SIGKILL) };
+            let group = rustix::process::Pid::from_child(&server);
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
             let _ = server.wait();
         }
     }

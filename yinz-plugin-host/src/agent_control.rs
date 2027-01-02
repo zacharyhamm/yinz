@@ -664,7 +664,8 @@ fn materialize_new_project(
     data: &DataAccess,
     progress: &mut NewProjectProgress,
 ) -> Result<SavedProject, String> {
-    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    use std::sync::Arc;
+    use yinz_sys::child::{ChildSetup, Step};
 
     if !plan.parent.is_current() {
         return Err(PARENT_REPLACED.into());
@@ -680,17 +681,12 @@ fn materialize_new_project(
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
         .env_remove("PWD");
-    let directory = child.handle.as_raw_fd();
-    // SAFETY: the hook only calls fchdir and reads errno, which are async-signal-safe, and
-    // `child` keeps the descriptor open until the command has finished.
-    unsafe {
-        git.pre_exec(move || {
-            if libc::fchdir(directory) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    let directory = child
+        .handle
+        .try_clone()
+        .map_err(|error| format!("open project directory: {error}"))?;
+    // The directory may move, so reach it through its descriptor.
+    git.child_setup([Step::Directory(Arc::new(directory.into()))]);
     let output = git
         .output()
         .map_err(|error| format!("initialize project repository: {error}"))?;

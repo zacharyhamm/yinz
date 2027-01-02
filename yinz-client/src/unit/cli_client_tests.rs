@@ -11,14 +11,11 @@ use yinz_ipc::ipc::{
 };
 use yinz_types::input::actions::Action;
 
-fn isolated_socket_dir() -> Option<tempfile::TempDir> {
-    if yinz_test_support::reexec_test() {
-        return None;
-    }
-    let directory = tempfile::tempdir().unwrap();
+fn isolated_socket_dir() -> Option<std::path::PathBuf> {
     // Even fake clients prepare the socket directory before connecting.
-    unsafe { std::env::set_var("YINZ_SOCKET_DIR", directory.path()) };
-    Some(directory)
+    crate::test_support::isolated_test(|directory, command| {
+        command.env("YINZ_SOCKET_DIR", directory);
+    })
 }
 
 fn pipe_action(payload: Option<String>) -> Action {

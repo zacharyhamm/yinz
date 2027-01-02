@@ -70,8 +70,7 @@ impl<'a> Reader<'a> {
         agent: &crate::AgentEnvironment,
         trace: &std::sync::Mutex<crate::report::ReportTrace>,
     ) -> Option<Self> {
-        // SAFETY: geteuid has no preconditions.
-        let uid = unsafe { libc::geteuid() };
+        let uid = nix::unistd::geteuid().as_raw();
         match Self::open(root, agent.ensure_secure_dir, uid) {
             Ok(reader) => Some(reader),
             Err(_) => {

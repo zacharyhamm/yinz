@@ -21,13 +21,13 @@ pub(crate) mod sequential_ssh {
     use super::continuous_typing_metrics::Trace;
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
-    use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
     use yinz_native_terminal::emulation::terminal::TerminalState;
     use yinz_native_terminal::ForwardedWindow;
+    use yinz_sys::child::{ChildSetup, Step};
     use yinz_test_support::{
         remote_fixture::{Identity, Lease},
         remote_link::{relay_forwarders, LinkProfile, Profile, UdpSwitch},
@@ -386,14 +386,7 @@ exec {shim} "$@""#,
                 .stdin(Stdio::null())
                 .stdout(std::fs::File::create(logs.join("stdout")).unwrap())
                 .stderr(std::fs::File::create(&stderr).unwrap());
-            // SAFETY: setsid is async-signal-safe and touches only the forked child.
-            unsafe {
-                command.pre_exec(|| {
-                    nix::unistd::setsid()
-                        .map(drop)
-                        .map_err(std::io::Error::from)
-                });
-            }
+            command.child_setup([Step::NewSession]);
             (command, stderr)
         }
 

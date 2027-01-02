@@ -830,8 +830,7 @@ fn initial_size_child_entry() {
     if std::env::var_os("YINZ_TEST_INITIAL_SIZE_CHILD").is_none() {
         return;
     }
-    let mut size: Winsize = unsafe { std::mem::zeroed() };
-    assert_eq!(unsafe { libc::ioctl(0, libc::TIOCGWINSZ, &mut size) }, 0);
+    let size = rustix::termios::tcgetwinsize(std::io::stdin()).unwrap();
     println!(
         "INITIAL_SIZE={},{},{},{}",
         size.ws_col, size.ws_row, size.ws_xpixel, size.ws_ypixel
@@ -927,11 +926,7 @@ fn transport_registration_applies_the_latest_resize_and_close_forgets_it() {
             PaneTransport::Local(Arc::new(pty.master), TerminalSourceRef::new_opaque()),
         )
         .unwrap();
-    let mut actual: Winsize = unsafe { std::mem::zeroed() };
-    assert_eq!(
-        unsafe { libc::ioctl(pty.slave.as_raw_fd(), libc::TIOCGWINSZ, &mut actual) },
-        0
-    );
+    let actual = rustix::termios::tcgetwinsize(&pty.slave).unwrap();
     assert_eq!(
         (
             actual.ws_col,

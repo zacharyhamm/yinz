@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 
 //! Lifecycle coverage for the `file-finder` plugin.

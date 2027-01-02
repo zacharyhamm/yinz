@@ -13,6 +13,8 @@ yinz-errors = { workspace = true }
 yinz-types = { workspace = true }
 jiff = { workspace = true }
 libc = { workspace = true }
+nix = { workspace = true, features = ["user"] }
+yinz-sys = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 tempfile = { workspace = true }

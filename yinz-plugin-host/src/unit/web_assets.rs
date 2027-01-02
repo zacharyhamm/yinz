@@ -1,7 +1,7 @@
 use super::*;
 #[test]
 fn asset_freezing_confines_paths_and_refuses_links_special_files() {
-    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    use std::os::unix::fs::symlink;
     let temp = tempfile::tempdir().unwrap();
     std::fs::create_dir(temp.path().join("static")).unwrap();
     let source = temp.path().join("plugin.kdl");
@@ -21,9 +21,11 @@ fn asset_freezing_confines_paths_and_refuses_links_special_files() {
     symlink("app.js", temp.path().join("static/leaf.js")).unwrap();
     assert!(load_directory(temp.path(), Some(&source), "static").is_err());
     std::fs::remove_file(temp.path().join("static/leaf.js")).unwrap();
-    let fifo =
-        std::ffi::CString::new(temp.path().join("static/fifo").as_os_str().as_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    nix::unistd::mkfifo(
+        &temp.path().join("static/fifo"),
+        nix::sys::stat::Mode::from_bits_truncate(0o600),
+    )
+    .unwrap();
     assert!(load_directory(temp.path(), Some(&source), "static").is_err());
 }
 #[test]

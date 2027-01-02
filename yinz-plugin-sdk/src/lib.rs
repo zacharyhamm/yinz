@@ -287,6 +287,8 @@ use yinz_plugin_sdk::testing::Harness;
 ```
 "
 )]
+// The delivery probe installs a counting allocator.
+#![cfg_attr(not(feature = "test-support"), forbid(unsafe_code))]
 
 mod capture;
 mod deferred;

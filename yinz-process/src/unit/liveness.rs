@@ -37,6 +37,10 @@ fn process_exit_observation_recognizes_unreaped_children() {
 
 /// Linux shows a process as a zombie once its main thread has exited, even while others run.
 #[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "std cannot end a process's main thread and leave another one running"
+)]
 #[test]
 fn a_process_whose_main_thread_has_exited_is_not_observed_exited() {
     use nix::sys::signal::{kill, Signal};
@@ -45,13 +49,15 @@ fn a_process_whose_main_thread_has_exited_is_not_observed_exited() {
 
     extern "C" fn run(_: *mut libc::c_void) -> *mut libc::c_void {
         loop {
-            // SAFETY: pause only suspends this thread.
+            // SAFETY: pause has no arguments and only suspends this thread.
             unsafe { libc::pause() };
         }
     }
     // SAFETY: the child only starts a thread and ends its own main thread. glibc allows
     // pthread_create after a fork, and nothing here depends on another thread's state.
     let pid = match unsafe { libc::fork() } {
+        // SAFETY: as above. `thread` is an integer and writable, `run` takes no argument and
+        // never returns, and the exit call ends only this thread.
         0 => unsafe {
             let mut thread = std::mem::zeroed();
             if libc::pthread_create(&mut thread, std::ptr::null(), run, std::ptr::null_mut()) != 0 {

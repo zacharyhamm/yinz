@@ -19,7 +19,6 @@ use crate::pty_host::protocol::{self, HostStatus};
 use nix::pty::openpty;
 use nix::unistd::Pid;
 use std::io::{Read, Write};
-use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::ExitStatusExt;
 use std::sync::Mutex;
@@ -132,7 +131,7 @@ fn the_handshake_hands_the_server_a_working_pty_master() {
             child_pid: ProcessId::new(991),
         },
     ]);
-    send_fd(&host_end, pty.master.as_fd().as_raw_fd()).expect("send_fd failed");
+    send_fd(&host_end, &pty.master).expect("send_fd failed");
 
     let cmd = sh("echo hi");
     let (child_pid, master, host_id, host_pid, control_socket, tracks_orphans) =
@@ -611,18 +610,12 @@ fn a_supervisor_that_has_already_exited_is_reaped_immediately() {
 fn an_adopted_supervisor_that_nobody_has_reaped_yet_counts_as_exited() {
     let mut child = finished_child();
     let host_pid = ProcessId::new(child.id());
-    let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
-    // SAFETY: status points to writable siginfo storage and the PID belongs to our child.
-    // WNOWAIT waits for the exit and leaves the child unreaped.
-    let waited = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            child.id() as libc::id_t,
-            status.as_mut_ptr(),
-            libc::WEXITED | libc::WNOWAIT,
-        )
-    };
-    assert_eq!(waited, 0);
+    // NOWAIT waits for the exit and leaves the child unreaped.
+    rustix::process::waitid(
+        rustix::process::WaitId::Pid(rustix::process::Pid::from_child(&child)),
+        rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
+    )
+    .unwrap();
 
     let started = Instant::now();
     reap_host(
@@ -722,7 +715,7 @@ fn attach_reports_replay_loss_in_the_pane_and_keeps_retained_output() {
                 },
             )
             .unwrap();
-            send_fd(&stream, pty.master.as_raw_fd()).unwrap();
+            send_fd(&stream, &pty.master).unwrap();
         });
         let pending = attach(AttachParams {
             broker_pane: None,
@@ -821,6 +814,7 @@ fn a_full_supervisor_backlog_is_bounded_and_not_dead() {
     use nix::sys::socket::{
         bind, connect, listen, socket, AddressFamily, Backlog, SockFlag, SockType, UnixAddr,
     };
+    use std::os::fd::AsRawFd;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("full.sock");
     let address = UnixAddr::new(&path).unwrap();
@@ -926,73 +920,6 @@ fn terminate_via_socket_asks_the_supervisor_to_stop_and_returns_its_final_status
     );
 }
 
-// ---- putting the control socket on fd 3, across a real exec ----
-
-/// Runs `place_control_fd` in the real place it runs — between fork and exec —
-/// and lets the exec'd program prove the descriptor arrived by writing to it.
-fn exec_with_control_fd(
-    script: &str,
-    place: impl Fn(RawFd) -> std::io::Result<()> + Send + Sync + 'static,
-) -> String {
-    let (server_end, host_end) = UnixStream::pair().expect("socketpair failed");
-    let host_raw = host_end.as_raw_fd();
-
-    let mut command = Command::new("/bin/sh");
-    command
-        .arg("-c")
-        .arg(script)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    unsafe {
-        command.pre_exec(move || place(host_raw));
-    }
-    let mut child = command.spawn().expect("spawn failed");
-    // The parent must not hold the supervisor's end open or the read below would
-    // never see EOF.
-    drop(host_end);
-    child.wait().expect("wait failed");
-
-    let mut got = String::new();
-    (&server_end)
-        .read_to_string(&mut got)
-        .expect("read from the control channel failed");
-    got
-}
-
-#[test]
-fn placing_the_control_fd_moves_it_to_fd_three() {
-    let got = exec_with_control_fd("printf moved >&3", place_control_fd);
-    assert_eq!(
-        got, "moved",
-        "the exec'd process could not write to fd 3, so the control socket never arrived"
-    );
-}
-
-/// `dup2(fd, fd)` is a no-op that does **not** clear `FD_CLOEXEC`, so a control
-/// socket that already happens to sit on fd 3 would be closed by the exec and the
-/// supervisor would block forever on a read. Reachable no other way: it needs the
-/// descriptor to be exactly 3 at the moment `place_control_fd` runs.
-#[test]
-fn a_control_fd_that_is_already_fd_three_still_has_close_on_exec_cleared() {
-    let got = exec_with_control_fd("printf stayed >&3", |raw| {
-        // Put the socket on fd 3 ourselves, close-on-exec and all, so that
-        // `place_control_fd` meets the no-op case.
-        if unsafe { libc::dup2(raw, CONTROL_FD) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let flags = unsafe { libc::fcntl(CONTROL_FD, libc::F_GETFD) };
-        if unsafe { libc::fcntl(CONTROL_FD, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        place_control_fd(CONTROL_FD)
-    });
-    assert_eq!(
-        got, "stayed",
-        "fd 3 was closed by the exec, so the no-op dup2 left FD_CLOEXEC set"
-    );
-}
-
 // ---- a real supervisor process ----
 
 /// `spawn` execs `<host_bin> --pty-host <label>`, and libtest would reject
@@ -1002,7 +929,7 @@ fn a_control_fd_that_is_already_fd_three_still_has_close_on_exec_cleared() {
 /// `exec` rather than a plain call is load-bearing: it keeps the pid, and both
 /// `reap_host`'s `try_wait` and `terminate()`'s SIGKILL fallback act on the pid
 /// `Command::spawn` returned. `sh` does not close fd 3 across the exec, so the
-/// control socket `place_control_fd` put there survives into the test binary.
+/// control socket `spawn` put there survives into the test binary.
 fn write_host_wrapper(dir: &Path) -> PathBuf {
     write_host_wrapper_with_socket_dir(dir, &dir.join("sock"))
 }
@@ -1129,7 +1056,7 @@ fn a_supervised_shell_leads_its_own_foreground_group_in_the_hosts_session() {
     assert_eq!(foreground.unwrap(), child);
 }
 
-/// The whole path across a real process boundary: fork, exec, `place_control_fd`,
+/// The whole path across a real process boundary: fork, exec, the control socket on fd 3,
 /// the supervisor's own `control_stream_from_fd` validation, a cross-process
 /// `SCM_RIGHTS` handoff, the reader thread, and finally `terminate()` and
 /// `reap_host`. Everything else in this file stops at the socketpair.

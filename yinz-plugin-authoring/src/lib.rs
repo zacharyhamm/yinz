@@ -1,4 +1,6 @@
 //! Manifest validation, repository selection, log identity and process supervision.
+#![forbid(unsafe_code)]
+
 pub mod authoring;
 
 #[cfg(feature = "worker")]

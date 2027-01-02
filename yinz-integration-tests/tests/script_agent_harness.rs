@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 //! An external plugin drives the agent lifecycle.
 use yinz_cli::args::CliAction;

@@ -144,7 +144,7 @@ pub(super) fn switch_peer() -> (
     let local = yinz_ipc::ipc::IpcSenderWithContext::new(Stream::from(local).into());
     let peer = yinz_ipc::ipc::IpcReceiverWithContext::new(Stream::from(peer).into());
     peer.set_recv_timeout(Some(Duration::from_secs(3))).unwrap();
-    (AttachedSender(Arc::new(Mutex::new(local))), peer)
+    (AttachedSender::new(Arc::new(Mutex::new(local))), peer)
 }
 
 /// Paths under a directory of the test's own, removed when it drops. A window that presents a
@@ -3435,10 +3435,7 @@ fn native_reload_invalid_startup_axis_retains_settings() {
 #[test]
 fn underline_metrics_native_reload_rejects_nonregular_main_and_recovers() {
     use crate::testing::painter::Painter;
-    use std::{
-        fs,
-        os::unix::{ffi::OsStrExt, fs::symlink},
-    };
+    use std::{fs, os::unix::fs::symlink};
     use yinz_types::structured_render::{UNDERLINE_SHIFT, UNDERLINE_STRAIGHT};
 
     let dir = tempfile::tempdir().unwrap();
@@ -3526,8 +3523,11 @@ fn underline_metrics_native_reload_rejects_nonregular_main_and_recovers() {
     retained.mark_row(1);
 
     let pipe = private.join("pipe");
-    let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    nix::unistd::mkfifo(
+        &pipe,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
     for use_symlink in [false, true] {
         fs::remove_file(&main).unwrap();
         if use_symlink {
@@ -5441,7 +5441,7 @@ fn attachment_generation_foreign_connected_before_staged_decision() {
         now,
         Ok((
             "destination".into(),
-            AttachedSender(Arc::new(Mutex::new(viewer))),
+            AttachedSender::new(Arc::new(Mutex::new(viewer))),
         )),
     );
     let pending = app.pending_switch.as_mut().unwrap();
@@ -12422,7 +12422,7 @@ fn remote_recovery_bounds_a_partially_written_paste_by_one_deadline() {
     let bound = Duration::from_secs(2);
     socket.set_write_timeout(Some(bound)).unwrap();
     let sender = yinz_ipc::ipc::IpcSenderWithContext::new(Stream::from(socket).into());
-    app.sender = Some(AttachedSender(Arc::new(Mutex::new(sender))));
+    app.sender = Some(AttachedSender::new(Arc::new(Mutex::new(sender))));
     app.write_timeout = Some(bound);
     let bytes = 4 * 1024 * 1024;
     let paste = ClientToServerMsg::Paste("x".repeat(bytes));
@@ -12447,7 +12447,7 @@ fn stalled_sender() -> (AttachedSender, std::os::unix::net::UnixStream) {
     let (socket, unread) = UnixStream::pair().unwrap();
     fill_send_buffer(&socket);
     let sender = yinz_ipc::ipc::IpcSenderWithContext::new(Stream::from(socket).into());
-    (AttachedSender(Arc::new(Mutex::new(sender))), unread)
+    (AttachedSender::new(Arc::new(Mutex::new(sender))), unread)
 }
 
 #[cfg(unix)]
@@ -12498,7 +12498,7 @@ fn staged_confirmation_restores_the_destinations_socket_write_timeout() {
         let socket = local.try_clone().unwrap();
         let sender = yinz_ipc::ipc::IpcSenderWithContext::new(Stream::from(local).into());
         pending.opening = None;
-        pending.sender = Some(AttachedSender(Arc::new(Mutex::new(sender))));
+        pending.sender = Some(AttachedSender::new(Arc::new(Mutex::new(sender))));
         // A successful confirmation writes using the shorter remaining attempt deadline.
         pending.deadline = Instant::now() + WRITE_TIMEOUT / 2;
         pending.report_ready(None, true, Some(9)).unwrap();
@@ -13492,7 +13492,7 @@ fn native_resurrection_graphical_first_repaint_restores_the_socket_timeout() {
     let (local, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let socket = local.try_clone().unwrap();
     let sender = yinz_ipc::ipc::IpcSenderWithContext::new(Stream::from(local).into());
-    app.sender = Some(AttachedSender(Arc::new(Mutex::new(sender))));
+    app.sender = Some(AttachedSender::new(Arc::new(Mutex::new(sender))));
     app.opening_writes = session::OpeningWrites::named(true);
     app.handshake = session::Handshake::Selected(Default::default(), None);
     app.send(ClientToServerMsg::TerminalResize {

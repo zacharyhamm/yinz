@@ -211,6 +211,7 @@ fn stdout_tty_cache_survives_startup_frames_and_teardown() {
     use crate::terminal_escapes::{self, ClientTeardown};
     use nix::fcntl::{fcntl, FcntlArg, OFlag};
     use nix::libc;
+    use nix::sys::resource::{getrlimit, setrlimit, Resource};
     use std::os::fd::AsRawFd;
     const CHILD: &str = "YINZ_TEST_STDOUT_TTY_CACHE";
     if let Some(scenario) = std::env::var_os(CHILD) {
@@ -219,24 +220,11 @@ fn stdout_tty_cache_survives_startup_frames_and_teardown() {
         let inherited_flags = fcntl(&stdout, FcntlArg::F_GETFL).unwrap();
         assert!(stdout.is_terminal());
         let path = nix::unistd::ttyname(&stdout).unwrap();
-        let mut limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: both calls receive valid pointers; only this subprocess's soft limit changes.
-        assert_eq!(
-            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
-            0
-        );
-        let exhausted = libc::rlimit {
-            rlim_cur: 0,
-            ..limit
-        };
+        // Only this subprocess's soft limit changes.
+        let (limit, hard_limit) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
+        let set_limit = |soft| setrlimit(Resource::RLIMIT_NOFILE, soft, hard_limit).unwrap();
         if fail {
-            assert_eq!(
-                unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &exhausted) },
-                0
-            );
+            set_limit(0);
             // ttyname itself may need a spare descriptor on macOS. Either failure
             // to locate or to reopen the tty must be cached as the same fallback.
             assert_eq!(
@@ -264,11 +252,7 @@ fn stdout_tty_cache_survives_startup_frames_and_teardown() {
         }
         // Reverse the open conditions. Success must reuse its fd even if opening now fails;
         // failure must stay cached even though the tty can now be opened.
-        let next_limit = if fail { &limit } else { &exhausted };
-        assert_eq!(
-            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, next_limit) },
-            0
-        );
+        set_limit(if fail { limit } else { 0 });
         if fail {
             assert!(std::fs::OpenOptions::new().write(true).open(&path).is_ok());
         }
@@ -284,7 +268,7 @@ fn stdout_tty_cache_survives_startup_frames_and_teardown() {
             fcntl(io::stdin(), FcntlArg::F_GETFL).unwrap(),
             inherited_flags
         );
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        set_limit(limit);
         return;
     }
     for scenario in ["success", "failed"] {
@@ -905,8 +889,7 @@ fn unix_resizes_only_reach_the_current_signal_listener() {
 
 #[test]
 fn high_terminal_descriptors_report_an_error_without_panicking() {
-    use nix::fcntl::{fcntl, FcntlArg};
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use nix::sys::resource::{getrlimit, setrlimit, Resource};
 
     const CHILD: &str = "YINZ_TEST_HIGH_TERMINAL_FD";
     const NAME: &str =
@@ -921,34 +904,16 @@ fn high_terminal_descriptors_report_an_error_without_panicking() {
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
         return;
     }
-    let mut limit = nix::libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
     // The subprocess owns its descriptor limit; macOS commonly starts below FD_SETSIZE.
-    assert_eq!(
-        unsafe { nix::libc::getrlimit(nix::libc::RLIMIT_NOFILE, &mut limit) },
-        0
-    );
-    limit.rlim_cur = limit
-        .rlim_cur
-        .max(nix::libc::FD_SETSIZE as nix::libc::rlim_t + 1);
-    if limit.rlim_cur > limit.rlim_max {
+    let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
+    let soft = soft.max(nix::libc::FD_SETSIZE as nix::libc::rlim_t + 1);
+    if soft > hard {
         eprintln!("skipping high-descriptor test: hard limit cannot accommodate FD_SETSIZE");
         return;
     }
-    assert_eq!(
-        unsafe { nix::libc::setrlimit(nix::libc::RLIMIT_NOFILE, &limit) },
-        0
-    );
+    setrlimit(Resource::RLIMIT_NOFILE, soft, hard).unwrap();
     let file = std::fs::File::open("/dev/null").unwrap();
-    let raw_fd = fcntl(
-        &file,
-        FcntlArg::F_DUPFD_CLOEXEC(nix::libc::FD_SETSIZE as i32),
-    )
-    .unwrap();
-    // fcntl returned a new owned descriptor, which this test must close.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let fd = rustix::io::fcntl_dupfd_cloexec(&file, nix::libc::FD_SETSIZE as i32).unwrap();
     let error = wait_until_writable(&fd, time::Duration::ZERO).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert!(error.to_string().contains("FD_SETSIZE"));

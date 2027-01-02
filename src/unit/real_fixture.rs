@@ -21,13 +21,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions, TryLockError},
     io::{BufRead, Read, Write},
-    os::{fd::AsRawFd, unix::fs::MetadataExt, unix::process::CommandExt},
+    os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
 use yinz_runtime::errors::prelude::*;
+use yinz_sys::child::{ChildSetup, SharedFd, Step};
 
 const GUARD_ROOT: &str = "YINZ_REAL_FIXTURE_GUARD";
 const GUARD_SOCKETS: &str = "YINZ_REAL_FIXTURE_SOCKETS";
@@ -39,7 +40,7 @@ pub(super) struct RealFixture {
     path: PathBuf,
     sockets: PathBuf,
     storage: Option<PathBuf>,
-    users: Option<Arc<File>>,
+    users: Option<SharedFd>,
     guard: Child,
     result: Mutex<mpsc::Receiver<Result<(), String>>>,
     stages: yinz_test_support::Watched<Vec<String>>,
@@ -204,7 +205,7 @@ impl RealFixture {
             path,
             sockets: socket_path,
             storage,
-            users: Some(Arc::new(users)),
+            users: Some(Arc::new(users.into())),
             guard,
             result: Mutex::new(result),
             stages,
@@ -228,16 +229,7 @@ impl RealFixture {
     /// The parent's descriptor stays CLOEXEC so independent fixtures cannot pin each other.
     pub(super) fn inherit(&self, command: &mut Command) {
         let users = self.users.as_ref().expect("fixture is active").clone();
-        // SAFETY: the closure only changes descriptor flags with fcntl after fork. The Arc
-        // keeps the descriptor valid until spawn; no shared parent flags are changed.
-        unsafe {
-            command.pre_exec(move || {
-                if nix::libc::fcntl(users.as_raw_fd(), nix::libc::F_SETFD, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        command.child_setup([Step::Inherit(users)]);
     }
 
     fn finish(&mut self) -> Result<()> {

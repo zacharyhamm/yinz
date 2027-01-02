@@ -1,5 +1,8 @@
 //! A shared counter. Every click reports its count to the acting client.
 //! Renew the button after two clicks and withdraw it after three.
+
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use yinz_plugin_sdk::{
     Error, Event, Host, Plugin, StatusAudience, StatusSegment, StatusStyle, StatusTarget,

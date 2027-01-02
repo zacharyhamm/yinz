@@ -7,9 +7,11 @@
 //! the time of each attempt. Retirement can block after an accepted direct
 //! SIGKILL while the kernel delivers termination. Drop is best effort.
 
+use nix::fcntl::{fcntl, FcntlArg, OFlag};
+use nix::sys::signal::{kill, Signal};
 use std::fmt;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -259,6 +261,8 @@ impl ProcessSupervisor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let child = spawn(&mut command).map_err(SetupError::Spawn)?;
+        // A command can own descriptors meant only for its child.
+        drop(command);
         let mut supervisor = Self {
             // On Unix Child::id comes from the positive pid_t returned by spawn.
             original_group: child.id() as libc::pid_t,
@@ -457,7 +461,7 @@ impl ProcessSupervisor {
         })
     }
 
-    fn take_pipe<T: AsRawFd>(
+    fn take_pipe<T: AsFd>(
         pipe: &mut Option<T>,
         stream: PipeStream,
         #[cfg(test)] fixture: Option<&fixture::Context>,
@@ -477,7 +481,6 @@ impl ProcessSupervisor {
                 io::Error::new(io::ErrorKind::NotFound, "missing piped stream"),
             )
         })?;
-        let fd = pipe.as_raw_fd();
         let get = PipeStage {
             stream,
             operation: PipeOperation::GetFlags,
@@ -488,27 +491,29 @@ impl ProcessSupervisor {
         };
         #[cfg(test)]
         if let Some(fixture) = fixture {
-            fixture.pipe_flags(get, fd).map_err(|error| (get, error))?;
+            fixture
+                .pipe_flags(get, pipe.as_fd())
+                .map_err(|error| (get, error))?;
         }
         #[cfg(feature = "test-support")]
         if let Some(observer) = observer {
             observer.pipe_flags(get).map_err(|error| (get, error))?;
         }
-        // The owned pipe keeps fd valid for both descriptor operations.
-        let flags = retry_interrupted(|| syscall(unsafe { libc::fcntl(fd, libc::F_GETFL) }))
+        let flags = retry_interrupted(|| Ok(fcntl(&pipe, FcntlArg::F_GETFL)?))
             .map_err(|error| (get, error))?;
         #[cfg(test)]
         if let Some(fixture) = fixture {
-            fixture.pipe_flags(set, fd).map_err(|error| (set, error))?;
+            fixture
+                .pipe_flags(set, pipe.as_fd())
+                .map_err(|error| (set, error))?;
         }
         #[cfg(feature = "test-support")]
         if let Some(observer) = observer {
             observer.pipe_flags(set).map_err(|error| (set, error))?;
         }
-        retry_interrupted(|| {
-            syscall(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) })
-        })
-        .map_err(|error| (set, error))?;
+        let flags = OFlag::from_bits_retain(flags) | OFlag::O_NONBLOCK;
+        retry_interrupted(|| Ok(fcntl(&pipe, FcntlArg::F_SETFL(flags))?))
+            .map_err(|error| (set, error))?;
         Ok(pipe)
     }
 
@@ -677,7 +682,10 @@ pub enum SignalStep {
 fn native_signal(selector: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
     // The caller holds wait authority for the positive Child PID and has
     // validated the selector. In unit tests the fixture also guards this call.
-    syscall(unsafe { libc::kill(selector, signal) }).map(|_| ())
+    let signal = (signal != 0)
+        .then(|| Signal::try_from(signal))
+        .transpose()?;
+    Ok(kill(nix::unistd::Pid::from_raw(selector), signal)?)
 }
 
 /// Verify executable-local signal interception through the retirement call path.
@@ -685,7 +693,7 @@ fn native_signal(selector: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
 #[doc(hidden)]
 pub fn probe_signal_binding() -> io::Result<()> {
     // Signal zero only queries the calling process if there is no interposer.
-    native_signal(unsafe { libc::getpid() }, 0)
+    native_signal(nix::unistd::getpid().as_raw(), 0)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -696,6 +704,12 @@ pub(crate) struct WaitEvent {
 }
 
 impl WaitEvent {
+    const NONE: Self = Self {
+        pid: 0,
+        code: 0,
+        status: 0,
+    };
+
     fn terminal_exit(self, pid: libc::pid_t) -> io::Result<Option<NativeExit>> {
         let exit = match self.code {
             libc::CLD_EXITED => NativeExit::Exited(self.status),
@@ -715,26 +729,61 @@ impl WaitEvent {
 // Keep the native record available to the unit-test guard, which independently
 // verifies the identity and expected outcome without consuming this event.
 fn wait_event(pid: libc::pid_t, blocking: bool) -> io::Result<WaitEvent> {
-    // Some kernels leave the record untouched on the WNOHANG no-event path.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let mut flags = libc::WEXITED | libc::WNOWAIT;
+    // nix has no waitid on macOS. On Linux it calls libc, where the native test
+    // observes the call. It cannot name a realtime signal and fails with EINVAL
+    // for a child killed by one. WNOWAIT left that exit for rustix to read.
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::wait::{waitid, Id, WaitPidFlag, WaitStatus};
+        let mut flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT;
+        if !blocking {
+            flags |= WaitPidFlag::WNOHANG;
+        }
+        match waitid(Id::Pid(nix::unistd::Pid::from_raw(pid)), flags) {
+            Ok(WaitStatus::Exited(pid, status)) => {
+                return Ok(WaitEvent {
+                    pid: pid.as_raw(),
+                    code: libc::CLD_EXITED,
+                    status,
+                })
+            },
+            Ok(WaitStatus::Signaled(pid, signal, dumped)) => {
+                return Ok(WaitEvent {
+                    pid: pid.as_raw(),
+                    code: if dumped {
+                        libc::CLD_DUMPED
+                    } else {
+                        libc::CLD_KILLED
+                    },
+                    status: signal as libc::c_int,
+                })
+            },
+            Ok(_) => return Ok(WaitEvent::NONE),
+            Err(nix::errno::Errno::EINVAL) => {},
+            Err(error) => return Err(error.into()),
+        }
+    }
+    raw_wait_event(pid, blocking)
+}
+
+fn raw_wait_event(pid: libc::pid_t, blocking: bool) -> io::Result<WaitEvent> {
+    use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+    let child = Pid::from_raw(pid).ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let mut options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
     if !blocking {
-        flags |= libc::WNOHANG;
+        options |= WaitIdOptions::NOHANG;
     }
-    // info is writable and waitid observes only the specified direct child.
-    syscall(unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) })?;
-    if info.si_signo == 0 {
-        return Ok(WaitEvent {
-            pid: 0,
-            code: 0,
-            status: 0,
-        });
-    }
-    // A populated SIGCHLD record has the child PID and status fields.
-    Ok(WaitEvent {
-        pid: unsafe { info.si_pid() },
-        code: info.si_code,
-        status: unsafe { info.si_status() },
+    Ok(match waitid(WaitId::Pid(child), options)? {
+        None => WaitEvent::NONE,
+        Some(event) => WaitEvent {
+            // This waits for no other process.
+            pid,
+            code: event.raw_code(),
+            status: event
+                .exit_status()
+                .or_else(|| event.terminating_signal())
+                .unwrap_or_default(),
+        },
     })
 }
 
@@ -745,13 +794,6 @@ fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Res
             result => return result,
         }
     }
-}
-
-fn syscall(result: libc::c_int) -> io::Result<libc::c_int> {
-    if result == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(result)
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ fn native_resume_capture_macos_bounds_utf8_without_truncating_text() {
 }
 
 #[test]
+#[expect(unsafe_code, reason = "objc2 leaves every foreign constant unsafe")]
 fn native_capture_macos_reads_an_isolated_pasteboard() {
     use objc2_app_kit::NSPasteboardTypePNG;
     autoreleasepool(|_| {

@@ -111,8 +111,7 @@ fn open(data: &Path) -> Result<Option<std::fs::File>> {
         .open(data.join("web"))
         .context("open private web directory")?;
     let m = dir.metadata().context("inspect web directory")?;
-    // SAFETY: geteuid has no preconditions.
-    if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+    if m.uid() != nix::unistd::geteuid().as_raw() || m.mode() & 0o077 != 0 {
         bail!("unsafe web directory");
     }
     match OpenOptions::new()

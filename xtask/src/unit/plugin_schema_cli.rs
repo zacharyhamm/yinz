@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use anyhow::{Context, Result};
 use std::process::{Command, Output};
 use yinz_test_support::write_warm_script;

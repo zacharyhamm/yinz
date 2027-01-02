@@ -82,11 +82,15 @@ pub(crate) fn blur_support(
     }
 }
 
-/// Lists the global interfaces the compositor advertises on `display`,
-/// winit's live `wl_display`, with one roundtrip on a private event queue.
+/// Lists the global interfaces the compositor advertises on winit's
+/// `wl_display`, with one roundtrip on a private event queue.
 #[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "wayland-backend leaves the validity of a foreign display to its caller"
+)]
 pub(crate) fn probe_wayland_interfaces(
-    display: std::ptr::NonNull<std::ffi::c_void>,
+    display: winit::raw_window_handle::DisplayHandle<'_>,
 ) -> Result<Vec<String>> {
     use wayland_client::globals::{registry_queue_init, GlobalListContents};
     use wayland_client::protocol::wl_registry::{self, WlRegistry};
@@ -107,13 +111,17 @@ pub(crate) fn probe_wayland_interfaces(
         }
     }
 
-    // SAFETY: `display` comes from the live event loop's display handle and
-    // is used synchronously before this function returns, while winit keeps
-    // the display connected. A foreign-display backend creates its own event
-    // queue and, when dropped, destroys only its own proxies and queue; it
-    // never disconnects the display.
+    let handle = match display.as_raw() {
+        winit::raw_window_handle::RawDisplayHandle::Wayland(handle) => handle,
+        other => return Err(anyhow!("expected a Wayland display handle, got {other:?}")),
+    };
+    // SAFETY: a `DisplayHandle` keeps the display connected while it is
+    // borrowed, and the backend is gone before this function returns. A
+    // foreign-display backend creates its own event queue and, when dropped,
+    // destroys only its own proxies and queue; it never disconnects the
+    // display.
     let backend = unsafe {
-        wayland_backend::sys::client::Backend::from_foreign_display(display.as_ptr().cast())
+        wayland_backend::sys::client::Backend::from_foreign_display(handle.display.as_ptr().cast())
     };
     let connection = Connection::from_backend(backend);
     let (globals, _queue) =

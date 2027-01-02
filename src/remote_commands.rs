@@ -335,6 +335,10 @@ fn confirm_all_sessions(
     Ok(())
 }
 
+#[expect(
+    unsafe_code,
+    reason = "std has no safe way to change this process's environment"
+)]
 fn handle(paths: &yinz_runtime::RuntimePaths, request: &str, opts: &mut CliArgs) -> Result<()> {
     let versions: RequestVersions =
         serde_json::from_str(request).context("decode remote CLI request versions")?;
@@ -359,10 +363,11 @@ fn handle(paths: &yinz_runtime::RuntimePaths, request: &str, opts: &mut CliArgs)
         route(Some(&command)) == Route::Host,
         "unsupported remote host command"
     );
-    // This helper runs before logging and worker threads are initialized. SSH may
-    // forward shell context through SendEnv; a host request has no caller pane.
+    // SSH may forward shell context through SendEnv; a host request has no caller pane.
     for key in ["YINZ", "YINZ_SESSION_NAME", "YINZ_PANE_ID", "YINZ_PANE_REF"] {
-        // SAFETY: dispatch runs at process startup, before any threads are spawned.
+        // SAFETY: only the main thread exists, so nothing else can read the environment. `main`
+        // has parsed the arguments and resolved paths by now, which starts no threads. Logging,
+        // the first thing that does, starts after dispatch returns.
         unsafe { std::env::remove_var(key) };
     }
     *opts = host_options(command, request.session, opts);

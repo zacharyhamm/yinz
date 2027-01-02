@@ -3,17 +3,16 @@ use std::{
     ffi::{CString, OsStr},
     fs::File,
     io::{self, Read},
-    os::{
-        fd::AsRawFd,
-        unix::{ffi::OsStrExt, process::CommandExt},
-    },
+    os::unix::ffi::OsStrExt,
     path::Path,
     process::Command,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use yinz_config::plugin_manifest::{ManifestCommand, ManifestProgram};
 use yinz_plugin_protocol::supervisor::{ProcessStatus, ProcessSupervisor, RetirementOutcome};
 use yinz_runtime::errors::prelude::*;
+use yinz_sys::child::{ChildSetup, Program, Step};
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(600);
 const LIMIT: usize = 16 * 1024;
@@ -76,45 +75,6 @@ impl Output {
     }
 }
 
-// execvp may retry a malformed executable as a shell script. Keep argv and
-// PATH candidates in parent-owned storage and call execv directly instead.
-struct Arguments {
-    _strings: Vec<CString>,
-    pointers: Vec<*const libc::c_char>,
-}
-
-// SAFETY: Each pointer references immutable storage owned by this value or
-// is the final null. Moving the owner never moves the backing allocations.
-unsafe impl Send for Arguments {}
-unsafe impl Sync for Arguments {}
-
-impl Arguments {
-    fn new(program: &str, args: &[String]) -> Result<Self> {
-        let strings = std::iter::once(program)
-            .chain(args.iter().map(String::as_str))
-            .map(CString::new)
-            .collect::<Result<Vec<_>, _>>()
-            .context("NUL in build argv")?;
-        let pointers = strings
-            .iter()
-            .map(|s| s.as_ptr())
-            .chain(std::iter::once(std::ptr::null()))
-            .collect();
-        Ok(Self {
-            _strings: strings,
-            pointers,
-        })
-    }
-
-    fn exec(&self, path: &CString) -> io::Error {
-        // SAFETY: Both buffers are NUL-terminated and live through execv.
-        unsafe {
-            libc::execv(path.as_ptr(), self.pointers.as_ptr());
-        }
-        io::Error::last_os_error()
-    }
-}
-
 pub(crate) fn run(
     root: &Path,
     argv: &ManifestCommand,
@@ -138,30 +98,25 @@ pub(crate) fn run(
         .map(|path| CString::new(path.as_os_str().as_bytes()))
         .collect::<Result<Vec<_>, _>>()
         .context("invalid build program path")?;
-    let args = Arguments::new(program, &argv.args)?;
+    let args = std::iter::once(program)
+        .chain(&argv.args)
+        .map(|arg| CString::new(arg.as_str()))
+        .collect::<Result<Vec<_>, _>>()
+        .context("NUL in build argv")?;
     let mut command = Command::new(program);
     command.current_dir(root);
     let null = File::open("/dev/null").context("open build stdin")?;
-    // SAFETY: only async-signal-safe descriptor operations in the child. Keep
-    // std's error pipe open until exec so failed spawns retain their errno.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::dup2(null.as_raw_fd(), 0) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            close_fds::set_fds_cloexec(3, &[]);
-            let mut errno = libc::ENOENT;
-            for path in &paths {
-                let error = args.exec(path);
-                match error.raw_os_error() {
-                    Some(libc::ENOENT | libc::ENOTDIR) if paths.len() > 1 => {},
-                    Some(libc::EACCES) => errno = libc::EACCES,
-                    _ => return Err(error),
-                }
-            }
-            Err(io::Error::from_raw_os_error(errno))
-        });
-    }
+    // Unlike a search, a single path reports its own error. Unlike execvp,
+    // neither retries a malformed executable as a shell script.
+    let program_file = match <[CString; 1]>::try_from(paths) {
+        Ok([path]) => Program::at(path, args),
+        Err(paths) => Program::search(paths, args),
+    };
+    command.child_setup([
+        Step::Place(Arc::new(null.into()), 0),
+        Step::CloseOnExecFrom(3),
+        Step::Exec(program_file),
+    ]);
     anyhow::ensure!(!cancelled(), "build cancelled");
     let mut child = ProcessSupervisor::spawn(command)
         .with_context(|| format!("spawn build program {program:?}"))?;

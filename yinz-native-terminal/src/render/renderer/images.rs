@@ -1,10 +1,9 @@
-use crate::render::renderer::bytemuck_cast;
+use crate::render::gl::PixelFormat;
 use crate::render::renderer::push_image_vertices;
 use crate::render::renderer::Renderer;
 use crate::render::renderer::GLYPH_STRIDE;
 use crate::render::scene::{ImageKey, ImageQuad};
-use anyhow::{anyhow, Result};
-use glow::HasContext;
+use anyhow::Result;
 use std::collections::HashMap;
 
 pub(super) struct ImageTexture {
@@ -43,7 +42,7 @@ impl Renderer {
     /// Image identifiers and revisions belong to a single server connection.
     pub fn clear_images(&mut self) {
         for (_, image) in self.images.drain() {
-            unsafe { self.gl.delete_texture(image.texture) };
+            self.gl.delete_texture(image.texture);
         }
         self.image_batches.clear();
         self.image_vertices.clear();
@@ -83,19 +82,12 @@ impl Renderer {
         if self.image_vertices.is_empty() {
             return;
         }
-        unsafe {
-            self.gl.bind_vertex_array(Some(self.image.vertex_array));
-            self.gl
-                .bind_buffer(glow::ARRAY_BUFFER, Some(self.image.buffer));
-            self.gl.buffer_data_u8_slice(
-                glow::ARRAY_BUFFER,
-                bytemuck_cast(&self.image_vertices),
-                glow::DYNAMIC_DRAW,
-            );
-            #[cfg(test)]
-            {
-                self.image_uploads += 1;
-            }
+        self.gl
+            .bind_vertices(&self.image.vertices)
+            .write(&self.image_vertices);
+        #[cfg(test)]
+        {
+            self.image_uploads += 1;
         }
     }
 
@@ -119,66 +111,61 @@ impl Renderer {
                 retired.entry(old.size).or_default().push(old);
             }
             let size = (quad.image.width, quad.image.height);
-            if let Some(mut image) = retired.get_mut(&size).and_then(Vec::pop) {
-                unsafe {
-                    self.gl.bind_texture(glow::TEXTURE_2D, Some(image.texture));
-                    self.gl.tex_sub_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        0,
-                        0,
-                        size.0 as i32,
-                        size.1 as i32,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(Some(&quad.image.pixels)),
-                    );
-                }
-                image.revision = quad.revision;
-                self.images.insert(quad.key, image);
-            } else {
-                match self.upload_image(quad) {
-                    Ok(image) => {
-                        self.images.insert(quad.key, image);
-                    },
-                    Err(e) => report!("image upload failed: {}", e),
-                }
+            let uploaded = match retired.get_mut(&size).and_then(Vec::pop) {
+                Some(image) => self.replace_image(image, quad),
+                None => self.upload_image(quad),
+            };
+            match uploaded {
+                Ok(image) => {
+                    self.images.insert(quad.key, image);
+                },
+                Err(e) => report!("image upload failed: {}", e),
             }
         }
         for image in retired.into_values().flatten() {
-            unsafe { self.gl.delete_texture(image.texture) };
+            self.gl.delete_texture(image.texture);
         }
     }
 
-    pub(super) fn upload_image(&self, quad: &ImageQuad) -> Result<ImageTexture> {
-        unsafe {
-            let texture = self.gl.create_texture().map_err(|e| anyhow!(e))?;
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            for (parameter, value) in [
-                (glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32),
-                (glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32),
-                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32),
-                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32),
-            ] {
-                self.gl
-                    .tex_parameter_i32(glow::TEXTURE_2D, parameter, value);
-            }
-            self.gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA8 as i32,
-                quad.image.width as i32,
-                quad.image.height as i32,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&quad.image.pixels)),
-            );
-            Ok(ImageTexture {
-                texture,
-                revision: quad.revision,
-                size: (quad.image.width, quad.image.height),
-            })
+    /// Puts other pixels of the same size into a texture that nothing shows any more.
+    fn replace_image(&self, mut image: ImageTexture, quad: &ImageQuad) -> Result<ImageTexture> {
+        let (width, height) = image.size;
+        self.gl.bind_texture(glow::TEXTURE_2D, Some(image.texture));
+        if let Err(error) =
+            self.gl
+                .texture_rows(PixelFormat::Rgba, width, 0..height, &quad.image.pixels)
+        {
+            self.gl.delete_texture(image.texture);
+            return Err(error);
         }
+        image.revision = quad.revision;
+        Ok(image)
+    }
+
+    pub(super) fn upload_image(&self, quad: &ImageQuad) -> Result<ImageTexture> {
+        let texture = self.gl.create_texture()?;
+        self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        for (parameter, value) in [
+            (glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32),
+            (glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32),
+            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32),
+            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32),
+        ] {
+            self.gl
+                .tex_parameter_i32(glow::TEXTURE_2D, parameter, value);
+        }
+        if let Err(error) = self.gl.texture_image(
+            PixelFormat::Rgba,
+            (quad.image.width, quad.image.height),
+            Some(&quad.image.pixels),
+        ) {
+            self.gl.delete_texture(texture);
+            return Err(error);
+        }
+        Ok(ImageTexture {
+            texture,
+            revision: quad.revision,
+            size: (quad.image.width, quad.image.height),
+        })
     }
 }

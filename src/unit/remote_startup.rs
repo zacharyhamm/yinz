@@ -6,6 +6,7 @@ use nix::unistd::Pid;
 use std::io::Read;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
+use yinz_sys::child::{ChildSetup, Step};
 use yinz_test_support::{default_timeout, Watched};
 
 #[test]
@@ -487,13 +488,7 @@ fn local_resurrection_preserves_terminal_settings_geometry_pane_limit_and_debug(
         .stdin(slave.try_clone().unwrap())
         .stdout(slave.try_clone().unwrap());
     // Detach from the test runner's terminal so size queries use this PTY.
-    unsafe {
-        command.pre_exec(|| {
-            nix::unistd::setsid()
-                .map(|_| ())
-                .map_err(std::io::Error::from)
-        });
-    }
+    command.child_setup([Step::NewSession]);
     let child = command.spawn().unwrap();
     // Release the parent's stdin/stdout copies so closing the slave ends capture.
     drop(command);

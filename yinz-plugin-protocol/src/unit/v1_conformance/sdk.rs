@@ -1,13 +1,15 @@
 //! The retained SDK executable has no protocol implementation of its own.
 use super::*;
+use nix::{
+    errno::Errno,
+    poll::{poll, PollFd, PollFlags, PollTimeout},
+};
+use std::sync::Arc;
 use std::{
     io::{self, Write},
     os::{
-        fd::{AsRawFd, RawFd},
-        unix::{
-            net::UnixListener,
-            process::{CommandExt, ExitStatusExt},
-        },
+        fd::AsFd,
+        unix::{net::UnixListener, process::ExitStatusExt},
     },
 };
 use yinz_plugin_protocol::{
@@ -15,6 +17,7 @@ use yinz_plugin_protocol::{
     postcard::{CAPABILITY, MESSAGE_CAPABILITY},
     supervisor::{ProcessStatus, ProcessSupervisor, Retirement, RetirementOutcome, SignalOutcome},
 };
+use yinz_sys::child::{ChildSetup, Step};
 
 fn command(mode: &str) -> Command {
     let mut cmd =
@@ -409,34 +412,27 @@ fn sdk_interrupt_reaps_runner() -> Result<()> {
 
 // Direct supervisor pipes let the test close just stdin, leaving the
 // runner alive to reap its helper after observing frame EOF.
-fn bounded<T>(
-    fd: RawFd,
-    events: i16,
+fn bounded<S: AsFd, T>(
+    source: &mut S,
+    events: PollFlags,
     end: Instant,
-    mut action: impl FnMut() -> io::Result<T>,
+    mut action: impl FnMut(&mut S) -> io::Result<T>,
 ) -> io::Result<T> {
     loop {
-        let ms = end.saturating_duration_since(Instant::now()).as_millis();
-        if ms == 0 {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.as_millis() == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "runner I/O deadline",
             ));
         }
-        let mut f = libc::pollfd {
-            fd,
-            events,
-            revents: 0,
-        };
-        // SAFETY: the caller keeps the borrowed fd open. One initialized pollfd.
-        if unsafe { libc::poll(&mut f, 1, ms.min(i32::MAX as u128) as i32) } < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e);
+        let timeout = PollTimeout::try_from(left).unwrap_or(PollTimeout::MAX);
+        match poll(&mut [PollFd::new(source.as_fd(), events)], timeout) {
+            Ok(_) => {},
+            Err(Errno::EINTR) => continue,
+            Err(e) => return Err(e.into()),
         }
-        match action() {
+        match action(source) {
             Err(e)
                 if matches!(
                     e.kind(),
@@ -450,15 +446,15 @@ fn bounded<T>(
     }
 }
 struct Timed<T>(T, Instant);
-impl<T: Read + AsRawFd> Read for Timed<T> {
+impl<T: Read + AsFd> Read for Timed<T> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        bounded(self.0.as_raw_fd(), libc::POLLIN, self.1, || self.0.read(b))
+        bounded(&mut self.0, PollFlags::POLLIN, self.1, |pipe| pipe.read(b))
     }
 }
-impl<T: Write + AsRawFd> Write for Timed<T> {
+impl<T: Write + AsFd> Write for Timed<T> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        bounded(self.0.as_raw_fd(), libc::POLLOUT, self.1, || {
-            self.0.write(b)
+        bounded(&mut self.0, PollFlags::POLLOUT, self.1, |pipe| {
+            pipe.write(b)
         })
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -547,7 +543,7 @@ fn sdk_inherited_stdio_cleanup() -> Result<()> {
             command: json!("GetPluginIds")
         }
     );
-    let (stream, _) = bounded(listener.as_raw_fd(), libc::POLLIN, end, || {
+    let (stream, _) = bounded(&mut &listener, PollFlags::POLLIN, end, |listener| {
         listener.accept()
     })?;
     stream.set_nonblocking(true)?;
@@ -586,15 +582,7 @@ fn sdk_setup_and_bad_input() -> Result<()> {
         let mut cmd = command(mode);
         if mode == "setup" {
             let null = std::fs::File::open("/dev/null")?;
-            // SAFETY: only async-signal-safe dup2 and errno access after fork.
-            unsafe {
-                cmd.pre_exec(move || {
-                    if libc::dup2(null.as_raw_fd(), 0) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
+            cmd.child_setup([Step::Place(Arc::new(null.into()), 0)]);
         }
         let child = ProcessSupervisor::spawn(cmd)?;
         let end = Instant::now() + Duration::from_secs(20);

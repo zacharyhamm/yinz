@@ -52,33 +52,13 @@ pub(crate) const A_FULL_BACKLOG_IS_REFUSED: bool = cfg!(any(
     target_os = "openbsd",
 ));
 
-/// Fill in a `sockaddr_un` for `path`.
+/// The address of the socket at `path`.
 #[cfg(unix)]
 pub(crate) fn unix_socket_address(
     path: &std::path::Path,
-) -> std::io::Result<(libc::sockaddr_un, libc::socklen_t)> {
-    use std::os::unix::ffi::OsStrExt;
-    let bytes = path.as_os_str().as_bytes();
-    // Safety: `sockaddr_un` is a plain C struct, valid all-zero.
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+) -> std::io::Result<rustix::net::SocketAddrUnix> {
     validate_socket_path(path, 0)?;
-    for (slot, byte) in addr.sun_path.iter_mut().zip(bytes) {
-        *slot = *byte as libc::c_char;
-    }
-    let addr_len =
-        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
-    #[cfg(any(
-        target_vendor = "apple",
-        target_os = "dragonfly",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-    ))]
-    {
-        addr.sun_len = addr_len as u8;
-    }
-    Ok((addr, addr_len))
+    Ok(rustix::net::SocketAddrUnix::new(path)?)
 }
 
 /// Connect to an IPC socket, giving up after `IPC_CONNECT_TIMEOUT` if the peer
@@ -116,126 +96,36 @@ pub(crate) fn unix_socket_address(
 ///   keeps the connection alive after the client is gone, and is precisely the
 ///   sort of leak the server's connection cap exists to survive.
 /// - **portability.** `SOCK_NONBLOCK` and `SOCK_CLOEXEC` are not part of
-///   `socket(2)` on apple targets; there the flags are set with `fcntl` after
-///   the fact, exactly as std does. Where the kernel does take them, they are
-///   passed atomically so that no fork can slip in between `socket` and
-///   `fcntl`.
+///   `socket(2)` on apple targets; there the flags are set after the fact,
+///   exactly as std does. Where the kernel does take them, they are passed
+///   atomically so that no fork can slip in between.
 ///
 /// Also as in std: `SO_NOSIGPIPE` on apple, so that writing to a server that
 /// has gone away comes back as `EPIPE` rather than killing the process.
 #[cfg(unix)]
 pub(crate) fn nonblocking_unix_stream_socket() -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use rustix::net::{socket_with, AddressFamily, SocketFlags, SocketType};
 
-    // The cfg list is std's own (`library/std/src/sys/pal/unix/net.rs`).
-    #[cfg(any(
-        target_os = "android",
-        target_os = "dragonfly",
-        target_os = "freebsd",
-        target_os = "illumos",
-        target_os = "linux",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "solaris",
-    ))]
-    let socket_type = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
-    #[cfg(not(any(
-        target_os = "android",
-        target_os = "dragonfly",
-        target_os = "freebsd",
-        target_os = "illumos",
-        target_os = "linux",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "solaris",
-    )))]
-    let socket_type = libc::SOCK_STREAM;
-
-    // Safety: a socket(2) call with constant arguments; the descriptor it
-    // returns is handed to `OwnedFd` before anything can go wrong with it.
-    let raw = unsafe { libc::socket(libc::AF_UNIX, socket_type, 0) };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // Safety: `raw` is a fresh descriptor this function just created and has
-    // not shared; `OwnedFd` becomes its sole owner and will close it, including
-    // on every early return below.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-
-    #[cfg(not(any(
-        target_os = "android",
-        target_os = "dragonfly",
-        target_os = "freebsd",
-        target_os = "illumos",
-        target_os = "linux",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "solaris",
-    )))]
+    #[cfg(not(target_vendor = "apple"))]
+    let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
+    #[cfg(target_vendor = "apple")]
+    let flags = SocketFlags::empty();
+    let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None)?;
+    #[cfg(target_vendor = "apple")]
     {
-        use std::os::fd::AsRawFd;
-        // Safety for the block: plain fcntl/setsockopt calls on a live
-        // descriptor this function owns.
-        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        #[cfg(target_vendor = "apple")]
-        {
-            let one: libc::c_int = 1;
-            if unsafe {
-                libc::setsockopt(
-                    fd.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_NOSIGPIPE,
-                    &one as *const _ as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            } < 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+        rustix::io::ioctl_fionbio(&fd, true)?;
+        rustix::net::sockopt::set_socket_nosigpipe(&fd, true)?;
     }
-
     Ok(fd)
-}
-
-#[cfg(unix)]
-fn connect_unix_stream(
-    fd: &std::os::fd::OwnedFd,
-    addr: &libc::sockaddr_un,
-    addr_len: libc::socklen_t,
-) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-
-    // Safety: the descriptor is live and addr_len is the initialized address length.
-    if unsafe {
-        libc::connect(
-            fd.as_raw_fd(),
-            (addr as *const libc::sockaddr_un).cast(),
-            addr_len,
-        )
-    } == 0
-    {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
 }
 
 /// Try one Unix socket connect without waiting for backlog space or retaining the stream.
 #[cfg(unix)]
 pub fn ipc_probe(path: &std::path::Path) -> std::io::Result<()> {
-    let (addr, addr_len) = unix_socket_address(path)?;
+    let addr = unix_socket_address(path)?;
     let fd = nonblocking_unix_stream_socket()?;
-    connect_unix_stream(&fd, &addr, addr_len)
+    Ok(rustix::net::connect(&fd, &addr)?)
 }
 
 #[cfg(unix)]
@@ -276,19 +166,17 @@ fn backlog_retry_delay(
 /// Connect with the IPC backlog deadline and return a stream supporting half-close.
 #[cfg(unix)]
 pub fn ipc_connect_unix(path: &std::path::Path) -> std::io::Result<std::os::unix::net::UnixStream> {
-    use std::os::fd::AsRawFd;
-
-    let (addr, addr_len) = unix_socket_address(path)?;
+    let addr = unix_socket_address(path)?;
     let fd = nonblocking_unix_stream_socket()?;
 
     let deadline = std::time::Instant::now() + IPC_CONNECT_TIMEOUT;
-    while let Err(err) = connect_unix_stream(&fd, &addr, addr_len) {
-        if err.kind() == std::io::ErrorKind::Interrupted {
+    while let Err(err) = rustix::net::connect(&fd, &addr) {
+        if err == rustix::io::Errno::INTR {
             continue;
         }
         let delay = backlog_retry_delay(
             path,
-            err,
+            err.into(),
             A_FULL_BACKLOG_IS_REFUSED,
             deadline.saturating_duration_since(std::time::Instant::now()),
         )?;
@@ -297,17 +185,9 @@ pub fn ipc_connect_unix(path: &std::path::Path) -> std::io::Result<std::os::unix
 
     // Every caller expects blocking reads and writes; the socket was only made
     // non-blocking so that the connect above could be bounded.
-    // Safety: `fd` is a live descriptor owned here.
-    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // Safety: as above; clearing the flag this function itself set.
-    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-
-    Ok(std::os::unix::net::UnixStream::from(fd))
+    let stream = std::os::unix::net::UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 #[cfg(unix)]

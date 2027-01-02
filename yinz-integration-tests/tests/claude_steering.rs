@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 //! Claude steering and background activity across IPC, screen, and PTY delivery.
 use serde_json::json;

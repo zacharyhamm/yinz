@@ -10,6 +10,8 @@
 //! `.to_anyhow()` keep importing `yinz_runtime::errors::prelude::*`, which re-exports this
 //! prelude plus `ToAnyhow`.
 
+#![forbid(unsafe_code)]
+
 use anyhow::Context;
 
 /// Re-exports of common error-handling code.

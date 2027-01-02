@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -303,11 +303,9 @@ pub struct PaneSession {
     pub argv: Vec<String>,
     handle: Mutex<PtyHostHandle>,
     pub(super) detected_theme: Mutex<Option<yinz_types::agent::theme::DetectedAgentTheme>>,
-    /// Kept alive for as long as the pane exists. Both pumps borrow the raw
-    /// descriptor; if either owned it, its exit would close a number the other
-    /// might still be using — and by then it could belong to another pane.
-    _master: OwnedFd,
-    master_fd: RawFd,
+    /// Kept alive for as long as the pane exists. Both pumps borrow it; if
+    /// either owned it, its exit would close the terminal under the other.
+    master: OwnedFd,
     pub child_pid: ProcessId,
     ring: Mutex<OutputRing>,
     /// Who the pane is talking to, and which connection that is.
@@ -392,15 +390,13 @@ impl PaneSession {
         ring: OutputRing,
         since: Option<Instant>,
     ) -> Self {
-        let master_fd = master.as_raw_fd();
         Self {
             token,
             command: argv.join(" "),
             argv,
             handle: Mutex::new(handle),
             detected_theme: Mutex::new(None),
-            _master: master,
-            master_fd,
+            master,
             child_pid,
             ring: Mutex::new(ring),
             wire: Mutex::new(WireState::Detached { since }),
@@ -434,19 +430,19 @@ impl PaneSession {
     /// has the other end, which is a file of its own.
     pub(super) fn make_master_nonblocking(&self) -> nix::Result<()> {
         use nix::fcntl::{fcntl, FcntlArg, OFlag};
-        let flags = OFlag::from_bits_retain(fcntl(&self._master, FcntlArg::F_GETFL)?);
+        let flags = OFlag::from_bits_retain(fcntl(&self.master, FcntlArg::F_GETFL)?);
         if !flags.contains(OFlag::O_NONBLOCK) {
-            fcntl(&self._master, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+            fcntl(&self.master, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
         }
         Ok(())
     }
 
-    pub fn master_fd(&self) -> RawFd {
-        self.master_fd
+    pub fn master(&self) -> BorrowedFd<'_> {
+        self.master.as_fd()
     }
 
     pub(super) fn resize(&self, size: &nix::pty::Winsize, temporary: bool) -> nix::Result<()> {
-        crate::pty_host::terminal::resize(self.master_fd, size)?;
+        crate::pty_host::terminal::resize(&self.master, size)?;
         if temporary {
             // SSH can deliver both resizes together. Even a SIGWINCH handler
             // can write status before it samples the size on the next frame.

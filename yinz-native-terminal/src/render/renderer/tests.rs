@@ -160,12 +160,6 @@ fn a_texture_last_filled_by_another_atlas_is_uploaded_whole_even_if_that_atlas_c
 }
 
 #[test]
-fn the_byte_view_of_vertices_has_four_bytes_per_float() {
-    let vertices = vec![1.0f32, 2.0, 3.0];
-    assert_eq!(bytemuck_cast(&vertices).len(), 12);
-}
-
-#[test]
 fn trail_vertices_pack_position_normalized_rgb_and_alpha() {
     use crate::render::cursor_trail::{TrailMesh, TrailVertex};
     let mesh = TrailMesh {

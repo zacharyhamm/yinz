@@ -1,4 +1,6 @@
 //! Project configuration is data. Reading it never launches a configured command or grants permissions.
+#![forbid(unsafe_code)]
+
 use yinz_types::configuration::Node;
 pub use yinz_types::project_config::{ProjectConfig, Snapshot};
 
@@ -164,7 +166,7 @@ pub fn access_root(
     root: &std::path::Path,
     write: Option<(&str, Option<&str>)>,
 ) -> Result<Snapshot, String> {
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use nix::fcntl::{openat, OFlag};
     use std::{fs, io::Read, os::unix::fs::OpenOptionsExt};
     let directory = root.join(".yinz");
     if write.is_some() {
@@ -191,25 +193,21 @@ pub fn access_root(
         let Some(directory) = directory.as_ref() else {
             return Ok(None);
         };
-        // SAFETY: the live directory descriptor and literal C string remain valid for openat.
-        let fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                c"agent-exit.kdl".as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
+        let file = match openat(
+            directory,
+            c"agent-exit.kdl",
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        ) {
+            Ok(file) => fs::File::from(file),
+            Err(nix::errno::Errno::ENOENT) => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "Cannot read .yinz/agent-exit.kdl (must be a regular file, not a symlink): {}",
+                    std::io::Error::from(e)
+                ))
+            },
         };
-        if fd < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::NotFound {
-                return Ok(None);
-            }
-            return Err(format!(
-                "Cannot read .yinz/agent-exit.kdl (must be a regular file, not a symlink): {e}"
-            ));
-        }
-        // SAFETY: openat returned a new owned descriptor.
-        let file = unsafe { fs::File::from_raw_fd(fd) };
         if !file.metadata().map_err(|e| e.to_string())?.is_file() {
             return Err(".yinz/agent-exit.kdl must be a regular file".into());
         }
@@ -266,27 +264,21 @@ pub fn access_root(
         temp.write_all(source.as_bytes())
             .map_err(|e| e.to_string())?;
         temp.as_file().sync_all().map_err(|e| e.to_string())?;
-        use std::os::unix::ffi::OsStrExt;
-        let from = std::ffi::CString::new(temp.path().as_os_str().as_bytes())
-            .map_err(|e| e.to_string())?;
         let directory = directory
             .as_ref()
             .ok_or("Missing configuration directory")?;
-        // SAFETY: both paths and the directory descriptor are live for this atomic rename.
-        if unsafe {
-            libc::renameat(
-                libc::AT_FDCWD,
-                from.as_ptr(),
-                directory.as_raw_fd(),
-                c"agent-exit.kdl".as_ptr(),
-            )
-        } != 0
-        {
-            return Err(format!(
+        nix::fcntl::renameat(
+            nix::fcntl::AT_FDCWD,
+            temp.path(),
+            directory,
+            c"agent-exit.kdl",
+        )
+        .map_err(|e| {
+            format!(
                 "Cannot atomically replace .yinz/agent-exit.kdl: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
+                std::io::Error::from(e)
+            )
+        })?;
         directory.sync_all().map_err(|e| e.to_string())?;
     }
     let source = read()?;

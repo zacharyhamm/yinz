@@ -89,26 +89,21 @@ fn same_worktree_cache_deduplicates_pending_and_failed_lookups_and_rejects_stale
 #[test]
 fn same_worktree_lookup_times_out_a_stalled_git_process() {
     let temp = tempfile::tempdir().unwrap();
-    yinz_test_support::write_warm_script(&temp.path().join("git"), "exec /bin/sleep 60");
-    let previous_path = std::env::var_os("PATH");
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::set_var("PATH", temp.path()) };
+    if yinz_test_support::reexec_test_with(|command| {
+        yinz_test_support::write_warm_script(&temp.path().join("git"), "exec /bin/sleep 60");
+        command.env("PATH", temp.path());
+    }) {
+        return;
+    }
     let (sender, receiver) = channels::unbounded();
     let mut cache = Worktrees::default();
     cache.refresh(
         HashSet::from([temp.path().to_path_buf()]),
         Some(SenderWithContext::new(sender)),
     );
-    let completion = receiver.recv_timeout(Duration::from_secs(15));
-    if let Some(previous_path) = previous_path {
-        // FIXME: Audit that the environment access only happens in single-threaded code.
-        unsafe { std::env::set_var("PATH", previous_path) };
-    } else {
-        // FIXME: Audit that the environment access only happens in single-threaded code.
-        unsafe { std::env::remove_var("PATH") };
-    }
+    let completion = receiver.recv_timeout(Duration::from_secs(15)).unwrap();
     assert!(matches!(
-        completion.unwrap().0,
+        completion.0,
         ScreenInstruction::AgentWorktreeResolved { root: None, .. }
     ));
 }

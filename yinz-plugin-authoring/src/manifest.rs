@@ -257,17 +257,11 @@ fn check_provider(bytes: &[u8]) -> Result<()> {
 // Match CommandLaunch search order and permission-error precedence without spawning.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn executable(root: &Path, program: &str, path: Option<&OsStr>) -> Result<()> {
-    use std::os::unix::ffi::OsStrExt;
     fn check(file: &Path) -> io::Result<()> {
         if !fs::metadata(file)?.is_file() {
             return Err(io::Error::from_raw_os_error(libc::EACCES));
         }
-        let name = std::ffi::CString::new(file.as_os_str().as_bytes())?;
-        // SAFETY: name is a live NUL-terminated pathname.
-        if unsafe { libc::access(name.as_ptr(), libc::X_OK) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        Ok(rustix::fs::access(file, rustix::fs::Access::EXEC_OK)?)
     }
     let context = || format!("cannot execute {program:?} from {}", root.display());
     if program.contains('/') {

@@ -304,8 +304,8 @@ fn check_forward_readiness(outcome: BacklogOutcome) {
 
     // The fixture holds all accepts independently of the SSH child's lifetime.
     let listener = UnixListener::bind(&socket_path).unwrap();
-    // Safety: listen changes the backlog of the live Unix listener owned by this fixture.
-    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+    // Only the backlog limit changes.
+    rustix::net::listen(&listener, 1).unwrap();
     let addr = UnixAddr::new(&socket_path).unwrap();
     let full_errno = if cfg!(target_os = "linux") {
         nix::errno::Errno::EAGAIN

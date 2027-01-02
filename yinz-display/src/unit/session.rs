@@ -9,10 +9,7 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     io::{Read, Write},
-    os::{
-        fd::{AsRawFd, OwnedFd},
-        unix::process::CommandExt,
-    },
+    os::{fd::OwnedFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     sync::OnceLock,
     time::{Duration, Instant},
@@ -557,11 +554,8 @@ fn only_a_line_that_was_typed_over_a_picture_is_discarded() {
     }
     let pty = nix::pty::openpty(None, None).unwrap();
     nix::unistd::setsid().unwrap();
-    // SAFETY: both only change this process's stdin and its terminal. It is not a group's leader.
-    unsafe {
-        assert_eq!(libc::dup2(pty.slave.as_raw_fd(), 0), 0);
-        assert_eq!(libc::ioctl(0, libc::TIOCSCTTY, 0), 0);
-    }
+    rustix::stdio::dup2_stdin(&pty.slave).unwrap();
+    rustix::process::ioctl_tiocsctty(std::io::stdin()).unwrap();
     let keyboard = std::fs::File::from(pty.master);
     let pane = (64, 48);
     for (part, shown, stays) in [

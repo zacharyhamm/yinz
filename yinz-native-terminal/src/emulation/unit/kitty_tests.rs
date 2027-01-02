@@ -32,8 +32,11 @@ fn shared_media_reads_no_more_than_the_record_names() {
 fn shared_media_that_is_not_a_plain_file_is_refused_without_blocking() {
     let directory = media_dir();
     let fifo = directory.path().join("fifo");
-    let name = std::ffi::CString::new(fifo.to_string_lossy().into_owned()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    nix::unistd::mkfifo(
+        &fifo,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
     assert_eq!(read_shared_media(&fifo.to_string_lossy(), 4), None);
     assert_eq!(
         read_shared_media(&directory.path().to_string_lossy(), 4),

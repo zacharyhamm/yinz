@@ -2,9 +2,14 @@
 //! error precedence and the decision to complete after either reader outcome.
 //! Matching observations cannot exclude changes between system calls.
 use super::*;
+#[cfg(any(target_os = "linux", test))]
+use std::os::fd::AsRawFd;
+#[cfg(test)]
+use std::os::fd::RawFd;
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
 
 const FLAGS: i32 = SEARCH_ACCESS | libc::O_DIRECTORY | libc::O_CLOEXEC;
+#[cfg(target_os = "linux")]
 const CAPACITY: usize = libc::PATH_MAX as usize;
 
 #[derive(Clone, Copy, Debug)]
@@ -93,6 +98,7 @@ pub enum Gap {
     #[cfg(target_os = "linux")]
     GetCwd(i32),
     Malformed,
+    #[cfg(any(target_os = "linux", test))]
     Truncated,
 }
 
@@ -316,7 +322,7 @@ impl Probe {
         self.hook.as_ref().map_or(Ok(()), |hook| hook(event))
     }
 
-    fn call(&self, fd: RawFd, call: Call<'_>) -> Observation<Reply> {
+    fn call(&self, fd: BorrowedFd<'_>, call: Call<'_>) -> Observation<Reply> {
         native::acquire(Request { fd, call }, |request| {
             let result = native::dispatch(request);
             #[cfg(test)]
@@ -340,7 +346,7 @@ impl Probe {
     }
 
     fn open(&self, name: &CStr, held: Option<OwnedFd>) -> Opened {
-        let at = libc::AT_FDCWD;
+        let at = nix::fcntl::AT_FDCWD;
         let open = || {
             self.call(at, Call::OpenAt { name, flags: FLAGS })
                 .map(Reply::directory)
@@ -355,16 +361,15 @@ impl Probe {
     }
 
     fn directory(&self, fd: BorrowedFd<'_>, spelling: Observation<PathBuf>) -> Directory {
-        let raw = fd.as_raw_fd();
         Directory {
-            identity: self.call(raw, Call::Stat).map(Reply::selection),
-            live: self.call(raw, Call::Liveness).map(|reply| match reply {
+            identity: self.call(fd, Call::Stat).map(Reply::selection),
+            live: self.call(fd, Call::Liveness).map(|reply| match reply {
                 Reply::Liveness(object, links) => (object, links),
                 _ => unreachable!("liveness dispatch"),
             }),
             search: self
                 .call(
-                    raw,
+                    fd,
                     Call::StatAt {
                         name: c".",
                         flags: 0,
@@ -438,7 +443,7 @@ impl Probe {
 
 type Spellings = Vec<Observation<PathBuf>>;
 
-fn physical(bytes: &[u8]) -> Observation<PathBuf> {
+pub fn physical(bytes: &[u8]) -> Observation<PathBuf> {
     if !bytes.starts_with(b"/")
         || bytes.contains(&0)
         || (bytes != b"/"
@@ -455,12 +460,8 @@ fn physical(bytes: &[u8]) -> Observation<PathBuf> {
 impl Probe {
     fn spell(&self, _: Option<Source>, fds: &[BorrowedFd<'_>]) -> (Source, Spellings) {
         let paths = fds.iter().map(|fd| {
-            let mut buffer = [0xffu8; CAPACITY];
-            // SAFETY: F_GETPATH writes at most MAXPATHLEN bytes to this buffer.
-            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) } < 0 {
-                return Err(Gap::GetPath(errno()));
-            }
-            let name = CStr::from_bytes_until_nul(&buffer).map_err(|_| Gap::Truncated)?;
+            let name =
+                rustix::fs::getpath(fd).map_err(|errno| Gap::GetPath(errno.raw_os_error()))?;
             physical(name.to_bytes())
         });
         (Source::GetPath, paths.collect())
@@ -479,7 +480,7 @@ impl Probe {
         })?;
         let dir = self
             .call(
-                libc::AT_FDCWD,
+                nix::fcntl::AT_FDCWD,
                 Call::OpenAt {
                     // After unshare(CLONE_FILES), /proc/self/fd can name
                     // unrelated descriptors in the thread group leader.
@@ -488,13 +489,10 @@ impl Probe {
                 },
             )?
             .directory();
-        let mut fs = MaybeUninit::<libc::statfs>::uninit();
-        // SAFETY: fstatfs initializes the buffer on success. Keep the verified
-        // directory open across the batch so all readlinkat calls use it.
-        if unsafe { libc::fstatfs(dir.as_raw_fd(), fs.as_mut_ptr()) } < 0 {
-            return Err(Gap::ProcStat(errno()));
-        }
-        if unsafe { fs.assume_init() }.f_type != libc::PROC_SUPER_MAGIC {
+        // Keep the verified directory open across the batch so all readlinkat
+        // calls use it.
+        let fs = nix::sys::statfs::fstatfs(&dir).map_err(|e| Gap::ProcStat(errno(e)))?;
+        if fs.filesystem_type() != nix::sys::statfs::PROC_SUPER_MAGIC {
             return Err(Gap::WrongFilesystem);
         }
         Ok(dir)
@@ -503,7 +501,7 @@ impl Probe {
     fn proc_path(&self, dir: BorrowedFd<'_>, fd: BorrowedFd<'_>) -> Observation<PathBuf> {
         let name = CString::new(fd.as_raw_fd().to_string()).expect("decimal fd has no NUL");
         let Reply::Link(link) = self.call(
-            dir.as_raw_fd(),
+            dir,
             Call::ReadLink {
                 name: &name,
                 capacity: CAPACITY,
@@ -554,11 +552,10 @@ impl Probe {
                 .spawn_scoped(scope, || {
                     #[cfg(test)]
                     self.event(Event::Isolate).map_err(Gap::Isolate)?;
-                    // SAFETY: detach only the worker's filesystem state. No
-                    // fchdir is permitted until its cwd is private.
-                    if unsafe { libc::unshare(libc::CLONE_FS) } < 0 {
-                        return Err(Gap::Isolate(errno()));
-                    }
+                    // Detach only the worker's filesystem state. No fchdir is
+                    // permitted until its cwd is private.
+                    nix::sched::unshare(nix::sched::CloneFlags::CLONE_FS)
+                        .map_err(|e| Gap::Isolate(errno(e)))?;
                     Ok(fds.iter().map(|&fd| self.cwd_path(fd)).collect())
                 })
                 .map_err(|e| Gap::Spawn(e.raw_os_error()))?;
@@ -569,28 +566,16 @@ impl Probe {
     }
 
     fn cwd_path(&self, fd: BorrowedFd<'_>) -> Observation<PathBuf> {
-        let raw = fd.as_raw_fd();
         #[cfg(test)]
-        self.event(Event::Change(raw))
+        self.event(Event::Change(fd.as_raw_fd()))
             .map_err(Gap::ChangeDirectory)?;
-        // SAFETY: the caller owns the live directory until this worker joins.
-        if unsafe { libc::fchdir(raw) } < 0 {
-            return Err(Gap::ChangeDirectory(errno()));
-        }
+        nix::unistd::fchdir(fd).map_err(|e| Gap::ChangeDirectory(errno(e)))?;
         #[cfg(test)]
-        self.event(Event::GetCwd(raw)).map_err(Gap::GetCwd)?;
-        let mut buffer = [0xffu8; CAPACITY];
-        // SAFETY: pass the full writable buffer. The kernel counts the NUL.
-        let count = unsafe { libc::syscall(libc::SYS_getcwd, buffer.as_mut_ptr(), buffer.len()) };
-        if count < 0 {
-            return Err(Gap::GetCwd(errno()));
-        }
-        Self::cwd_bytes(&buffer, count as usize)
-    }
-
-    pub fn cwd_bytes(buffer: &[u8], count: usize) -> Observation<PathBuf> {
-        let bytes = buffer.get(..count).ok_or(Gap::Truncated)?;
-        let name = CStr::from_bytes_with_nul(bytes).map_err(|_| Gap::Malformed)?;
+        self.event(Event::GetCwd(fd.as_raw_fd()))
+            .map_err(Gap::GetCwd)?;
+        // This is the system call, without the C library's fallback for an unreachable path.
+        let name = rustix::process::getcwd(Vec::with_capacity(CAPACITY))
+            .map_err(|errno| Gap::GetCwd(errno.raw_os_error()))?;
         physical(name.to_bytes())
     }
 }

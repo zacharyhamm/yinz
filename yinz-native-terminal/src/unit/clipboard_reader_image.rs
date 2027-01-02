@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(target_os = "linux")]
+use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 #[cfg(target_os = "macos")]
 use std::fs;
 
@@ -565,13 +567,13 @@ fn wait_on<T: Clone + Send + 'static>(
     value
 }
 
-/// Wait for a process this test reaps but did not spawn, returning its raw status.
+/// Wait for a process this test reaps but did not spawn.
 #[cfg(target_os = "linux")]
-fn wait_for_orphan(pid: libc::pid_t, timeout: Duration) -> libc::c_int {
+fn wait_for_orphan(pid: unistd::Pid, timeout: Duration) -> WaitStatus {
     wait_on("the orphaned reader to exit", timeout, move || {
-        let mut raw = 0;
-        // SAFETY: waitpid writes one status through a valid pointer.
-        (unsafe { libc::waitpid(pid, &mut raw, libc::WNOHANG) } == pid).then_some(raw)
+        waitpid(pid, Some(WaitPidFlag::WNOHANG))
+            .ok()
+            .filter(|status| *status != WaitStatus::StillAlive)
     })
 }
 
@@ -582,19 +584,9 @@ fn native_capture_reader_timer_ends_a_reader_whose_parent_masked_the_alarm() {
     }
     let budget = Duration::from_millis(500);
     // This isolated copy ignores SIGALRM, and the spawning thread also blocks it.
-    // SAFETY: only this re-executed test process changes the disposition.
-    unsafe { libc::signal(libc::SIGALRM, libc::SIG_IGN) };
+    yinz_sys::signal::ignore(libc::SIGALRM).unwrap();
     let (status, elapsed) = std::thread::spawn(move || {
-        // SAFETY: pthread_sigmask changes only this thread's mask.
-        unsafe {
-            let mut alarm = std::mem::zeroed::<libc::sigset_t>();
-            libc::sigemptyset(&mut alarm);
-            libc::sigaddset(&mut alarm, libc::SIGALRM);
-            assert_eq!(
-                libc::pthread_sigmask(libc::SIG_BLOCK, &alarm, std::ptr::null_mut()),
-                0
-            );
-        }
+        SigSet::from(Signal::SIGALRM).thread_block().unwrap();
         let (_parent, peer) = UnixStream::pair().unwrap();
         let started = Instant::now();
         // No reader_reply: the parent never kills this reader.
@@ -625,20 +617,12 @@ fn native_capture_reader_timer_ends_a_reader_whose_parent_masked_the_alarm() {
 #[ignore = "clipboard reader re-exec helper"]
 fn clipboard_reader_stub_report() {
     stub_args();
-    // SAFETY: these calls take no pointers or write into local values.
-    let (pid, pgid, ppid, alarm_default, alarm_blocked) = unsafe {
-        let mut action = std::mem::zeroed::<libc::sigaction>();
-        libc::sigaction(libc::SIGALRM, std::ptr::null(), &mut action);
-        let mut mask = std::mem::zeroed::<libc::sigset_t>();
-        libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask);
-        (
-            libc::getpid(),
-            libc::getpgrp(),
-            libc::getppid(),
-            action.sa_sigaction == libc::SIG_DFL,
-            libc::sigismember(&mask, libc::SIGALRM) == 1,
-        )
-    };
+    let pid = unistd::getpid().as_raw();
+    let pgid = unistd::getpgrp().as_raw();
+    let ppid = unistd::getppid().as_raw();
+    // Exec leaves a signal ignored or default.
+    let alarm_default = !yinz_sys::signal::is_ignored(libc::SIGALRM).unwrap();
+    let alarm_blocked = SigSet::thread_get_mask().unwrap().contains(Signal::SIGALRM);
     let limits = std::fs::read_to_string("/proc/self/limits").unwrap();
     let listing = format!("/proc/{pid}/fd");
     let mut fds: Vec<i32> = std::fs::read_dir("/proc/self/fd")
@@ -700,8 +684,7 @@ fn hold(_reader: Child) -> ! {
 fn native_capture_reader_is_supervised_before_exec() {
     use std::io::BufRead;
     // Orphans of the killed intermediate reparent to this test process.
-    // SAFETY: prctl takes plain integers.
-    assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
+    nix::sys::prctl::set_child_subreaper(true).unwrap();
     let mut intermediate = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", INTERMEDIATE, "--include-ignored", "--nocapture"])
         .stdout(Stdio::piped())
@@ -725,7 +708,7 @@ fn native_capture_reader_is_supervised_before_exec() {
         let _ = intermediate.wait();
     }
     let report: serde_json::Value = serde_json::from_str(&report.unwrap()).unwrap();
-    let reader = report["pid"].as_i64().unwrap() as libc::pid_t;
+    let reader = unistd::Pid::from_raw(report["pid"].as_i64().unwrap() as libc::pid_t);
     assert_eq!(report["pgid"], report["pid"], "reader leads its own group");
     assert_eq!(report["ppid"], intermediate.id());
     assert_eq!(report["fds"], serde_json::json!([0, 1, 2]));
@@ -754,8 +737,8 @@ fn native_capture_reader_is_supervised_before_exec() {
     // Its timer and CPU limit are a minute away, so only PDEATHSIG explains SIGKILL.
     let status = wait_for_orphan(reader, Duration::from_secs(10));
     assert!(
-        libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL,
-        "reader status {status:#x}"
+        matches!(status, WaitStatus::Signaled(_, Signal::SIGKILL, _)),
+        "reader status {status:?}"
     );
 }
 
@@ -837,6 +820,7 @@ fn native_capture_stalled_providers_end_within_the_deadline() {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn fields(text: &ClipboardText) -> std::collections::HashMap<String, String> {
     let ClipboardText::Text(text) = text else {
         panic!("expected reader text");
@@ -976,10 +960,7 @@ fn native_capture_wayland_requests_the_original_seat_for_both_offers() {
 #[cfg(target_os = "macos")]
 #[test]
 fn native_resume_clipboard_reader_opens_displaced_running_macos_image() {
-    use std::{
-        ffi::CString,
-        os::unix::{ffi::OsStrExt, fs::MetadataExt},
-    };
+    use std::os::unix::fs::MetadataExt;
     const CHILD: &str = "YINZ_TEST_CLIPBOARD_READER_EXCHANGE";
     if let Some(directory) = std::env::var_os(CHILD) {
         let directory = std::path::PathBuf::from(directory);
@@ -989,12 +970,14 @@ fn native_resume_clipboard_reader_opens_displaced_running_macos_image() {
             std::env::current_exe().unwrap().canonicalize().unwrap()
         );
         let before = open_reader_image().unwrap().metadata().unwrap();
-        let installed = CString::new(installed.as_os_str().as_bytes()).unwrap();
-        let staged = CString::new(directory.join("successor").as_os_str().as_bytes()).unwrap();
-        // SAFETY: both nul-terminated paths are private fixture entries on the same volume.
-        let exchanged =
-            unsafe { libc::renamex_np(installed.as_ptr(), staged.as_ptr(), libc::RENAME_SWAP) };
-        assert_eq!(exchanged, 0, "{}", std::io::Error::last_os_error());
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            &installed,
+            rustix::fs::CWD,
+            directory.join("successor"),
+            rustix::fs::RenameFlags::EXCHANGE,
+        )
+        .unwrap();
         let source = open_reader_image().unwrap();
         let after = source.metadata().unwrap();
         assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
@@ -1098,25 +1081,17 @@ const LIMITS: &str = "input::clipboard_helper::tests::clipboard_reader_stub_limi
 #[ignore = "clipboard reader re-exec helper"]
 fn clipboard_reader_stub_limits() {
     stub_args();
-    let limit = |resource| {
-        let mut value = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: getrlimit writes one local rlimit.
-        assert_eq!(unsafe { libc::getrlimit(resource, &mut value) }, 0);
-        value.rlim_cur
-    };
+    let limit = |resource| getrlimit(resource).unwrap().0;
     // Opening descriptors past the limit fails instead of succeeding.
     let opened = (0..512)
         .map_while(|_| fs::File::open("/dev/null").ok())
         .collect::<Vec<_>>()
         .len();
     let report = serde_json::json!({
-        "cpu": limit(libc::RLIMIT_CPU),
-        "files": limit(libc::RLIMIT_NOFILE),
-        "size": limit(libc::RLIMIT_FSIZE),
-        "core": limit(libc::RLIMIT_CORE),
+        "cpu": limit(Resource::RLIMIT_CPU),
+        "files": limit(Resource::RLIMIT_NOFILE),
+        "size": limit(Resource::RLIMIT_FSIZE),
+        "core": limit(Resource::RLIMIT_CORE),
         "opened": opened,
         "timer": timer_remaining().map(|left| left.as_millis() as u64),
     });

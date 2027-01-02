@@ -1,4 +1,6 @@
 //! Executable for manifest host and opt-in protocol conformance tests.
+#![forbid(unsafe_code)]
+
 mod clients;
 mod commands;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -32,10 +34,6 @@ mod native {
         Actor, Capabilities, Error, Event, Frame, Host, Job, PermissionType, Plugin,
         PluginCommand as C, TaskId, Worker, Workers,
     };
-    unsafe extern "C" {
-        fn alarm(seconds: u32) -> u32;
-        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-    }
     struct CallbackCheck;
     impl Plugin for CallbackCheck {
         fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
@@ -508,11 +506,15 @@ mod native {
     }
 
     fn helper() -> io::Result<()> {
+        // Only an open descriptor has an entry, such as stdin.
+        let descriptors = std::path::Path::new(if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else {
+            "/dev/fd"
+        });
+        assert!(descriptors.join("0").symlink_metadata().is_ok());
         for slot in env::args().skip(2) {
-            let fd = slot.parse::<i32>().unwrap();
-            // SAFETY: F_GETFD only queries the inherited descriptor table.
-            assert_eq!(unsafe { fcntl(fd, 1) }, -1);
-            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(9)); // EBADF
+            assert!(descriptors.join(slot).symlink_metadata().is_err());
         }
         assert_eq!(io::stdin().read(&mut [0])?, 0);
         io::stdout().write_all(b"from child")?;
@@ -669,8 +671,11 @@ mod native {
             },
             _ => {},
         }
-        // SAFETY: this single-use test executable owns its lifetime timer.
-        unsafe { alarm(45) };
+        // Bound the life of this single-use executable, even if the host never ends it.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(45));
+            std::process::abort();
+        });
         let mode = env::args().nth(1).unwrap();
         if mode == "service-check" {
             return Ok(run(super::services::Services::default())?);

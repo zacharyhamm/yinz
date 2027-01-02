@@ -46,3 +46,5 @@ hegeltest = "0.29.3"
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 nix = { workspace = true, features = ["fs", "hostname", "user", "term"] }
+rustix = { workspace = true, features = ["fs"] }
+yinz-sys = { workspace = true }

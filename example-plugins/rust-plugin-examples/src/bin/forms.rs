@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use yinz_plugin_sdk::{
     types::data::EventType,

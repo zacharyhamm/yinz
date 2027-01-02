@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(unix)]
 //! Pi's launch and prompt-control path through the host, PTY and screen threads.
 use serde_json::json;

@@ -221,11 +221,11 @@ impl Fixture {
             "text/plain;charset=utf-8",
             OwnerData::Text("never sent"),
         );
-        // SAFETY: kill takes plain integers and the owner is this test's child.
-        assert_eq!(
-            unsafe { libc::kill(owner.0.id() as libc::pid_t, libc::SIGSTOP) },
-            0
-        );
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(owner.0.id() as i32),
+            nix::sys::signal::Signal::SIGSTOP,
+        )
+        .unwrap();
         owner
     }
 }

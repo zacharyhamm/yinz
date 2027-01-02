@@ -6,8 +6,6 @@
 use super::*;
 use yinz_types::internal_ids::ProcessId;
 
-use std::os::fd::AsRawFd;
-
 /// A pty with a shell on it, so the probe has something real to look at.
 struct Pane {
     pty: nix::pty::OpenptyResult,
@@ -19,25 +17,16 @@ impl Pane {
     /// own process group and owning the terminal — exactly how a supervisor
     /// arranges it, which is what makes `tcgetpgrp` meaningful.
     fn new(script: &str) -> Self {
-        use std::os::unix::process::CommandExt;
         let pty = nix::pty::openpty(None, None).expect("openpty failed");
-        let slave_fd = pty.slave.as_raw_fd();
         let mut cmd = std::process::Command::new("/bin/sh");
         cmd.arg("-c").arg(script);
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::login_tty(slave_fd) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        crate::pty_host::terminal::attach(&mut cmd, &pty.slave, false).unwrap();
         let child = cmd.spawn().expect("spawn failed");
         Self { pty, child }
     }
 
-    fn master_fd(&self) -> std::os::fd::RawFd {
-        self.pty.master.as_raw_fd()
+    fn master(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.pty.master.as_fd()
     }
 
     fn pid(&self) -> u32 {
@@ -63,7 +52,7 @@ fn a_pane_reports_its_own_command_and_directory() {
     let pane = Pane::new("cd /tmp && sleep 5; :");
     pane.settle();
 
-    let probe = probe(pane.master_fd(), ProcessId::new(pane.pid()));
+    let probe = probe(pane.master(), ProcessId::new(pane.pid()));
     let shell = probe.shell_argv.expect("no shell argv");
     assert!(
         shell.iter().any(|a| a.contains("sh")),
@@ -87,7 +76,7 @@ fn a_foreground_process_is_reported_separately_from_the_shell() {
     let pane = Pane::new("sleep 5 < /dev/tty");
     pane.settle();
 
-    let probe = probe(pane.master_fd(), ProcessId::new(pane.pid()));
+    let probe = probe(pane.master(), ProcessId::new(pane.pid()));
     match probe.foreground_argv {
         Some(argv) => assert!(
             argv.iter().any(|a| a.contains("sleep")),
@@ -115,7 +104,7 @@ fn a_pane_with_nothing_in_the_foreground_reports_no_foreground_command() {
     let pane = Pane::new("exec sleep 5");
     pane.settle();
 
-    let probe = probe(pane.master_fd(), ProcessId::new(pane.pid()));
+    let probe = probe(pane.master(), ProcessId::new(pane.pid()));
     assert_eq!(
         probe.foreground_argv, None,
         "the pane's own process must not be reported as a foreground command"
@@ -139,7 +128,7 @@ fn probing_a_process_that_is_gone_reports_nothing() {
     // Give the kernel a moment to reap it.
     std::thread::sleep(std::time::Duration::from_millis(100));
 
-    let probe = probe(pty.master.as_raw_fd(), ProcessId::new(pid));
+    let probe = probe(&pty.master, ProcessId::new(pid));
     assert_eq!(probe.cwd, None);
     assert_eq!(probe.shell_argv, None);
 }
