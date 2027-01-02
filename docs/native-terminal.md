@@ -162,9 +162,11 @@ If the app cannot start, the command exits with status 1 and prints the reason.
 
 The app shares the regular clipboard with the desktop, such as sway, and so
 with desktop programs, terminal panes and other apps. Text, images and every
-other type pass both ways unchanged. Copy and paste with the app's own keys or
-menus. In Locked mode the app gets all of those keys. In other modes it does
-not get a key that Yinz uses itself.
+other type pass both ways unchanged. Copy and paste with the app's own keys,
+such as `Ctrl+c` and `Ctrl+v`. In Locked mode the app gets all of those keys.
+In other modes it does not get a key that Yinz uses itself. Buttons in the
+app's window work too. Its menus, such as Edit or the one of a right click,
+[do not open yet](#graphical-apps-in-a-pane).
 
 - **Requirements.** The desktop needs the Wayland protocol
   `ext-data-control-v1` or `wlr-data-control-unstable-v1`. sway and other
@@ -176,7 +178,9 @@ not get a key that Yinz uses itself.
   set the variable in the shell before you run `yinz open`.
 - **Without one.** The app keeps a clipboard of its own, and the
   [log](#diagnostics) says why. The same happens when the desktop goes away
-  while the app runs. What others copied there is then gone from the app.
+  while the app runs. What others copied there is then gone from the app. The
+  app does not connect again, even if the desktop comes back. To share the
+  clipboard of the new desktop, save your work and open the app again.
 - **Focus.** As on any Wayland desktop, the app sees the clipboard and can copy
   only while it has the keyboard.
 - **Order.** The last copy counts, wherever it was made. A program that never
@@ -277,8 +281,8 @@ a session says starts an app or shows one of another session.
   that started it ends, as at a logout.
 - **Clipboard.** The app shares [the clipboard](#clipboard-of-a-graphical-app)
   of that desktop while a window shows it with the focus. As it gets no keys
-  yet, it can copy and paste only with the mouse. Under X11 it has only a
-  clipboard of its own.
+  and its menus do not open yet, it can copy and paste only with buttons in its
+  window. Under X11 it has only a clipboard of its own.
 
 This has some limits.
 
@@ -1104,9 +1108,10 @@ cargo x test -- -p yinz -E 'test(/detached_app_|app_pane_/)' --no-tests fail
 The Linux clipboard and restart suites start private headless desktops.
 Install `sway`, `Xwayland`, `wl-clipboard` and `wtype`. Tests that compare
 screenshots need `grim`. The source update fixture also uses `strip` from
-binutils. The last command runs only the tests of the
-[clipboard of apps](#clipboard-of-a-graphical-app), which the one before it
-includes. `yinz-display` tests both protocols against a desktop of its own.
+binutils. The third command runs only the tests of the
+[clipboard of apps](#clipboard-of-a-graphical-app), which the second one
+includes. The last one runs the tests of `yinz-display`, which try both
+protocols against a desktop of their own.
 
 ```sh
 cargo x test -- -p yinz --test native_terminal --run-ignored only -j 4 -E 'test(/native_clipboard_/)' --no-tests fail
