@@ -813,7 +813,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "yinz-agent-types"
-version = "0.1.9-alpha.0"
+version = "0.1.9-alpha.1"
 dependencies = [
  "base64",
  "serde",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-core"
-version = "0.1.9-alpha.0"
+version = "0.1.9-alpha.1"
 dependencies = [
  "colorsys",
  "regex",
@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-errors"
-version = "0.1.9-alpha.0"
+version = "0.1.9-alpha.1"
 dependencies = [
  "anyhow",
  "log",
@@ -851,7 +851,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-layout-types"
-version = "0.1.9-alpha.0"
+version = "0.1.9-alpha.1"
 dependencies = [
  "form_urlencoded",
  "percent-encoding",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-plugin-protocol"
-version = "0.1.9-alpha.0"
+version = "0.1.9-alpha.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -876,7 +876,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-plugin-sdk"
-version = "0.1.9-alpha.0"
+version = "0.1.9-alpha.1"
 dependencies = [
  "rustix",
  "yinz-plugin-protocol",
@@ -888,7 +888,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-plugin-types"
-version = "0.1.9-alpha.0"
+version = "0.1.9-alpha.1"
 dependencies = [
  "base64",
  "serde",
@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-sys"
-version = "0.1.9-alpha.0"
+version = "0.1.9-alpha.1"
 dependencies = [
  "libc",
  "rustix",
@@ -912,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-tile"
-version = "0.1.9-alpha.0"
+version = "0.1.9-alpha.1"
 dependencies = [
  "base64",
  "fuzzy-matcher",
@@ -923,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-tile-markdown"
-version = "0.1.9-alpha.0"
+version = "0.1.9-alpha.1"
 dependencies = [
  "idna",
  "percent-encoding",
@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "yinz-types"
-version = "0.1.9-alpha.0"
+version = "0.1.9-alpha.1"
 dependencies = [
  "base64",
  "bytemuck",
