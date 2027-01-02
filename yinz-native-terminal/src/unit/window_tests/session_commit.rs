@@ -1444,6 +1444,58 @@ fn a_switch_and_its_swipe_show_an_app_only_with_its_own_session() {
     drop(old);
 }
 
+/// The window has a client in each session, with a mode of its own. A session that stays connected as
+/// a bookmark says so too while it is hidden.
+#[test]
+fn a_switch_brings_the_mode_of_the_session_that_it_shows() {
+    use yinz_types::{render_negotiation as caps, structured_render::FrameBuilder};
+    let report = |seq, locked| {
+        let mut frame = FrameBuilder::new(18, 2, seq);
+        frame.set_full_repaint(true);
+        frame.push_locked(locked);
+        ServerToClientMsg::RenderFrame {
+            frame: frame.finish(),
+        }
+    };
+    let mut offer = caps::Offer::reader(None);
+    offer.features |= caps::LOCKED_MODE;
+    let agreement = offer.select(None).unwrap();
+    let mut source = Source::local();
+    source.app.state.negotiate(agreement, None);
+    source.peer.send(report(10, true));
+    source.pump("Locked mode", |app| app.state.locked());
+    let ack = source.peer.recv();
+    assert_eq!(ack, ClientToServerMsg::RenderFrameAck { seq: 10 });
+    bookmark_key(&mut source, "b");
+
+    let mut first = move_to_next(&mut source);
+    assert!(!source.app.state.locked(), "the next session said nothing");
+    source.peer.send(report(10, true));
+    source.pump("Locked mode", |app| app.state.locked());
+    source.peer.send(report(11, false));
+    source.pump("Normal mode", |app| !app.state.locked());
+    bookmark_key(&mut source, "b");
+
+    bookmark_key(&mut source, "1");
+    assert!(source.app.state.locked(), "back in the first session");
+    while !matches!(
+        first.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    ) {}
+    first.send(report(11, false));
+    let mut next = source.follow(first);
+    source.pump("Normal mode", |app| !app.state.locked());
+    // Another client changes the mode of all clients in the session that is hidden now.
+    next.send(report(12, true));
+    source.pump("the hidden session's report", |app| {
+        app.parked.iter().any(|parked| parked.frame.state.locked())
+    });
+    assert!(!source.app.state.locked());
+    bookmark_key(&mut source, "2");
+    assert!(source.app.state.locked(), "in the next session again");
+    drop(next);
+}
+
 fn poll_picker(source: &mut Source) -> yinz_types::session_destination::Inventory {
     let Ok(ClientReply::Inventory(list)) = ask(source, ClientRequest::Inventory("picker".into()))
     else {

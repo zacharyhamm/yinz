@@ -284,6 +284,8 @@ pub struct TerminalState {
     pane_associations: Vec<structured_render::PaneAssociation>,
     pane_headers: Vec<u16>,
     app_panes: Option<structured_render::AppPanes>,
+    /// What the session's last report said, see [`Self::locked`].
+    locked: bool,
     geometry_stamp: u64,
     shared_media: bool,
     live: Option<(caps::Agreement, Option<Arc<MediaRoot>>)>,
@@ -324,6 +326,7 @@ impl TerminalState {
             pane_associations: Vec::new(),
             pane_headers: Vec::new(),
             app_panes: None,
+            locked: false,
             geometry_stamp: 0,
             shared_media: true,
             live: None,
@@ -348,6 +351,7 @@ impl TerminalState {
         self.pane_associations.clear();
         self.pane_headers.clear();
         self.app_panes = None;
+        self.locked = false;
         // A new attachment starts its own transfers; nothing of the last one completes.
         self.transfers = Transfers::default();
     }
@@ -524,6 +528,11 @@ impl TerminalState {
             .then(|| self.pane_headers.iter().any(|at| usize::from(*at) == pane))
     }
 
+    /// Whether this window's client is in Locked mode. False if the server does not say.
+    pub(crate) fn locked(&self) -> bool {
+        self.locked
+    }
+
     pub fn graphics_stamp(&self) -> GraphicsStamp {
         GraphicsStamp {
             geometry: self.geometry_stamp,
@@ -595,6 +604,12 @@ impl TerminalState {
             return Err(FrameError::Protocol(
                 h.seq,
                 "unnegotiated input acknowledgement".into(),
+            ));
+        }
+        if view.locked.is_some() && !self.negotiated(caps::LOCKED_MODE) {
+            return Err(FrameError::Protocol(
+                h.seq,
+                "unnegotiated report of Locked mode".into(),
             ));
         }
         // A frame without the record keeps the titles, unless it starts over.
@@ -833,6 +848,7 @@ impl TerminalState {
         if let Some(count) = view.input_ack {
             self.handled = self.handled.max(count);
         }
+        self.locked = view.locked.unwrap_or(self.locked);
         self.navigation = view
             .navigation
             .filter(|_| self.negotiated(caps::NAVIGATION) && self.pane_grids.is_some());

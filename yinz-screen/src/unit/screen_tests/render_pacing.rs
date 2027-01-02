@@ -2020,6 +2020,7 @@ mod native_window {
 
     mod held_clients;
     mod input_acks;
+    mod locked_mode;
 
     const WINDOW_FRAMES: u64 = 4;
     const WINDOW_BYTES: usize = 32 * 1024;
@@ -2030,6 +2031,7 @@ mod native_window {
         len: usize,
         cleared: bool,
         input_ack: Option<u64>,
+        locked: Option<bool>,
         navigation: Option<yinz_types::structured_render::Navigation>,
     }
 
@@ -2162,16 +2164,14 @@ mod native_window {
                             let viewer = self.viewers.entry(client).or_default();
                             viewer.apply(&bytes);
                             self.pictures.entry(client).or_default().apply(&bytes);
+                            let frame = yinz_types::structured_render::decode(&bytes).unwrap();
                             rendered.native.entry(client).or_default().push(Sent {
                                 seq: viewer.seq,
                                 len: bytes.len(),
                                 cleared: viewer.cleared,
-                                navigation: yinz_types::structured_render::decode(&bytes)
-                                    .unwrap()
-                                    .navigation,
-                                input_ack: yinz_types::structured_render::decode(&bytes)
-                                    .unwrap()
-                                    .input_ack,
+                                input_ack: frame.input_ack,
+                                locked: frame.locked,
+                                navigation: frame.navigation,
                             });
                         }
                     },

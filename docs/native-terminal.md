@@ -62,9 +62,18 @@ cannot see the app, `Ctrl+c` can [end it](#end-an-app-that-you-cannot-see).
 - **Characters.** The app gets the character that you typed, from any layout,
   compose sequence or input method. Its own keymap is a US one, and a
   character that is missing there is added.
-- **Window shortcuts.** The window keeps its shortcuts in every mode: paste,
-  copy, zoom, text size and [bookmarks](features/sessions.md). What it pastes
-  does not reach the app.
+- **Window shortcuts.** In Locked mode the app also gets the shortcuts of the
+  window: paste, copy, zoom, [text size](#text-size-of-one-pane) and
+  [bookmarks](features/sessions.md). The window does not read the clipboard
+  then. In the other modes it keeps these keys, and what it pastes does not
+  reach the app. It also keeps them while the palette or another popup has the
+  focus, so you can paste there, and in panes without an app.
+- **Exceptions.** The keys that close or answer a notice of the window stay
+  with the window: `Esc`, those of the SSH prompt and the recovery keys.
+  Bookmark shortcuts that a notice mentions go to the app in Locked mode. A
+  shortcut that you press just as the mode changes can still count for the old
+  mode. If the session's server is too old to report the mode, the window keeps
+  its shortcuts.
 - **Whole keys.** Each key is pressed and released at once. A held key repeats
   as in a terminal, but the app cannot see that you hold it, as games need.
   The app gets no modifier as a key of its own, such as `Alt` for a menu, and
@@ -188,7 +197,8 @@ a session says starts an app or shows one of another session.
   window's [app pane feature](#app-panes). If it is older, no app starts there.
 - **Picture and pointer.** They follow the rules of
   [`yinz open`](#graphical-apps-in-a-pane), in local and in remote sessions.
-  The app gets no keys yet, as nothing in its pane reads them.
+  The app gets no keys yet, as nothing in its pane reads them. In Locked mode
+  that includes the window's shortcuts, which the window leaves to it too.
 - **Return.** A window that comes back after a session switch, a lost
   connection or an update gets the same pane. It opens no second one, nor a
   new one for an app whose pane was closed meanwhile.
@@ -779,6 +789,7 @@ profiles requires a fresh attachment.
 | Pane associations | Match terminals to supervisors when capturing interactive local windows and to find the apps in panes. |
 | Pane headers | List the panes with a subtitle or pane tabs. Windows draw no app in them. |
 | App panes | Open, find and close the panes of apps that run on the viewer's computer. |
+| Locked mode | Report when the client enters or leaves Locked mode, in which an app gets the window's shortcuts. |
 | Display cutout and cutout rows | Reserve columns on one or more rows around a camera notch. |
 | Pane grids | Measured cells for individual panes. Enables compact bars, text scales, pane titles and tall tabs. |
 | Input ACKs and echo reports | Track handled input and report predictive echo state. |
@@ -846,6 +857,17 @@ the session is still making is left out. Watchers get no answer.
 `Exit` says with `session_ended` that the session is over and not only this
 attachment. The window then closes the session's apps. Older clients read a
 normal exit.
+
+### Locked mode
+
+The same windows offer `LOCKED_MODE` (bit 16777216) with frame v4. Record 20
+then says in one byte whether this client is in Locked mode: 1 if it is, 0 if
+not. The first frame of an attachment has the record, and so does the next
+frame after each change, which the server sends even if nothing else is new. A
+frame without the record leaves the mode as it was. A client that gets no
+frames for a while hears only the last mode. Each client has its own mode, also
+in a mirrored session. Without the feature the window takes the mode as not
+locked.
 
 ### Scaled panes
 

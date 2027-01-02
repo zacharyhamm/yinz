@@ -95,6 +95,8 @@ pub(crate) mod hooks {
         /// The notice that the surface-free window shows until Esc changed, or is gone. Reported by
         /// the same driver.
         Notice { text: Option<String> },
+        /// The surface-free window heard that its client entered or left Locked mode (#1401).
+        Locked(bool),
         /// The app in the pane with this reference sent a picture, by its width, height and first
         /// pixel, or has nothing to show (#1393).
         App {
@@ -121,6 +123,8 @@ pub(crate) mod hooks {
     pub enum Input {
         /// Text through the production typed-text path, as an IME commit (#258).
         Text(String),
+        /// Text that is in the window's clipboard from now on (#1401).
+        Clipboard(String),
         /// A key that is pressed, repeats this often, and is released.
         Key {
             key: winit::keyboard::Key,

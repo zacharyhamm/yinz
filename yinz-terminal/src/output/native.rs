@@ -17,6 +17,7 @@ use yinz_types::{data::PaletteColor, structured_render::*};
 use input_ack::InputAck;
 pub use input_ack::INPUT_ACK_DELAY;
 mod input_ack;
+mod locked_mode;
 use pane_grid::PaneLocalContent;
 pub(super) use pane_grid::PaneLocalPass;
 pub use pane_grid::{native_clip, PaneGridInputs, PaneHit, PaneTitle};
@@ -242,6 +243,9 @@ pub struct NativeRenderState {
     /// frame is one repaint that replaces them all.
     skipped: Option<SkippedFrames>,
     input_ack: InputAck,
+    /// Whether the client is in Locked mode, and what its frames last said about that.
+    locked: bool,
+    locked_sent: Option<bool>,
 }
 
 struct RetainedPaneKitty {
@@ -2253,6 +2257,9 @@ impl Output {
             builder.extend_graphics(&records);
             if let Some(count) = state.input_ack.take_due() {
                 builder.push_input_ack(count);
+            }
+            if let Some(locked) = state.take_locked() {
+                builder.push_locked(locked);
             }
             let mut frame = builder.finish();
             if grids {

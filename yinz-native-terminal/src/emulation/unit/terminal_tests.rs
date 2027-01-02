@@ -1595,6 +1595,45 @@ fn navigation_metadata_uses_only_current_hits_and_never_acknowledges_clicks_as_k
 }
 
 #[test]
+fn a_report_of_locked_mode_lasts_until_the_next_one_or_attachment() {
+    let frame = |seq, full, locked: Option<bool>| {
+        let mut frame = FrameBuilder::new(8, 2, seq);
+        frame.set_full_repaint(full);
+        if let Some(locked) = locked {
+            frame.push_locked(locked);
+        }
+        frame.finish()
+    };
+    let defaults = caps::Agreement::default();
+    let mut state = TerminalState::new(2, 8);
+    state.negotiate(defaults.clone(), None);
+    assert!(
+        matches!(state.apply_frame(&frame(1, true, Some(true))), Err(FrameError::Protocol(1, reason)) if reason.contains("unnegotiated report of Locked mode"))
+    );
+    state.apply_frame(&frame(1, true, None)).unwrap();
+    assert!(!state.locked(), "an older server");
+
+    let agreement = caps::Agreement {
+        features: defaults.features | caps::LOCKED_MODE,
+        ..defaults
+    };
+    state.negotiate(agreement.clone(), None);
+    for (seq, full, said, locked) in [
+        (1, true, Some(true), true),
+        (2, false, None, true),
+        (3, true, None, true),
+        (4, false, Some(false), false),
+        (5, false, None, false),
+        (6, false, Some(true), true),
+    ] {
+        state.apply_frame(&frame(seq, full, said)).unwrap();
+        assert_eq!(state.locked(), locked, "frame {seq}");
+    }
+    state.negotiate(agreement, None);
+    assert!(!state.locked(), "a new attachment");
+}
+
+#[test]
 fn pane_headers_belong_to_their_frame_and_need_an_agreement() {
     use yinz_types::structured_render::{GeometryRecord, PaneRect};
     let frame = |seq, headers: &[u16]| {

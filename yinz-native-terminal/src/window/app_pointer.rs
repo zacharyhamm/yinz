@@ -1,4 +1,5 @@
-//! Who gets the window's pointer: the session, or an app that is drawn in a pane (#1397).
+//! Who gets the window's pointer: the session, or an app that is drawn in a pane (#1397). The
+//! window's shortcuts use the same rule for which app has the focus (#1401).
 //!
 //! An app has the pointer while it is over the part of the app that is drawn and the app's pane
 //! has the focus. Everything else goes to the session as if there were no apps, except that
@@ -452,26 +453,44 @@ impl App {
         (x - f64::from(origin.0), y - f64::from(origin.1))
     }
 
-    /// The apps that are on the screen, each with the pointer from the corner of its picture.
-    fn apps_below_pointer(
-        &self,
-    ) -> impl Iterator<Item = ((f64, f64), pane_apps::FittingApp<'_>)> + '_ {
+    /// The apps that are on the screen.
+    fn apps_on_screen(&self) -> Vec<pane_apps::FittingApp<'_>> {
         // Each of these draws something else in place of the panes.
         let shown = self.pane_ready()
             && self.startup_error.is_none()
             && self.picker.is_none()
             && self.saver_display == SaverDisplay::Hidden
             && !self.preview_visible;
-        let apps = if shown {
+        if shown {
             self.fitting_apps()
         } else {
             Vec::new()
-        };
+        }
+    }
+
+    /// The same, each with the pointer from the corner of its picture.
+    fn apps_below_pointer(
+        &self,
+    ) -> impl Iterator<Item = ((f64, f64), pane_apps::FittingApp<'_>)> + '_ {
         let (x, y) = self.pointer_in_grid();
-        apps.into_iter().map(move |app| {
+        self.apps_on_screen().into_iter().map(move |app| {
             let (left, top) = app.space.origin;
             ((x - f64::from(left), y - f64::from(top)), app)
         })
+    }
+
+    /// Whether this app's pane has the focus, and no popup has it.
+    fn app_is_focused(&self, app: &pane_apps::FittingApp<'_>) -> bool {
+        // A menu leaves the flag on the pane below it, and comes after that pane.
+        let panes = &self.state.geometry().panes;
+        panes.iter().rposition(|pane| pane.focused()) == Some(app.pane)
+    }
+
+    /// Whether the pane that has the focus shows an app.
+    pub(super) fn shows_focused_app(&self) -> bool {
+        let apps = self.apps_on_screen();
+        apps.iter()
+            .any(|app| !app.space.regions.is_empty() && self.app_is_focused(app))
     }
 
     /// Whether the session does not have the pointer because of an app.
@@ -495,13 +514,11 @@ impl App {
         let (at, app) = self
             .apps_below_pointer()
             .find(|(_, app)| app.space.regions.iter().any(|part| holds(part, nearest)))?;
-        let panes = &self.state.geometry().panes;
         Some(Hit {
             connection: app.latest.connection,
             at,
             terminal: self.pane_source(app.pane).map(|(_, terminal)| terminal),
-            // A menu leaves the flag on the pane below it, and comes after that pane.
-            focused: panes.iter().rposition(|pane| pane.focused()) == Some(app.pane),
+            focused: self.app_is_focused(&app),
             beside: self.pointer_past_grid(),
         })
     }

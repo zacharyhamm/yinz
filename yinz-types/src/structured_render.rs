@@ -37,6 +37,7 @@ const RECORD_KIND_NAVIGATION: u8 = 17;
 const RECORD_KIND_INPUT_ACK: u8 = 16;
 const RECORD_KIND_PANE_HEADERS: u8 = 18;
 const RECORD_KIND_APP_PANES: u8 = 19;
+const RECORD_KIND_LOCKED: u8 = 20;
 const TRANSFER_CHUNK_HEADER_LEN: usize = 24;
 
 const GEOMETRY_HEADER_LEN: usize = 8;
@@ -1737,6 +1738,14 @@ impl FrameBuilder {
         });
     }
 
+    /// Say whether the client is in Locked mode. Only for a client that agreed to
+    /// `render_negotiation::LOCKED_MODE`.
+    pub fn push_locked(&mut self, locked: bool) {
+        self.push_record(RECORD_KIND_LOCKED, GRAPHICS_MEDIUM_INLINE, |out| {
+            out.push(locked.into())
+        });
+    }
+
     pub fn push_scroll(&mut self, record: &ScrollRecord) {
         if record.is_empty() {
             return;
@@ -1809,6 +1818,8 @@ pub struct FrameView<'a> {
     /// How many of this connection's inputs the server had finished with when it composed the
     /// frame. Never zero.
     pub input_ack: Option<u64>,
+    /// Whether the client is in Locked mode. `None` if that is as in the last frame that said it.
+    pub locked: Option<bool>,
     pub navigation: Option<Navigation>,
     associations: Vec<PaneAssociation>,
     headers: Vec<u16>,
@@ -1902,6 +1913,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
     let mut pane_grids = None;
     let mut title_rows = None;
     let mut input_ack = None;
+    let mut locked = None;
     let mut navigation = None;
     let mut associations = None;
     let mut headers = None;
@@ -1952,6 +1964,15 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
                     .filter(|count| *count > 0)
                     .ok_or(DecodeError::BadGraphicsRecord)?,
             );
+        } else if buffer[at] == RECORD_KIND_LOCKED {
+            if version < 4 || locked.is_some() || buffer[at + 1] != GRAPHICS_MEDIUM_INLINE {
+                return Err(DecodeError::BadGraphicsRecord);
+            }
+            locked = Some(match payload {
+                [0] => false,
+                [1] => true,
+                _ => return Err(DecodeError::BadGraphicsRecord),
+            });
         } else if buffer[at] == RECORD_KIND_PANE_ASSOCIATIONS {
             if version < 4 || associations.is_some() || buffer[at + 1] != GRAPHICS_MEDIUM_INLINE {
                 return Err(DecodeError::BadGraphicsRecord);
@@ -2004,6 +2025,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
         pane_grids,
         title_rows,
         input_ack,
+        locked,
         navigation: navigation.flatten(),
         associations: associations.unwrap_or_default(),
         headers: headers.unwrap_or_default(),

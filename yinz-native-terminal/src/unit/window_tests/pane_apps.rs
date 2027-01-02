@@ -19,11 +19,12 @@ use std::{
 };
 use yinz_display::{Input, Modifiers, Unit, View};
 use yinz_types::{
+    app_pane::AppPaneId,
     internal_ids::TerminalId,
     render_negotiation as caps,
     structured_render::{
-        AppPanes, FrameBuilder, GeometryRecord, PaneAssociation, PaneRect, WireCell, PANE_FLOATING,
-        PANE_FOCUSED, PANE_POPUP, PANE_SELECTABLE,
+        AppPanePlace, AppPanes, FrameBuilder, GeometryRecord, PaneAssociation, PaneRect, WireCell,
+        PANE_FLOATING, PANE_FOCUSED, PANE_POPUP, PANE_SELECTABLE,
     },
 };
 
@@ -31,6 +32,8 @@ use crate::window::pane_apps::Source;
 
 #[path = "app_pointer.rs"]
 mod app_pointer;
+#[path = "app_shortcuts.rs"]
+mod app_shortcuts;
 
 pub(in crate::window::tests) const PANE: [u8; 12] = *b"012345abcdef";
 pub(in crate::window::tests) const OTHER: [u8; 12] = *b"fedcba543210";
@@ -58,21 +61,21 @@ pub(in crate::window::tests) fn pane(flags: u8) -> PaneRect {
 
 /// A full frame of text with these panes. Those in `headers` have rows above their content.
 pub(in crate::window::tests) fn frame(
-    (cols, rows): (u16, u16),
+    size: (u16, u16),
     seq: u64,
     panes: Panes<'_>,
     headers: &[u16],
 ) -> ServerToClientMsg {
-    answering_frame((cols, rows), seq, panes, headers, None)
+    frame_with(size, seq, panes, headers, |_| {})
 }
 
-/// The same with what the session says about the panes of apps.
-fn answering_frame(
+/// The same with what `add` puts into the frame.
+fn frame_with(
     (cols, rows): (u16, u16),
     seq: u64,
     panes: Panes<'_>,
     headers: &[u16],
-    answer: Option<&AppPanes>,
+    add: impl FnOnce(&mut FrameBuilder),
 ) -> ServerToClientMsg {
     let mut frame = FrameBuilder::new(cols, rows, seq);
     frame.set_full_repaint(true);
@@ -100,12 +103,35 @@ fn answering_frame(
         frame.push_pane_associations(&associations);
     }
     frame.push_pane_headers(headers);
-    if let Some(answer) = answer {
-        frame.push_app_panes(answer);
-    }
+    add(&mut frame);
     ServerToClientMsg::RenderFrame {
         frame: frame.finish(),
     }
+}
+
+/// Show an app in the window of `source`, whose session says that the client is in Locked mode.
+pub(in crate::window::tests) fn show_locked_app(
+    source: &mut super::super::remote_switch::Source,
+) -> (Listener, Link) {
+    let mut offer = caps::Offer::reader(None);
+    offer.features |= caps::PANE_ASSOCIATIONS | caps::PANE_HEADERS | caps::LOCKED_MODE;
+    let agreement = offer.select(None).unwrap();
+    source.app.state.negotiate(agreement, None);
+    let listener = Listener::new(&source.app);
+    let panes = [(Some(PANE), pane(PANE_FOCUSED))];
+    let frame = frame_with((18, 2), 10, &panes, &[], |frame| frame.push_locked(true));
+    source.peer.send(frame);
+    source.pump("the app's pane", |app| !app.visible_app_panes().is_empty());
+    let ack = source.peer.recv();
+    assert_eq!(ack, ClientToServerMsg::RenderFrameAck { seq: 10 });
+    source.app.follow_pane_apps();
+    let (app, asked) = listener.asked();
+    let Request::Show(view) = asked else {
+        panic!("the window asked for {asked:?}");
+    };
+    app.draw((view.width, view.height), COLOR);
+    source.pump("the app's picture", |app| !app.app_pictures().is_empty());
+    (listener, app)
 }
 
 pub(super) struct Window {
@@ -152,15 +178,58 @@ impl Window {
         }
     }
 
+    /// A window of 30 by 9 cells that shows these panes of a remote session. The second one is the
+    /// placeholder for an app of this computer, which is connected and was asked for this view.
+    fn with_placeholder(panes: Panes<'_>, greeting: &[u8]) -> (Self, Listener, Link, View) {
+        let mut window = Self::open();
+        window.size = (30, 9);
+        window.app.endpoint = session::Endpoint::Forwarded(Some("host".into()));
+        window.app.args.session_name = Some("main".into());
+        let (_, listener) = Listener::recorded(&window.app, 1, Some("host"), "main");
+        let place = AppPanePlace::Visible {
+            pane: 1,
+            terminal: TerminalId::new(5),
+        };
+        window.answer = Some(AppPanes {
+            question: 0,
+            apps: [(AppPaneId::new(1), place)].into(),
+        });
+        window.show(panes);
+        let app = until("the app's connection", || {
+            let link = listener.accept().ok()?;
+            link.send(greeting, None).is_ok().then_some(link)
+        });
+        window.receive();
+        window.app.follow_pane_apps();
+        let Some(Request::Show(view)) = app.request() else {
+            panic!("expected the pane's size");
+        };
+        (window, listener, app, view)
+    }
+
     /// Show these panes, and run the end of an event loop's turn.
     pub(super) fn show(&mut self, panes: Panes<'_>) {
         self.show_with_headers(panes, &[]);
     }
 
     pub(super) fn show_with_headers(&mut self, panes: Panes<'_>, headers: &[u16]) {
+        self.show_with(panes, headers, |_| {});
+    }
+
+    fn show_with(
+        &mut self,
+        panes: Panes<'_>,
+        headers: &[u16],
+        add: impl FnOnce(&mut FrameBuilder),
+    ) {
         self.frames += 1;
         let answer = self.answer.as_ref();
-        let frame = answering_frame(self.size, self.frames, panes, headers, answer);
+        let frame = frame_with(self.size, self.frames, panes, headers, |frame| {
+            if let Some(answer) = answer {
+                frame.push_app_panes(answer);
+            }
+            add(frame);
+        });
         self.session.message(&mut self.app, frame);
         self.app.follow_pane_apps();
     }
@@ -937,7 +1006,7 @@ fn every_local_window_asks_which_panes_it_shows() {
         let asked = agreement.features & caps::PANE_ASSOCIATIONS != 0;
         assert_eq!(asked, asks, "{:?} {duration:?}", app.endpoint);
         // Every session can have a pane for an app of this computer.
-        for feature in [caps::PANE_HEADERS, caps::APP_PANES] {
+        for feature in [caps::PANE_HEADERS, caps::APP_PANES, caps::LOCKED_MODE] {
             let asked = agreement.features & feature != 0;
             assert_eq!(asked, duration.is_none(), "{:?}", app.endpoint);
         }

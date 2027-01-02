@@ -6973,10 +6973,13 @@ impl App {
             }
         }
         let pane_ready = self.pane_ready();
-        if press.logical == Key::Named(NamedKey::Insert) && press.modifiers.shift_key() {
+        // An app gets the window's shortcuts in Locked mode. Only keys that compose text stay here.
+        let for_app = self.app_gets_shortcuts();
+        if !for_app && press.logical == Key::Named(NamedKey::Insert) && press.modifiers.shift_key()
+        {
             return self.paste();
         }
-        if pane_ready && self.bookmark_key(press, repeat)? {
+        if !for_app && pane_ready && self.bookmark_key(press, repeat)? {
             if let Some(key) = physical {
                 self.overlay_consumed_keys.insert(key);
             }
@@ -6985,11 +6988,12 @@ impl App {
         if pane_ready && self.compose_key(press, now)? {
             return Ok(());
         }
-        if pane_ready && self.text_size_key(press)? {
+        if !for_app && pane_ready && self.text_size_key(press)? {
             return Ok(());
         }
-        let shortcut = (press.modifiers.control_key() && press.modifiers.shift_key())
-            || press.modifiers.super_key();
+        let shortcut = !for_app
+            && ((press.modifiers.control_key() && press.modifiers.shift_key())
+                || press.modifiers.super_key());
         if shortcut && let Key::Character(key) = &press.logical {
             match key.to_lowercase().as_str() {
                 "c" if pane_ready => {
@@ -7027,6 +7031,18 @@ impl App {
         }
         Ok(())
     }
+
+    /// Whether the window leaves its own shortcuts to an app. While the palette is open the client
+    /// is in Locked mode too, but then the palette has the focus.
+    fn app_gets_shortcuts(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        let app = || self.shows_focused_app();
+        // Only Linux has apps in panes.
+        #[cfg(not(target_os = "linux"))]
+        let app = || false;
+        self.state.locked() && app()
+    }
+
     fn type_text(&mut self, text: String) -> Result<()> {
         if let Some(message) = keyboard::typed_text_message(text) {
             self.clear_selection();

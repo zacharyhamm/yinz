@@ -1606,6 +1606,7 @@ fn native_popups_leave_ansi_output_unchanged() {
 }
 
 mod input_ack;
+mod locked_mode;
 mod popup_graphics;
 mod withheld;
 

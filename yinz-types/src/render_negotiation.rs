@@ -61,6 +61,9 @@ pub const WHEEL_LINES: u32 = 1 << 22;
 /// The server accepts `ClientToServerMsg::AppPane` from a native window, and answers in each frame
 /// with `structured_render::FrameView::app_panes`. Needs frame version 4.
 pub const APP_PANES: u32 = 1 << 23;
+/// The server says with `structured_render::FrameView::locked` whether the client is in Locked
+/// mode, so that the window can leave its shortcuts to an app in a pane. Needs frame version 4.
+pub const LOCKED_MODE: u32 = 1 << 24;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -90,7 +93,8 @@ const READABLE: u32 = PRODUCED
     | NAVIGATION
     | CTRL_WHEEL_TEXT_SIZE
     | PANE_HEADERS
-    | APP_PANES;
+    | APP_PANES
+    | LOCKED_MODE;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaProof {
@@ -198,7 +202,7 @@ impl Offer {
             features &= !(PANE_ASSOCIATIONS | PANE_GRIDS | PANE_HEADERS | APP_PANES);
         }
         if version < 4 {
-            features &= !INPUT_ACKS;
+            features &= !(INPUT_ACKS | LOCKED_MODE);
         }
         if features & INPUT_ACKS == 0 {
             features &= !ECHO_REPORTS;

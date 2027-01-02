@@ -33,7 +33,9 @@
 //! changes (#258), and the notice that Esc dismisses as `notice` lines. With no armed point the
 //! window reads stdin lines. `type:<text>` types `<text>` and a newline through the production
 //! typed-text path. `field:<text>` omits the newline. `key:<key>` presses a key such as `enter` or
-//! `ctrl p` (#1130), and `hold:<count> <key>` lets it repeat (#1398).
+//! `ctrl p` (#1130), and `hold:<count> <key>` lets it repeat (#1398). `clipboard:<text>` puts
+//! `<text>` into the window's clipboard, and a `locked` line says each time that Locked mode begins
+//! or ends in the window (#1401).
 //! With an armed point, stdin belongs to the holds and no line reader runs.
 //!
 //! On Linux they also report whether the window can run Wayland apps (`app-support`) and each picture

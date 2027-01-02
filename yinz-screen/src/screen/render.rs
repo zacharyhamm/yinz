@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use yinz_bus::os_input_output::RenderReady;
 use yinz_terminal::output::{NativeRenderState, NavigationFrame};
+use yinz_types::data::InputMode;
 use yinz_types::pane_size::Viewport;
 
 /// At least this many queued frames makes a client count as behind.
@@ -140,12 +141,18 @@ impl Screen {
         }
     }
 
-    /// Whether this client's next frame carries an acknowledgement of its input.
-    fn owes_input_ack(&self, client: ClientId) -> bool {
-        self.core
-            .native_render_clients
-            .get(&client)
-            .is_some_and(NativeRenderState::owes_input_ack)
+    /// Whether this client has to be told something that makes no output dirty: an
+    /// acknowledgement of its input, its tabs and shortcuts, or that it is in Locked mode.
+    fn owes_report(&self, client: ClientId, state: &NativeRenderState) -> bool {
+        state.owes_input_ack()
+            || state.owes_locked(self.is_locked(client))
+            || self.navigation_frame(client, state) != state.navigation
+    }
+
+    /// Whether this client is in Locked mode, also because its palette is open.
+    fn is_locked(&self, client: ClientId) -> bool {
+        let mode = self.core.mode_info.get(&client);
+        mode.unwrap_or(&self.core.default_mode_info).mode == InputMode::Locked
     }
 
     /// Build and send the plugin pane render report from now on only if `wanted`.
@@ -827,28 +834,26 @@ impl Screen {
                     }
                 }
             } else {
-                // A due acknowledgement or routing change belongs only to that viewer.
-                let acknowledged: Vec<_> =
-                    self.core
-                        .active_tab_ids
-                        .iter()
-                        .filter(|(client, tab)| {
-                            !self.core.watcher_clients.contains_key(client)
-                                && !withheld.contains(client)
-                                && tabs_that_rendered.contains(tab)
-                                && self.core.native_render_clients.get(client).is_some_and(
-                                    |state| {
-                                        state.owes_input_ack()
-                                            || self.navigation_frame(**client, state)
-                                                != state.navigation
-                                    },
-                                )
-                        })
-                        .map(|(client, _)| *client)
-                        .collect();
-                if !acknowledged.is_empty() {
-                    output.keep_only_clients(&acknowledged);
-                    self.send_native_frames(&mut output, &acknowledged, now)
+                // A report belongs only to its viewer.
+                let owed: Vec<_> = self
+                    .core
+                    .active_tab_ids
+                    .iter()
+                    .filter(|(client, tab)| {
+                        !self.core.watcher_clients.contains_key(client)
+                            && !withheld.contains(client)
+                            && tabs_that_rendered.contains(tab)
+                            && self
+                                .core
+                                .native_render_clients
+                                .get(client)
+                                .is_some_and(|state| self.owes_report(**client, state))
+                    })
+                    .map(|(client, _)| *client)
+                    .collect();
+                if !owed.is_empty() {
+                    output.keep_only_clients(&owed);
+                    self.send_native_frames(&mut output, &owed, now)
                         .context(err_context)?;
                 }
             }
@@ -1384,9 +1389,8 @@ impl Screen {
                 output.set_kitty_visible_panes(client, tab.kitty_visible_pane_ids());
                 self.set_native_geometry(output, client);
                 let state = &self.core.native_render_clients[&client];
-                changed = self.navigation_frame(client, state) != state.navigation
+                changed = self.owes_report(client, state)
                     || self.unforwarded_osc7(client).is_some()
-                    || self.owes_input_ack(client)
                     || state.owes_app_panes();
             }
             let size = self.core.client_sizes.get(&client).copied();
@@ -1440,6 +1444,10 @@ impl Screen {
         }
         for client in clients {
             self.set_native_geometry(output, *client);
+            let locked = self.is_locked(*client);
+            if let Some(state) = self.core.native_render_clients.get_mut(client) {
+                state.set_locked(locked);
+            }
         }
         let presentations = self
             .core

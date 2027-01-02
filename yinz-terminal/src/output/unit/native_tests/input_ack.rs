@@ -3,17 +3,17 @@ use super::*;
 use std::time::{Duration, Instant};
 use yinz_types::render_negotiation as caps;
 
-const CLIENT: ClientId = ClientId::new(1);
-const OTHER: ClientId = ClientId::new(2);
-const SIZE: Size = Size { cols: 12, rows: 4 };
+pub(super) const CLIENT: ClientId = ClientId::new(1);
+pub(super) const OTHER: ClientId = ClientId::new(2);
+pub(super) const SIZE: Size = Size { cols: 12, rows: 4 };
 
-fn viewer(features: u32) -> NativeRenderState {
+pub(super) fn viewer(features: u32) -> NativeRenderState {
     let mut offer = caps::Offer::reader(None);
     offer.features |= features;
     NativeRenderState::negotiated(offer.select(None).unwrap(), None, None)
 }
 
-fn pass(clients: &[ClientId], text: &str) -> Output {
+pub(super) fn pass(clients: &[ClientId], text: &str) -> Output {
     let mut output = Output::default();
     output.add_clients(
         &clients.iter().copied().collect(),
@@ -31,7 +31,7 @@ fn pass(clients: &[ClientId], text: &str) -> Output {
     output
 }
 
-fn send(
+pub(super) fn send(
     output: &mut Output,
     states: &mut HashMap<ClientId, NativeRenderState>,
 ) -> HashMap<ClientId, Vec<u8>> {

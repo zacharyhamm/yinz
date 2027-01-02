@@ -2515,6 +2515,58 @@ fn navigation_metadata_plugin_tokens_are_optional_for_older_peers() {
     assert_eq!(Navigation::decode(&bytes), Some(nav));
 }
 
+mod locked {
+    use super::*;
+
+    fn frame(records: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut builder = FrameBuilder::new(4, 1, 1);
+        for (medium, payload) in records {
+            builder.push_record(RECORD_KIND_LOCKED, *medium, |out| {
+                out.extend_from_slice(payload)
+            });
+        }
+        builder.finish()
+    }
+
+    #[test]
+    fn a_report_of_locked_mode_round_trips_beside_other_records() {
+        for locked in [false, true] {
+            let mut builder = FrameBuilder::new(4, 1, 1);
+            builder.push_input_ack(5);
+            builder.push_locked(locked);
+            builder.push_graphics(&GraphicsRecord::Clear);
+            let bytes = builder.finish();
+            let view = decode(&bytes).unwrap();
+            assert_eq!((view.locked, view.input_ack), (Some(locked), Some(5)));
+            assert_eq!(view.graphics(), [GraphicsRecord::Clear]);
+        }
+        assert_eq!(decode(&frame(&[])).unwrap().locked, None);
+    }
+
+    #[test]
+    fn a_malformed_report_of_locked_mode_is_rejected() {
+        const INLINE: u8 = GRAPHICS_MEDIUM_INLINE;
+        let good = frame(&[(INLINE, &[1])]);
+        assert_eq!(decode(&good).unwrap().locked, Some(true));
+        let mut old = good;
+        old[0] = 3;
+        for (what, bytes) in [
+            ("older frame", old),
+            ("two records", frame(&[(INLINE, &[1]), (INLINE, &[1])])),
+            ("medium", frame(&[(GRAPHICS_MEDIUM_SHARED_FILE, &[1])])),
+            ("empty", frame(&[(INLINE, &[])])),
+            ("long", frame(&[(INLINE, &[1, 0])])),
+            ("another value", frame(&[(INLINE, &[2])])),
+        ] {
+            assert_eq!(
+                error_of(&bytes),
+                Some(DecodeError::BadGraphicsRecord),
+                "{what}"
+            );
+        }
+    }
+}
+
 mod pane_headers {
     use super::*;
 

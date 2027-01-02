@@ -630,17 +630,78 @@ fn pane_app_gets_the_keys_after_fg() {
 #[test]
 fn pane_app_gets_the_shortcuts_of_yinz_in_locked_mode() {
     let (mut restart, app) = open_for_keys("locked");
+    // The session said so when the window attached.
+    locked(&restart.source, 0, true);
     // The second `g` sends the first one to the app.
-    for key in ["alt n", "ctrl p", "ctrl g", "g", "a"] {
+    for key in ["alt n", "ctrl p", "ctrl g", "g", "a", "ctrl shift V"] {
         restart.source.press(key);
     }
-    let expected = ["Alt+n", "Ctrl+p", "Ctrl+g", "a"];
+    let expected = ["Alt+n", "Ctrl+p", "Ctrl+g", "a", "Ctrl+Shift+V"];
     app.got(&expected);
     for key in ["ctrl g", "alt n"] {
         restart.source.press(key);
     }
     app.hears("loses the keyboard", 1);
     app.got(&expected);
+}
+
+/// Wait for what the session says about Locked mode the `nth` time.
+fn locked(window: &Proc, nth: usize, expected: bool) {
+    let event = window.nth("locked", nth, |_| true);
+    assert_eq!(event.value["locked"], expected, "report {nth}");
+}
+
+/// Those of the window too, which then does not paste (#1401). The palette takes them while it is open.
+#[test]
+fn pane_app_gets_the_shortcuts_of_the_window_in_locked_mode() {
+    let (mut restart, app) = open_for_keys("normal");
+    let window = &mut restart.source;
+    window.input("clipboard:from the clipboard");
+    let paste = ["ctrl shift V", "shift insert"];
+    for key in paste.into_iter().chain(["a", "ctrl g"]) {
+        window.press(key);
+    }
+    let mut expected = vec!["a"];
+    app.got(&expected);
+    locked(window, 0, true);
+    for key in paste {
+        window.press(key);
+    }
+    expected.extend(["Ctrl+Shift+V", "Shift+Insert"]);
+    app.got(&expected);
+
+    let palette = |screen: &str| screen.contains("Do · Project");
+    let pasted = |screen: &str| screen.contains("from the clipboard");
+    window.press("ctrl alt p");
+    window.screen_until("the command palette", palette);
+    window.press("ctrl shift V");
+    window.screen_until("the pasted text", pasted);
+    window.press("escape");
+    window.screen_until("no command palette", |screen| !palette(screen));
+
+    // The session unlocks with the key after `Ctrl+g`.
+    for key in ["ctrl g", "b"] {
+        window.press(key);
+    }
+    locked(window, 1, false);
+    for key in paste.into_iter().chain(["c"]) {
+        window.press(key);
+    }
+    expected.extend(["b", "c"]);
+    app.got(&expected);
+
+    // The same keys in a terminal, where the text shows, and in each mode.
+    window.press("alt n");
+    app.hears("loses the keyboard", 1);
+    let count = |screen: &str| screen.matches("from the clipboard").count();
+    window.press(paste[0]);
+    window.screen_until("the pasted text", |screen| count(screen) == 1);
+    window.press("ctrl g");
+    locked(window, 2, true);
+    window.press(paste[1]);
+    window.screen_until("the text again", |screen| count(screen) == 2);
+    app.got(&expected);
+    assert_eq!(window.named("locked").len(), 3);
 }
 
 /// The pane changes its size several times while the user types.

@@ -1123,6 +1123,35 @@ fn only_a_fresh_local_approval_of_the_visible_host_can_start_ssh() {
     assert!(!root.path().join("starts").exists());
 }
 
+/// An app in Locked mode gets the window's shortcuts, but not the keys of the prompt.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_prompt_keeps_its_keys_over_an_app_in_locked_mode() {
+    let mut source = Source::local();
+    let root = listing_fixture(&mut source);
+    let _app = super::updates::pane_apps::show_locked_app(&mut source);
+    let paste = keyboard::Press::new(
+        Key::Character("V".into()),
+        ModifiersState::CONTROL | ModifiersState::SHIFT,
+    );
+    source.app.key_pressed(&paste, false).unwrap();
+    source.assert_received(BareKey::Char('V'));
+    prompt(&mut source, "refused", "other");
+    listing_key(&mut source, false, false, false);
+    // The next message of the window is this answer, so the session got no key.
+    assert!(listing(&mut source, "refused", "other")
+        .unwrap_err()
+        .contains("refused"));
+    assert!(!root.path().join("starts").exists());
+    respond(&root, serde_json::json!([]));
+    let listed = approved_listing(&mut source, "allowed");
+    assert!(
+        matches!(&listed, Ok(ClientReply::RemoteSessions { entries, .. }) if entries.is_empty()),
+        "{listed:?}"
+    );
+    source.finish();
+}
+
 fn approved_listing(source: &mut Source, id: &str) -> Answer {
     prompt(source, id, "other");
     listing_key(source, true, false, false);

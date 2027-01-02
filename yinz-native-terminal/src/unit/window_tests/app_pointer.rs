@@ -1025,35 +1025,9 @@ fn what_is_left_of_a_scroll_never_passes_an_app_or_moves_another_pane() {
 /// The app of a remote session, which is only a placeholder there.
 #[test]
 fn app_pane_of_a_remote_session_takes_the_pointer() {
-    use yinz_types::{
-        app_pane::AppPaneId,
-        structured_render::{AppPanePlace, AppPanes},
-    };
-    let mut window = Window::open();
-    window.size = (30, 9);
-    window.app.endpoint = session::Endpoint::Forwarded(Some("host".into()));
-    window.app.args.session_name = Some("main".into());
-    let (_, listener) = Listener::recorded(&window.app, 1, Some("host"), "main");
-    let place = AppPanePlace::Visible {
-        pane: 1,
-        terminal: TerminalId::new(5),
-    };
-    window.answer = Some(AppPanes {
-        question: 0,
-        apps: [(AppPaneId::new(1), place)].into(),
-    });
     // The other pane has an app on the other computer.
     let middle = |flags| middle(flags).map(|(_, pane)| (None, pane));
-    window.show(&middle(0));
-    let app = until("the app's connection", || {
-        let link = listener.accept().ok()?;
-        link.send(POINTER_GREETING, None).is_ok().then_some(link)
-    });
-    window.receive();
-    window.app.follow_pane_apps();
-    let Some(Request::Show(view)) = app.request() else {
-        panic!("expected the pane's size");
-    };
+    let (window, listener, app, view) = Window::with_placeholder(&middle(0), POINTER_GREETING);
     let mut desk = Desk {
         window,
         app,

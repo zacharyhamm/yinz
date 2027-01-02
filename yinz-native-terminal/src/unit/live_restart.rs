@@ -448,12 +448,14 @@ fn visible_text(app: &App) -> String {
     rows[..used].join("\n")
 }
 
-/// The fixture's view and hands (#258): report the visible text to an installed observer when
-/// it changed, and give the window the queued input through the production paths.
+/// The fixture's view and hands (#258): report the visible text, the notice and Locked mode to an
+/// installed observer when they change, and give the window the queued input through the
+/// production paths.
 fn observe_and_type(
     app: &mut App,
     shown: &mut Option<String>,
     noticed: &mut Option<String>,
+    locked: &mut bool,
 ) -> Result<()> {
     use super::successor::hooks;
     if hooks::observed() {
@@ -476,11 +478,19 @@ fn observe_and_type(
                 text: noticed.clone(),
             });
         }
+        if *locked != app.state.locked() {
+            *locked = app.state.locked();
+            hooks::observe(hooks::Observed::Locked(*locked));
+        }
     }
     for input in hooks::take_input() {
         let (logical, modifiers, repeats) = match input {
             hooks::Input::Text(text) => {
                 app.type_text(text).context("type fixture text")?;
+                continue;
+            },
+            hooks::Input::Clipboard(text) => {
+                app.set_clipboard(text);
                 continue;
             },
             hooks::Input::Key {
@@ -516,6 +526,7 @@ fn drive(
 ) -> Result<()> {
     let mut shown = None;
     let mut noticed = None;
+    let mut locked = false;
     #[cfg(target_os = "linux")]
     app.check_app_support();
     while !stop.load(Ordering::Relaxed) {
@@ -542,7 +553,7 @@ fn drive(
         app.successor_tick(now);
         app.recovery_tick(now, SystemTime::now());
         app.bookmark_tick(now);
-        observe_and_type(app, &mut shown, &mut noticed)?;
+        observe_and_type(app, &mut shown, &mut noticed, &mut locked)?;
         // A simulated exec parks the window forever, so its watcher would recreate
         // .apps when the fixture removes the socket tree.
         #[cfg(target_os = "linux")]

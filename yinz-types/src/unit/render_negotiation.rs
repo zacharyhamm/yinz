@@ -383,28 +383,30 @@ fn pane_titles_need_pane_grids_on_both_sides() {
 }
 
 #[test]
-fn input_acks_are_selected_only_for_a_reader_that_offers_them() {
-    let mut offer = Offer::reader(None);
-    assert_eq!(offer.features & INPUT_ACKS, 0);
-    let without = offer.select(None).unwrap();
-    assert_eq!(without.features & INPUT_ACKS, 0);
+fn input_acks_and_locked_mode_are_selected_only_for_a_reader_that_offers_them() {
+    for feature in [INPUT_ACKS, LOCKED_MODE] {
+        let mut offer = Offer::reader(None);
+        assert_eq!(offer.features & feature, 0);
+        let without = offer.select(None).unwrap();
+        assert_eq!(without.features & feature, 0);
 
-    offer.features |= INPUT_ACKS;
-    let agreement = offer.select(None).unwrap();
-    assert_eq!(agreement.features, without.features | INPUT_ACKS);
-    assert!(offer.accepts(&agreement, None));
-    // An older server leaves it out.
-    let older = offer
-        .intersect(&[4], READABLE & !INPUT_ACKS, None, true)
-        .unwrap();
-    assert_eq!(older, without);
-    assert!(offer.accepts(&older, None));
-    // Older frames cannot carry it.
-    let old_frames = offer.intersect(&[3], READABLE, None, true).unwrap();
-    assert_eq!(old_frames.features & INPUT_ACKS, 0);
-    // It needs nothing else.
-    offer.features = INPUT_ACKS;
-    assert_eq!(offer.select(None).unwrap().features, INPUT_ACKS);
+        offer.features |= feature;
+        let agreement = offer.select(None).unwrap();
+        assert_eq!(agreement.features, without.features | feature);
+        assert!(offer.accepts(&agreement, None));
+        // An older server leaves it out.
+        let older = offer
+            .intersect(&[4], READABLE & !feature, None, true)
+            .unwrap();
+        assert_eq!(older, without);
+        assert!(offer.accepts(&older, None));
+        // Older frames cannot carry it.
+        let old_frames = offer.intersect(&[3], READABLE, None, true).unwrap();
+        assert_eq!(old_frames.features & feature, 0);
+        // It needs nothing else.
+        offer.features = feature;
+        assert_eq!(offer.select(None).unwrap().features, feature);
+    }
 }
 
 #[test]

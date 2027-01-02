@@ -145,6 +145,7 @@ fn observed(event: &Observed) {
             serde_json::json!({ "event": "screen", "pid": pid(), "text": text })
         },
         Observed::Notice { text } => serde_json::json!({ "event": "notice", "text": text }),
+        Observed::Locked(locked) => serde_json::json!({ "event": "locked", "locked": locked }),
         Observed::App { pane, picture } => serde_json::json!({
             "event": "app",
             "pane": pane,
@@ -504,6 +505,7 @@ fn press(name: &str, chord: &str, repeats: usize) {
         "up" => fx::Key::Named(fx::NamedKey::ArrowUp),
         "left" => fx::Key::Named(fx::NamedKey::ArrowLeft),
         "delete" => fx::Key::Named(fx::NamedKey::Delete),
+        "insert" => fx::Key::Named(fx::NamedKey::Insert),
         "f5" => fx::Key::Named(fx::NamedKey::F5),
         character => fx::Key::Character(character.into()),
     };
@@ -517,9 +519,10 @@ fn press(name: &str, chord: &str, repeats: usize) {
 
 /// Give the window the input that each stdin line names, until end of input: `type:<text>` types
 /// `<text>` and a newline, `field:<text>` omits the newline, `key:<key>` presses a key such as
-/// `enter` or `ctrl p`, and `hold:<count> <key>` lets it repeat. Only a window without a surface
-/// takes those. The `app-` lines are for any window, see `main.rs`. Reads are unbuffered, as for
-/// held points, so what is written after an exec is the successor's.
+/// `enter` or `ctrl p`, `hold:<count> <key>` lets it repeat, and `clipboard:<text>` puts `<text>`
+/// into the clipboard. Only a window without a surface takes those. The `app-` lines are for any
+/// window, see `main.rs`. Reads are unbuffered, as for held points, so what is written after an
+/// exec is the successor's.
 fn read_input() {
     let mut line = Vec::new();
     loop {
@@ -540,6 +543,7 @@ fn read_input() {
                         fx::queue_input(Input::Text(format!("{text}{suffix}")));
                         report(serde_json::json!({ "event": "typed", "text": text }));
                     },
+                    Some(("clipboard", text)) => fx::queue_input(Input::Clipboard(text.into())),
                     // A digit is a bookmark of the window.
                     Some(("key", key)) if matches!(key.as_bytes(), [b'1'..=b'9']) => {
                         press(key, &format!("ctrl shift {key}"), 0);
