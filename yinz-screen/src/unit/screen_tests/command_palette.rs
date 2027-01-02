@@ -254,6 +254,14 @@ fn palette_wheel_moves_selection_without_scrolling_terminal() {
         render_frame_into(&mut screen, &receiver, CLIENT, &mut grid),
         before
     );
+    // A trackpad's own count reaches the list too: three lines are a notch.
+    let mut event = MouseEvent::new_scroll_down_event(Position::new(10, 30));
+    for (wheel_lines, same) in [(1, false), (2, true)] {
+        event.wheel_lines = wheel_lines;
+        screen.handle_mouse_event(event, CLIENT);
+        let now = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+        assert_eq!(now == after, same, "{wheel_lines}");
+    }
     assert!(!screen.active_pane_is_scrolled(CLIENT));
 }
 

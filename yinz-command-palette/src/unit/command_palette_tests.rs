@@ -1,5 +1,43 @@
 use super::*;
 
+impl CommandPalette {
+    /// Turn the wheel by one notch.
+    pub(super) fn scroll(&mut self, down: bool) {
+        self.scroll_lines(down, 0);
+    }
+
+    /// Scroll a trackpad by `wheel_lines`.
+    pub(super) fn scroll_lines(&mut self, down: bool, wheel_lines: u8) {
+        self.wheel(&MouseEvent {
+            wheel_up: !down,
+            wheel_down: down,
+            wheel_lines,
+            ..MouseEvent::default()
+        });
+    }
+}
+
+#[test]
+fn a_trackpad_moves_the_palette_by_its_own_count() {
+    let mut palette = CommandPalette::default();
+    palette.set_entries(
+        (0..12)
+            .map(|i| entry(&format!("item-{i}"), "Item", EntryKind::Command))
+            .collect(),
+    );
+    palette.insert_text("Item");
+    for (down, lines, selected) in [
+        (true, 1, 1),
+        (true, 5, 6),
+        (false, 2, 4),
+        (true, 20, 11),
+        (false, 20, 0),
+    ] {
+        palette.scroll_lines(down, lines);
+        assert_eq!(palette.frame.selected, selected, "{down} {lines}");
+    }
+}
+
 #[test]
 fn wheel_moves_list_selection_and_clamps_without_editing_query() {
     let mut palette = CommandPalette::default();

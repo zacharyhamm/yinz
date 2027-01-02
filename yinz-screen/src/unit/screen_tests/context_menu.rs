@@ -1756,3 +1756,36 @@ fn overflow_wheel_reaches_the_tail_and_cannot_retarget_a_press() {
     screen.handle_mouse_event(MouseEvent::new_left_release_event(pos), client);
     assert!(screen.menus.context_menu_is_open(client));
 }
+
+#[test]
+fn a_trackpad_scrolls_the_menu_by_its_rows_and_stops_at_the_ends() {
+    let (mut screen, client, view) = overflowing_menu();
+    let pos = Position::new(8, 6);
+    let last = {
+        for _ in 0..40 {
+            screen.handle_mouse_event(MouseEvent::new_scroll_down_event(pos), client);
+        }
+        let layout = screen.menus.context_menu_layout_for(client, view).unwrap();
+        layout.window_start
+    };
+    assert!(last > 2);
+    let up = MouseEvent::new_scroll_up_event(pos);
+    let down = MouseEvent::new_scroll_down_event(pos);
+    for (event, wheel_lines, start) in [
+        (up, 20, 0),
+        (down, 2, 2),
+        (down, 20, last),
+        (up, 2, last - 2),
+        (up, 0, last - 3),
+    ] {
+        screen.handle_mouse_event(
+            MouseEvent {
+                wheel_lines,
+                ..event
+            },
+            client,
+        );
+        let layout = screen.menus.context_menu_layout_for(client, view).unwrap();
+        assert_eq!(layout.window_start, start, "{wheel_lines}");
+    }
+}

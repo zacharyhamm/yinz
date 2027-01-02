@@ -770,6 +770,10 @@ fn the_wheel_moves_through_form_rows_and_scrolls_a_long_question() {
         palette.scroll(false);
         assert_eq!(focused(&palette), row);
     }
+    for (down, lines, row) in [(true, 2, 2), (true, 20, 3), (false, 1, 2), (false, 20, 0)] {
+        palette.scroll_lines(down, lines);
+        assert_eq!(focused(&palette), row);
+    }
     assert_eq!(values(&palette), ["On"]);
 
     let mut palette = confirmation(&"Detail  \n".repeat(40));

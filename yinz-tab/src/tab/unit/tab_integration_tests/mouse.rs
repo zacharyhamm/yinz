@@ -235,6 +235,29 @@ fn plugin_wheel_receives_its_relative_position_before_each_scroll() {
             ],
             "overlay={overlay}"
         );
+        // A notch is three lines, and a trackpad says how many it moved.
+        for (wheel_lines, lines) in [(0, 3), (1, 1), (8, 8)] {
+            for (event, scroll) in [
+                (
+                    MouseEvent::new_scroll_up_event(point),
+                    Mouse::ScrollUp(lines),
+                ),
+                (
+                    MouseEvent::new_scroll_down_event(point),
+                    Mouse::ScrollDown(lines),
+                ),
+            ] {
+                let event = MouseEvent {
+                    wheel_lines,
+                    ..event
+                };
+                tab.handle_mouse_event(&event, client_id).unwrap();
+                assert_eq!(
+                    plugin_mouse_events(&receiver).last(),
+                    Some(&(Some(plugin_id), Some(client_id), scroll))
+                );
+            }
+        }
         if !overlay {
             // The last motion was at (2, 3). Scroll elsewhere after focus moves away.
             let terminal = PaneId::Terminal(TerminalId::new(1));

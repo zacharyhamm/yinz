@@ -3767,6 +3767,7 @@ fn test_client_messages() {
                 wheel_down: true,
                 wheel_left: true,
                 wheel_right: true,
+                wheel_lines: 7,
                 shift: true,
                 alt: true,
                 ctrl: true,
@@ -3788,6 +3789,7 @@ fn test_client_messages() {
                 wheel_down: true,
                 wheel_left: true,
                 wheel_right: true,
+                wheel_lines: 7,
                 shift: true,
                 alt: true,
                 ctrl: true,
@@ -3809,6 +3811,7 @@ fn test_client_messages() {
                 wheel_down: true,
                 wheel_left: true,
                 wheel_right: true,
+                wheel_lines: 7,
                 shift: true,
                 alt: true,
                 ctrl: true,
@@ -8193,6 +8196,37 @@ fn pixel_motion_and_its_mouse_request_round_trip() {
         assert_eq!(
             proto.message,
             Some(server_to_client_msg::Message::SetPixelMotion(flag))
+        );
+    }
+}
+
+/// A peer from before the count leaves it out, and one that sends too many lines gets the most
+/// that one event scrolls.
+#[test]
+fn wheel_lines_are_zero_without_a_count_and_limited() {
+    use crate::client_server_contract::client_server_contract::MouseEvent as ProtoMouseEvent;
+
+    let notch = MouseEvent::new_scroll_up_event(Position::new(3, 4));
+    let encoded = ProtoMouseEvent::try_from(notch).unwrap();
+    assert_eq!(encoded.wheel_lines, 0);
+    for (sent, received) in [
+        (0, 0),
+        (1, 1),
+        (20, 20),
+        (21, 20),
+        (256, 20),
+        (u32::MAX, 20),
+    ] {
+        let event = ProtoMouseEvent {
+            wheel_lines: sent,
+            ..encoded.clone()
+        };
+        assert_eq!(
+            MouseEvent::try_from(event).unwrap(),
+            MouseEvent {
+                wheel_lines: received,
+                ..notch
+            }
         );
     }
 }

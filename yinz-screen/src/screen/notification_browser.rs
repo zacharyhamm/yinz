@@ -343,7 +343,10 @@ impl Screen {
             } else {
                 Direction::Down
             };
-            if self.move_notification_selection(direction, client_id) {
+            let moved = (0..event.wheel_steps(1))
+                .take_while(|_| self.move_notification_selection(direction, client_id))
+                .count();
+            if moved > 0 {
                 self.render().non_fatal();
             }
             return true;

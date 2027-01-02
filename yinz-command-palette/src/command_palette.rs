@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{atomic::AtomicBool, Arc};
 use yinz_types::command_palette::Column;
 use yinz_types::keys::{BareKey, KeyModifier, KeyWithModifier};
+use yinz_types::mouse::MouseEvent;
 use yinz_types::pane_size::Viewport;
 use yinz_types::position::Position;
 use yinz_types::style::Style;
@@ -788,13 +789,15 @@ impl CommandPalette {
             agent.select_revision(revision);
         }
     }
-    pub fn scroll(&mut self, down: bool) {
+    /// Scroll by a wheel notch, or by the rows that a trackpad moved.
+    pub fn wheel(&mut self, event: &MouseEvent) {
+        let down = event.wheel_down;
         if self.frame.busy || self.frame.form().is_some_and(|form| form.capturing) {
             return;
         }
         self.note_input();
         if let Some(agent) = self.frame.agent_mut() {
-            agent.scroll(down, 3);
+            agent.scroll(down, event.wheel_steps(3));
             return;
         }
         let confirmation_scrolls = self
@@ -802,14 +805,14 @@ impl CommandPalette {
             .form()
             .is_some_and(|form| form.confirmation && self.help_overflows());
         if confirmation_scrolls {
-            self.scroll_help(down, 3);
+            self.scroll_help(down, event.wheel_steps(3));
         } else if let Some(form) = self.frame.form_mut() {
             // The wheel must not edit a field.
-            form.scroll(down);
+            form.scroll(down, event.wheel_steps(1));
             self.frame.help_offset = 0;
         } else {
             let key = KeyWithModifier::new(if down { BareKey::Down } else { BareKey::Up });
-            for _ in 0..3 {
+            for _ in 0..event.wheel_steps(3) {
                 self.handle_key(key.clone());
             }
         }

@@ -602,7 +602,7 @@ impl Screen {
             .reconcile(&layout, state.widget.view(), &chunks);
         if event.wheel_up || event.wheel_down {
             state.selection.clear();
-            state.widget.scroll(event.wheel_down);
+            state.widget.wheel(event);
             self.refresh_theme_preview(client_id);
             self.render().non_fatal();
             return true;

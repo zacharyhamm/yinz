@@ -47,7 +47,7 @@ choices!(Transition => mouse::MouseEventType { Press, Release, Motion });
 view!(Pointer => mouse::MouseEvent {
     event_type: Transition, left: bool, right: bool, middle: bool, wheel_up: bool, wheel_down: bool,
     wheel_left: bool, wheel_right: bool, shift: bool, alt: bool, ctrl: bool, position: Location
-});
+} private { wheel_lines });
 view!(Originator<'a> => d::OriginatingPlugin {
     generation: Option<u64>, plugin_id: u32, client_id: u32, context: Strings<'a>
 });

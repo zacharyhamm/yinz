@@ -356,12 +356,12 @@ impl Form {
         self.search_missed = false;
     }
 
-    /// Move the focus one row without passing the first or last one.
-    pub(super) fn scroll(&mut self, down: bool) {
+    /// Move the focus by `rows` without passing the first or last one.
+    pub(super) fn scroll(&mut self, down: bool, rows: usize) {
         let row = if down {
-            (self.selected + 1).min(self.rows() - 1)
+            (self.selected + rows).min(self.rows() - 1)
         } else {
-            self.selected.saturating_sub(1)
+            self.selected.saturating_sub(rows)
         };
         self.focus(row);
     }

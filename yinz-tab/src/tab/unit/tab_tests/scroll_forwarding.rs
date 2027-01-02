@@ -963,3 +963,71 @@ fn queued_theme_observations_follow_shell_bytes_and_own_only_direct_output() {
         }
     }
 }
+
+/// A trackpad's count moves everything by that many steps. A notch, which is also what older
+/// windows and terminals send, is three lines or keys but one report.
+#[test]
+fn a_wheel_event_scrolls_by_its_count_and_a_notch_by_three_lines() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let pane = PaneId::Terminal(crate::TerminalId::new(1));
+    let event = |up: bool, wheel_lines| MouseEvent {
+        wheel_lines,
+        ..if up {
+            MouseEvent::new_scroll_up_event(Position::new(5, 5))
+        } else {
+            MouseEvent::new_scroll_down_event(Position::new(5, 5))
+        }
+    };
+    let written = |setup: &[u8], event: MouseEvent| {
+        let mut tab = create_new_tab(size, true);
+        let rx = install_pty_writer_capture(&mut tab);
+        tab.handle_pty_bytes(crate::TerminalId::new(1), setup.to_vec())
+            .unwrap();
+        tab.handle_mouse_event(&event, ClientId::new(1)).unwrap();
+        let bytes: Vec<u8> = drain_pty_writer(&rx)
+            .into_iter()
+            .flat_map(|write| match write {
+                PtyWriteInstruction::Write(bytes, ..) => bytes,
+                other => panic!("expected a write, got {other:?}"),
+            })
+            .collect();
+        String::from_utf8(bytes).unwrap()
+    };
+    for (lines, keys, reports) in [(0, 3, 1), (1, 1, 1), (5, 5, 5), (20, 20, 20)] {
+        for (up, arrow, button) in [(true, "\x1b[A", 64), (false, "\x1b[B", 65)] {
+            assert_eq!(
+                written(b"\x1b[?1049h", event(up, lines)),
+                arrow.repeat(keys),
+                "{lines}"
+            );
+            let got = written(b"\x1b[?1000h\x1b[?1006h", event(up, lines));
+            let report = format!("\x1b[<{button};");
+            assert_eq!(got.matches(&report).count(), reports, "{lines}: {got:?}");
+            assert_eq!(got.matches('\x1b').count(), reports, "{lines}: {got:?}");
+        }
+    }
+
+    let mut tab = create_new_tab(size, true);
+    tab.handle_pty_bytes(crate::TerminalId::new(1), b"line\r\n".repeat(100))
+        .unwrap();
+    for (up, lines, offset) in [
+        (true, 0, 3),
+        (true, 1, 4),
+        (true, 7, 11),
+        (false, 2, 9),
+        (false, 0, 6),
+        (false, 20, 0),
+    ] {
+        tab.handle_mouse_event(&event(up, lines), ClientId::new(1))
+            .unwrap();
+        let (now, _) = tab
+            .get_pane_with_id(pane)
+            .unwrap()
+            .viewport_scroll_state()
+            .unwrap();
+        assert_eq!(now, offset, "{up} {lines}");
+    }
+}

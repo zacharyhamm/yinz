@@ -1497,6 +1497,8 @@ message MouseEvent {
   Position position = 10;
   bool wheel_left = 11;
   bool wheel_right = 12;
+  // The lines of a trackpad scroll, for servers with the wheel lines feature. Zero is a wheel notch.
+  uint32 wheel_lines = 13;
 }
 
 enum MouseEventType {

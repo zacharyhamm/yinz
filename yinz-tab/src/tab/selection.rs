@@ -143,7 +143,7 @@ impl Tab {
         lines: usize,
         client_id: ClientId,
     ) -> Result<MouseEffect> {
-        MouseHandler::handle_scrollwheel_up(self, point, lines, client_id, None, None)
+        MouseHandler::handle_scrollwheel_up(self, point, (lines, 1), client_id, None, None)
     }
 
     pub fn handle_scrollwheel_down(
@@ -152,7 +152,7 @@ impl Tab {
         lines: usize,
         client_id: ClientId,
     ) -> Result<MouseEffect> {
-        MouseHandler::handle_scrollwheel_down(self, point, lines, client_id, None, None)
+        MouseHandler::handle_scrollwheel_down(self, point, (lines, 1), client_id, None, None)
     }
 
     pub(super) fn get_pane_id_at(

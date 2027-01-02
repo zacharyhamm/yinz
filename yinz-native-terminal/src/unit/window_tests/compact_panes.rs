@@ -38,10 +38,21 @@ impl Fixture {
         )
     }
 
+    /// A session whose server scrolls three lines for every wheel event.
+    fn without_wheel_lines() -> Self {
+        let mut offer = caps::Offer::reader(None);
+        offer.features = (offer.features | caps::PANE_GRIDS) & !caps::WHEEL_LINES;
+        Self::offered(&offer, TextScale::COMPACT)
+    }
+
     fn open(features: u32, scale: TextScale) -> Self {
-        let (mut app, peer) = open_local(CliArgs::default(), cli_window);
         let mut offer = caps::Offer::reader(None);
         offer.features |= features;
+        Self::offered(&offer, scale)
+    }
+
+    fn offered(offer: &caps::Offer, scale: TextScale) -> Self {
+        let (mut app, peer) = open_local(CliArgs::default(), cli_window);
         app.state.negotiate(offer.select(None).unwrap(), None);
         let metrics = PaneMetrics {
             epoch: 1,
@@ -1443,7 +1454,7 @@ fn compact_tab_bar_right_fill_reports_the_last_column_for_hover_and_press() {
                 fixture.app.buttons.0 = kind == MouseEventType::Press;
                 fixture
                     .app
-                    .mouse_at(kind, (false, false, false, false), window)
+                    .mouse_at(kind, (false, false, false, false), 0, window)
                     .unwrap();
             }
             let hits: Vec<_> = sent(fixture)
@@ -1788,6 +1799,190 @@ fn ctrl_wheel_keeps_fractional_steps_separate_from_scrolling() {
         sent(&mut fixture),
         [ClientToServerMsg::PaneTextSize(PaneTextSize::Larger)]
     );
+}
+
+/// Scroll a trackpad by this many cells. Up is positive.
+fn trackpad(fixture: &mut Fixture, cells: f64) {
+    let height = f64::from(fixture.app.cache.metrics().height);
+    let by = winit::dpi::PhysicalPosition::new(0.0, cells * height);
+    wheel(&mut fixture.app, MouseScrollDelta::PixelDelta(by));
+}
+
+/// The direction and the line count of each wheel event that the session got.
+fn wheel_events(fixture: &mut Fixture) -> Vec<(i32, u8)> {
+    sent(fixture)
+        .iter()
+        .filter_map(|message| match message {
+            ClientToServerMsg::PaneMouse(mouse) => Some(mouse.event),
+            _ => None,
+        })
+        .filter(|event| event.wheel_up || event.wheel_down)
+        .map(|event| (if event.wheel_up { 1 } else { -1 }, event.wheel_lines))
+        .collect()
+}
+
+#[test]
+fn a_trackpad_scroll_sends_the_lines_it_moved() {
+    let mut fixture = Fixture::new();
+    point_at(&mut fixture.app, 2, 2);
+    for (cells, event) in [
+        (5.0, Some((1, 5))),
+        (0.5, None),
+        (0.5, Some((1, 1))),
+        (2.25, Some((1, 2))),
+        (2.25, Some((1, 2))),
+        (1.5, Some((1, 2))),
+        // The fraction goes against the other direction.
+        (0.5, None),
+        (-1.0, None),
+        (-1.0, Some((-1, 1))),
+        (-0.5, Some((-1, 1))),
+        // What is over the limit does not come later.
+        (-50.0, Some((-1, 20))),
+        (0.0, None),
+    ] {
+        trackpad(&mut fixture, cells);
+        let events = wheel_events(&mut fixture);
+        assert_eq!(events, Vec::from_iter(event), "{cells}");
+    }
+}
+
+#[test]
+fn only_a_plain_vertical_trackpad_scroll_has_a_line_count() {
+    let mut fixture = Fixture::new();
+    point_at(&mut fixture.app, 2, 2);
+    wheel(&mut fixture.app, MouseScrollDelta::LineDelta(0.0, 2.0));
+    wheel(&mut fixture.app, MouseScrollDelta::LineDelta(0.0, -1.0));
+    assert_eq!(wheel_events(&mut fixture), [(1, 0), (1, 0), (-1, 0)]);
+    for held in [
+        ModifiersState::ALT,
+        ModifiersState::ALT | ModifiersState::CONTROL,
+    ] {
+        fixture.app.modifiers = held;
+        trackpad(&mut fixture, 2.0);
+        assert_eq!(wheel_events(&mut fixture), [(1, 0), (1, 0)]);
+    }
+    fixture.app.modifiers = ModifiersState::SHIFT;
+    trackpad(&mut fixture, 2.0);
+    assert_eq!(wheel_events(&mut fixture), [(1, 2)]);
+    fixture.app.modifiers = ModifiersState::empty();
+    let width = f64::from(fixture.app.cache.metrics().width);
+    let by = winit::dpi::PhysicalPosition::new(-2.0 * width, 0.0);
+    wheel(&mut fixture.app, MouseScrollDelta::PixelDelta(by));
+    let messages = sent(&mut fixture);
+    assert_eq!(messages.len(), 2);
+    assert!(messages.iter().all(|message| matches!(
+        message,
+        ClientToServerMsg::PaneMouse(mouse)
+            if mouse.event.wheel_left && mouse.event.wheel_lines == 0
+    )));
+}
+
+#[test]
+fn an_older_server_gets_a_wheel_event_for_every_three_lines() {
+    let mut fixture = Fixture::without_wheel_lines();
+    point_at(&mut fixture.app, 2, 2);
+    for (cells, direction, count) in [
+        (1.0, 0, 0),
+        (1.5, 0, 0),
+        (0.5, 1, 1),
+        (7.0, 1, 2),
+        // One line is left. It goes against the other direction.
+        (-3.0, 0, 0),
+        (-1.0, -1, 1),
+        (20.0, 1, 6),
+        (1.0, 1, 1),
+    ] {
+        trackpad(&mut fixture, cells);
+        let events = wheel_events(&mut fixture);
+        assert_eq!(events, vec![(direction, 0); count], "{cells}");
+    }
+
+    // Lines that are left are no steps of a text size or to a prompt.
+    trackpad(&mut fixture, 2.0);
+    fixture.app.modifiers = ModifiersState::ALT;
+    trackpad(&mut fixture, 1.0);
+    assert_eq!(wheel_events(&mut fixture), [(1, 0)]);
+    fixture.app.modifiers = ModifiersState::CONTROL;
+    trackpad(&mut fixture, 1.0);
+    assert_eq!(
+        sent(&mut fixture),
+        [ClientToServerMsg::PaneTextSize(PaneTextSize::Normal)]
+    );
+    fixture.app.modifiers = ModifiersState::empty();
+    wheel(&mut fixture.app, MouseScrollDelta::LineDelta(0.0, 1.0));
+    assert_eq!(wheel_events(&mut fixture), [(1, 0)]);
+}
+
+/// Less than a line can be left, or up to two lines and a fraction for an older server.
+#[test]
+fn what_is_left_of_a_scroll_never_moves_another_pane() {
+    let device_id = winit::event::DeviceId::dummy();
+    let event = |event: WindowEvent| {
+        move |fixture: &mut Fixture| {
+            let event = event.clone();
+            fixture.app.event(event, || panic!()).unwrap();
+        }
+    };
+    type Change = Box<dyn Fn(&mut Fixture)>;
+    let changes: [(&str, bool, Change); 7] = [
+        ("nothing", true, Box::new(|_| {})),
+        (
+            "a move in the pane",
+            true,
+            Box::new(|fixture| point_at(&mut fixture.app, 3, 4)),
+        ),
+        (
+            "a new size",
+            true,
+            Box::new(|fixture| {
+                fixture.move_split_right(1);
+                fixture.fill(0);
+                fixture.frame();
+            }),
+        ),
+        (
+            "another pane and back",
+            false,
+            Box::new(|fixture| {
+                point_at(&mut fixture.app, 2, 14);
+                point_at(&mut fixture.app, 2, 2);
+            }),
+        ),
+        (
+            "another tab under the pointer",
+            false,
+            Box::new(|fixture| {
+                fixture.grids.panes[0].token = 99;
+                fixture.frame();
+            }),
+        ),
+        (
+            "the pointer leaves",
+            false,
+            Box::new(event(WindowEvent::CursorLeft { device_id })),
+        ),
+        (
+            "the focus goes",
+            false,
+            Box::new(event(WindowEvent::Focused(false))),
+        ),
+    ];
+    for (name, kept, change) in &changes {
+        for (mut fixture, cells) in [
+            (Fixture::new(), 0.75),
+            (Fixture::without_wheel_lines(), 2.75),
+        ] {
+            fixture.app.focused = true;
+            point_at(&mut fixture.app, 2, 2);
+            trackpad(&mut fixture, cells);
+            assert_eq!(wheel_events(&mut fixture), [], "{name}");
+            change(&mut fixture);
+            trackpad(&mut fixture, cells);
+            let moved = !wheel_events(&mut fixture).is_empty();
+            assert_eq!(moved, *kept, "{name}, {cells}");
+        }
+    }
 }
 
 #[test]

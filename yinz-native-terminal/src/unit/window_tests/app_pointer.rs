@@ -945,3 +945,29 @@ fn a_drawn_cursor_loses_its_premultiplied_colours() {
     ];
     assert_eq!(straight_rgba(&pixels), straight.as_flattened());
 }
+
+/// This window has no pane grids, so it knows its panes by their supervisors and places.
+#[test]
+fn what_is_left_of_a_scroll_never_passes_an_app_or_moves_another_pane() {
+    let mut desk = Desk::open(&middle(PANE_FOCUSED));
+    let cell = f64::from(desk.window.app.cache.metrics().height);
+    let part = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, cell * 0.75));
+    desk.move_to(5, 4);
+    desk.wheel(part);
+    desk.wheel(part);
+    desk.expect("one pane", &["move 5,4", "press up 5,4"], &[]);
+
+    desk.move_to(6, 4);
+    desk.move_to(15, 4);
+    desk.expect("the app", &["move 6,4", "left"], &["move 5,1"]);
+    desk.move_to(6, 4);
+    desk.wheel(part);
+    desk.expect("back from the app", &["move 6,4"], &["leave"]);
+
+    // Another tab has a pane in the same place.
+    desk.window.show(&[(None, area(0, 0, 30, 9, PANE_FOCUSED))]);
+    desk.wheel(part);
+    assert_eq!(desk.session(), [""; 0]);
+    desk.wheel(part);
+    assert_eq!(desk.session(), ["press up 6,4"]);
+}

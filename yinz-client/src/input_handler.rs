@@ -219,6 +219,7 @@ pub(crate) fn from_termwiz(
         wheel_up: buttons.contains(MouseButtons::VERT_WHEEL) && positive,
         wheel_down: buttons.contains(MouseButtons::VERT_WHEEL) && !positive,
         wheel_right: buttons.contains(MouseButtons::HORZ_WHEEL) && positive,
+        wheel_lines: 0,
         wheel_left: buttons.contains(MouseButtons::HORZ_WHEEL) && !positive,
         shift: event.modifiers.contains(Modifiers::SHIFT),
         alt: event.modifiers.contains(Modifiers::ALT),

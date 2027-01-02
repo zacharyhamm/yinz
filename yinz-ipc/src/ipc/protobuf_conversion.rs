@@ -6106,6 +6106,7 @@ impl TryFrom<yinz_types::mouse::MouseEvent>
             wheel_down: event.wheel_down,
             wheel_left: event.wheel_left,
             wheel_right: event.wheel_right,
+            wheel_lines: event.wheel_lines.into(),
             shift: event.shift,
             alt: event.alt,
             ctrl: event.ctrl,
@@ -6743,6 +6744,9 @@ impl TryFrom<crate::client_server_contract::client_server_contract::MouseEvent>
             wheel_down: event.wheel_down,
             wheel_left: event.wheel_left,
             wheel_right: event.wheel_right,
+            wheel_lines: u8::try_from(event.wheel_lines)
+                .unwrap_or(u8::MAX)
+                .min(yinz_types::mouse::MouseEvent::MAX_WHEEL_LINES),
             shift: event.shift,
             alt: event.alt,
             ctrl: event.ctrl,

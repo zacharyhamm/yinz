@@ -291,10 +291,12 @@ impl Screen {
                     self.close_context_menu(client_id);
                     self.render().non_fatal();
                 } else if event.wheel_up || event.wheel_down {
+                    let rows = event.wheel_steps(1);
                     if event.wheel_up && layout.more_above {
-                        menu.window_start -= 1;
+                        menu.window_start = menu.window_start.saturating_sub(rows);
                     } else if event.wheel_down && layout.more_below {
-                        menu.window_start += 1;
+                        // The layout stops it at the last page.
+                        menu.window_start += rows;
                     } else {
                         return;
                     }

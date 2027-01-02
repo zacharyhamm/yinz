@@ -35,9 +35,26 @@ pub struct MouseEvent {
 
     /// The coordinates are zero-based.
     pub position: Position,
+
+    /// The lines that a trackpad moved this `wheel_up` or `wheel_down` event, at most
+    /// [`MouseEvent::MAX_WHEEL_LINES`]. Zero for a wheel notch. Plugins do not get it: the v1
+    /// protocol has no place for it.
+    #[serde(skip)]
+    pub wheel_lines: u8,
 }
 
 impl MouseEvent {
+    /// The most lines that one event scrolls. A server writes a report or an arrow key for each.
+    pub const MAX_WHEEL_LINES: u8 = 20;
+
+    /// How far this wheel event moves something that a wheel notch moves by `notch`.
+    pub fn wheel_steps(&self, notch: usize) -> usize {
+        match self.wheel_lines {
+            0 => notch,
+            lines => lines.min(Self::MAX_WHEEL_LINES).into(),
+        }
+    }
+
     pub fn new() -> Self {
         MouseEvent {
             event_type: MouseEventType::Motion,
@@ -48,6 +65,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: false,
@@ -64,6 +82,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: false,
@@ -80,6 +99,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: false,
@@ -96,6 +116,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: false,
@@ -112,6 +133,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: false,
@@ -128,6 +150,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: false,
@@ -144,6 +167,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: false,
@@ -160,6 +184,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: false,
@@ -176,6 +201,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: false,
@@ -192,6 +218,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: false,
@@ -208,6 +235,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: false,
@@ -224,6 +252,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: true,
             ctrl: false,
@@ -240,6 +269,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: true,
             ctrl: false,
@@ -256,6 +286,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: true,
@@ -272,6 +303,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: true,
@@ -288,6 +320,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: true,
@@ -304,6 +337,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: true,
             ctrl: false,
@@ -320,6 +354,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: false,
@@ -336,6 +371,7 @@ impl MouseEvent {
             wheel_down: true,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: false,
@@ -352,6 +388,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: true,
             ctrl: false,
@@ -368,6 +405,7 @@ impl MouseEvent {
             wheel_down: true,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: true,
             ctrl: false,
@@ -384,6 +422,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: true,
@@ -400,6 +439,7 @@ impl MouseEvent {
             wheel_down: true,
             wheel_left: false,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: true,
@@ -416,6 +456,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: true,
             wheel_right: false,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: false,
@@ -432,6 +473,7 @@ impl MouseEvent {
             wheel_down: false,
             wheel_left: false,
             wheel_right: true,
+            wheel_lines: 0,
             shift: false,
             alt: false,
             ctrl: false,

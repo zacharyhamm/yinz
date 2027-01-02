@@ -991,3 +991,34 @@ fn palette_history_damage_and_cursor_occlusion_follow_each_clients_visibility() 
         rects
     );
 }
+
+#[test]
+fn the_wheel_moves_one_entry_and_a_trackpad_as_many_as_its_rows() {
+    let (mut screen, client_id) =
+        browsing((0..5).map(|id| record(id, "entry", None, None)).collect());
+    let viewport = screen.notification_browser_viewport(client_id).unwrap();
+    let rect = screen.notification_browser_rects(client_id, viewport)[0];
+    let at = Position::new((rect.y + 1) as i32, (rect.x + 2) as u16);
+    let up = MouseEvent::new_scroll_up_event(at);
+    let down = MouseEvent::new_scroll_down_event(at);
+    // The newest is on top.
+    for (event, wheel_lines, selected) in [
+        (down, 0, 3),
+        (down, 2, 1),
+        (down, 20, 0),
+        (up, 3, 3),
+        (up, 20, 4),
+    ] {
+        screen.handle_mouse_event(
+            MouseEvent {
+                wheel_lines,
+                ..event
+            },
+            client_id,
+        );
+        assert_eq!(
+            selected_id(&screen, client_id),
+            NotificationId::new(selected)
+        );
+    }
+}

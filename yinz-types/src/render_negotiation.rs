@@ -55,6 +55,9 @@ pub const WINDOW_VISIBILITY: u32 = 1 << 20;
 /// Each frame lists the panes with header rows, see `structured_render::FrameView::pane_headers`.
 /// Without this a window cannot tell which panes have them. Needs frame version 4.
 pub const PANE_HEADERS: u32 = 1 << 21;
+/// The server scrolls by `mouse::MouseEvent::wheel_lines`. An older server would scroll three lines
+/// for any count. It marks no frame content.
+pub const WHEEL_LINES: u32 = 1 << 22;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -70,7 +73,8 @@ const PRODUCED: u32 = LEGACY
     | DISPLAY_CUTOUT
     | DISPLAY_CUTOUT_ROWS
     | POINTER_LEAVE
-    | WINDOW_VISIBILITY;
+    | WINDOW_VISIBILITY
+    | WHEEL_LINES;
 const READABLE: u32 = PRODUCED
     | PANE_GRIDS
     | COMPACT_TAB_BAR

@@ -16,7 +16,8 @@ fn render_negotiation_intersects_versions_features_and_media() {
                 | DISPLAY_CUTOUT
                 | DISPLAY_CUTOUT_ROWS
                 | POINTER_LEAVE
-                | WINDOW_VISIBILITY,
+                | WINDOW_VISIBILITY
+                | WHEEL_LINES,
             media: INLINE | CHUNKED,
             ..Agreement::default()
         }
@@ -274,6 +275,29 @@ fn pane_grid_requires_explicit_v4_geometry() {
     assert!(!offer.accepts(&agreement, None));
     offer.features = PANE_GRIDS;
     assert_eq!(offer.select(None).unwrap().features, 0);
+}
+
+#[test]
+fn wheel_lines_are_optional_and_independent_of_pane_grids() {
+    for grids in [0, PANE_GRIDS] {
+        let mut window = Offer::reader(None);
+        window.features |= grids;
+        let selected = window.select(None).unwrap();
+        assert_ne!(selected.features & WHEEL_LINES, 0);
+        assert!(window.accepts(&selected, None));
+
+        // An older server leaves it out, and never gets a count.
+        let older = window
+            .intersect(&[4], READABLE & !WHEEL_LINES, None, true)
+            .unwrap();
+        assert_eq!(older.features, selected.features & !WHEEL_LINES);
+        assert!(window.accepts(&older, None));
+
+        // An older window does not offer it, and may refuse a server that selects it.
+        window.features &= !WHEEL_LINES;
+        assert_eq!(window.select(None).unwrap(), older);
+        assert!(!window.accepts(&selected, None));
+    }
 }
 
 #[test]

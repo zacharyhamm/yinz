@@ -261,6 +261,11 @@ fn wheel_scrolls_history_and_readers_independently_of_focus() {
         let agent = palette.frame.agent().unwrap();
         assert_eq!(agent.reader.as_ref().unwrap().offset, 3);
         assert_eq!(agent.anchor, history_anchor);
+        palette.scroll_lines(true, 5);
+        palette.scroll_lines(false, 1);
+        let agent = palette.frame.agent().unwrap();
+        assert_eq!(agent.reader.as_ref().unwrap().offset, 7);
+        palette.scroll_lines(false, 4);
         palette.scroll(false);
         assert_eq!(
             palette

@@ -1414,12 +1414,28 @@ impl MouseHandler {
                 Ok(MouseEffect::state_changed())
             },
             MouseAction::ScrollUp { pane_id: _, lines } => {
-                Self::handle_scrollwheel_up(tab, &event.position, lines, client_id, local, offset)
-                    .with_context(err_context)
+                let reports = event.wheel_steps(1);
+                Self::handle_scrollwheel_up(
+                    tab,
+                    &event.position,
+                    (lines, reports),
+                    client_id,
+                    local,
+                    offset,
+                )
+                .with_context(err_context)
             },
             MouseAction::ScrollDown { pane_id: _, lines } => {
-                Self::handle_scrollwheel_down(tab, &event.position, lines, client_id, local, offset)
-                    .with_context(err_context)
+                let reports = event.wheel_steps(1);
+                Self::handle_scrollwheel_down(
+                    tab,
+                    &event.position,
+                    (lines, reports),
+                    client_id,
+                    local,
+                    offset,
+                )
+                .with_context(err_context)
             },
             MouseAction::ScrollLeft { pane_id, cols } => {
                 let scroll_right = false;
@@ -2395,10 +2411,12 @@ impl MouseHandler {
                     }
                 }
                 if event.wheel_up {
-                    return Ok(MouseAction::ScrollUp { pane_id, lines: 3 });
+                    let lines = event.wheel_steps(3);
+                    return Ok(MouseAction::ScrollUp { pane_id, lines });
                 }
                 if event.wheel_down {
-                    return Ok(MouseAction::ScrollDown { pane_id, lines: 3 });
+                    let lines = event.wheel_steps(3);
+                    return Ok(MouseAction::ScrollDown { pane_id, lines });
                 }
             }
             return Ok(MouseAction::NoAction);
@@ -2793,10 +2811,11 @@ impl MouseHandler {
         Ok(())
     }
 
+    /// Scroll up by `lines`, or send `reports` to a program that reads the mouse.
     pub fn handle_scrollwheel_up(
         tab: &mut Tab,
         point: &Position,
-        lines: usize,
+        (lines, reports): (usize, usize),
         client_id: ClientId,
         local: Option<(PaneId, Position)>,
         offset: Option<PointerOffset>,
@@ -2831,7 +2850,8 @@ impl MouseHandler {
                 offset,
                 client_id,
             ) {
-                Self::write_to_pane(tab, mouse_event.into_bytes(), pane_id, client_id)
+                let reports = mouse_event.repeat(reports);
+                Self::write_to_pane(tab, reports.into_bytes(), pane_id, client_id)
                     .with_context(err_context)?;
             } else if terminal.is_alternate_mode_active() {
                 // separate writes so each sequence gets adjusted for cursor keys mode
@@ -2853,10 +2873,11 @@ impl MouseHandler {
         Ok(MouseEffect::default())
     }
 
+    /// Scroll down by `lines`, or send `reports` to a program that reads the mouse.
     pub fn handle_scrollwheel_down(
         tab: &mut Tab,
         point: &Position,
-        lines: usize,
+        (lines, reports): (usize, usize),
         client_id: ClientId,
         local: Option<(PaneId, Position)>,
         offset: Option<PointerOffset>,
@@ -2891,7 +2912,8 @@ impl MouseHandler {
                 offset,
                 client_id,
             ) {
-                Self::write_to_pane(tab, mouse_event.into_bytes(), pane_id, client_id)
+                let reports = mouse_event.repeat(reports);
+                Self::write_to_pane(tab, reports.into_bytes(), pane_id, client_id)
                     .with_context(err_context)?;
             } else if terminal.is_alternate_mode_active() {
                 // separate writes so each sequence gets adjusted for cursor keys mode

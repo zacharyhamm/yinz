@@ -282,6 +282,7 @@ fn mouse_events(tc: &hegel::TestCase) -> MouseEvent {
         wheel_down: booleans(tc),
         wheel_left: booleans(tc),
         wheel_right: booleans(tc),
+        wheel_lines: tc.draw(generators::integers::<u8>()) % (MouseEvent::MAX_WHEEL_LINES + 1),
         shift: booleans(tc),
         alt: booleans(tc),
         ctrl: booleans(tc),

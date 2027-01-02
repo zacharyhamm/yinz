@@ -109,13 +109,46 @@ fn wheel_resizes_text(modifiers: ModifiersState) -> bool {
     modifiers.control_key() && !modifiers.alt_key()
 }
 
+/// The lines that a server scrolls for a wheel event without a count.
+const NOTCH_LINES: i32 = 3;
+
 #[derive(Default)]
 struct ScrollAccumulator {
     x: f64,
     y: f64,
+    /// Whole lines, fewer than a notch, that a server without `WHEEL_LINES` has yet to scroll.
+    lines: i32,
+    /// What the pointer was over when these were left.
+    target: Option<ScrollTarget>,
+}
+
+/// The pane that the wheel scrolls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollTarget {
+    /// The server's token of a pane, which stays the same while the pane exists.
+    Pane(u64),
+    /// The supervisor of a pane without a token, if it is known, and the pane's place.
+    Place(Option<[u8; 12]>, [u16; 4]),
 }
 
 impl ScrollAccumulator {
+    /// Start again if what is left was meant for something else.
+    fn follow(&mut self, target: Option<ScrollTarget>) {
+        if self.target != target {
+            *self = Self {
+                target,
+                ..Self::default()
+            };
+        }
+    }
+
+    /// Add lines, and take the whole notches.
+    fn notches(&mut self, lines: i32) -> i32 {
+        let total = self.lines + lines;
+        self.lines = total % NOTCH_LINES;
+        total / NOTCH_LINES
+    }
+
     fn steps(&mut self, delta: MouseScrollDelta, width: f64, height: f64) -> (i32, i32) {
         let (x, y) = match delta {
             MouseScrollDelta::LineDelta(x, y) => (x as f64, y as f64),
@@ -4691,12 +4724,62 @@ impl App {
     /// grid is always sent.
     fn mouse(&mut self, kind: MouseEventType, wheel: (bool, bool, bool, bool)) -> Result<()> {
         let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
-        self.mouse_at(kind, wheel, window)
+        self.mouse_at(kind, wheel, 0, window)
+    }
+
+    /// Scroll up by the lines that a trackpad moved, or down if they are negative.
+    fn scroll_lines(&mut self, lines: i32) -> Result<()> {
+        let wheel = (lines > 0, lines < 0, false, false);
+        if self
+            .state
+            .negotiated(yinz_types::render_negotiation::WHEEL_LINES)
+        {
+            let count = u8::try_from(lines.unsigned_abs()).context("count scrolled lines")?;
+            if count == 0 {
+                return Ok(());
+            }
+            let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
+            return self.mouse_at(MouseEventType::Press, wheel, count, window);
+        }
+        // This server scrolls a notch for every event.
+        let notches = self.scroll.notches(lines);
+        for _ in 0..notches.abs() {
+            self.mouse(
+                MouseEventType::Press,
+                (notches > 0, notches < 0, false, false),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// What the wheel scrolls where the pointer is now.
+    fn scroll_target(&self) -> Option<ScrollTarget> {
+        let (row, col) = self.cell();
+        let (x, y) = (u16::try_from(col).ok()?, u16::try_from(row).ok()?);
+        let geometry = self.state.geometry();
+        if let Some(grids) = &self.state.pane_grids {
+            let token = grids.target(geometry, x, y);
+            if token != 0 {
+                return Some(ScrollTarget::Pane(token));
+            }
+        }
+        let index = geometry
+            .panes
+            .iter()
+            .rposition(|pane| pane.contains(x, y))?;
+        let pane = &geometry.panes[index];
+        let mut sources = self.state.pane_associations().iter();
+        let source = sources.find(|source| usize::from(source.pane) == index);
+        Some(ScrollTarget::Place(
+            source.map(|source| source.supervisor),
+            [pane.x, pane.y, pane.cols, pane.rows],
+        ))
     }
     fn mouse_at(
         &mut self,
         kind: MouseEventType,
         wheel: (bool, bool, bool, bool),
+        wheel_lines: u8,
         window: (u32, u32),
     ) -> Result<()> {
         let origin = self.content_origin(window);
@@ -4711,6 +4794,7 @@ impl App {
             wheel_down: wheel.1,
             wheel_left: wheel.2,
             wheel_right: wheel.3,
+            wheel_lines,
             shift: self.modifiers.shift_key(),
             alt: self.modifiers.alt_key(),
             ctrl: self.modifiers.control_key(),
@@ -6246,7 +6330,11 @@ impl App {
     #[cfg(target_os = "linux")]
     fn event_at(&mut self, event: WindowEvent, now: Instant, exit: impl FnOnce()) -> Result<()> {
         let moved = match self.route_to_app(&event, now)? {
-            app_pointer::Route::Taken => return Ok(()),
+            app_pointer::Route::Taken => {
+                // The pointer is over an app, or has left it.
+                self.scroll = ScrollAccumulator::default();
+                return Ok(());
+            },
             app_pointer::Route::Session => None,
             app_pointer::Route::SessionAt(at) => Some(std::mem::replace(&mut self.pointer, at)),
         };
@@ -6368,12 +6456,16 @@ impl App {
                 }
                 // Focus, tabs or hover may change on the server while the window is unfocused.
                 self.last_mouse = None;
+                if !focused {
+                    self.scroll = ScrollAccumulator::default();
+                }
                 self.set_focused(focused)?;
             },
             // The session's state may change while the pointer is outside.
             WindowEvent::CursorEntered { .. } => self.last_mouse = None,
             WindowEvent::CursorLeft { .. } => {
                 self.last_mouse = None;
+                self.scroll = ScrollAccumulator::default();
                 // Otherwise what the pointer was on stays hovered, like the tooltip in a tab bar.
                 if self
                     .state
@@ -6434,6 +6526,8 @@ impl App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.record_activity(now, false);
                 self.pointer = (position.x, position.y);
+                let target = self.scroll_target();
+                self.scroll.follow(target);
                 if !pane_ready || saver_visible {
                     self.last_mouse = None;
                     return Ok(());
@@ -6535,13 +6629,25 @@ impl App {
             },
             WindowEvent::MouseWheel { delta, .. } if pane_ready && !saver_visible => {
                 self.record_activity(now, false);
+                // A frame can put another pane under a pointer that stands still.
+                let target = self.scroll_target();
+                self.scroll.follow(target);
                 let metrics = self.cache.metrics();
                 let (x, y) = self
                     .scroll
                     .steps(delta, metrics.width as f64, metrics.height as f64);
                 // Wheel directions are separate events: the server handles only one
                 // direction per event, so combining axes would lose horizontal steps.
-                for _ in 0..y.abs() {
+                let counted = matches!(delta, MouseScrollDelta::PixelDelta(_))
+                    && !self.modifiers.control_key()
+                    && !self.modifiers.alt_key();
+                let steps = if counted {
+                    self.scroll_lines(y)?;
+                    0
+                } else {
+                    y.abs()
+                };
+                for _ in 0..steps {
                     if wheel_resizes_text(self.modifiers) {
                         // Never pass Ctrl+wheel through as a layout resize, even on a popup.
                         self.last_mouse = None;

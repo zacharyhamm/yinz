@@ -449,6 +449,10 @@ What counts as a hidden window depends on the platform:
   remain hidden.
 - Set `cursor_trail false` to disable trails on large jumps.
 - `macos_option_as_alt` accepts `"none"`, `"left"`, `"right"` or `"both"`.
+- A trackpad scrolls by the lines your fingers moved, and a wheel notch by
+  three lines. Full-screen programs get as many arrow keys, or one mouse report
+  per trackpad line and one per notch. X11 reports trackpads as wheels, so they
+  scroll three lines at a time there.
 - `smooth_scrolling` animates reported scrollback movements by default.
   `scroll_animation_duration` accepts 1–1000 ms (default 100).
 
@@ -685,6 +689,7 @@ profiles requires a fresh attachment.
 | Input ACKs and echo reports | Track handled input and report predictive echo state. |
 | Pointer leave | End hover when the pointer leaves the window. Drags continue. |
 | Window visibility | Report when the window is hidden or minimized and when it shows again. |
+| Wheel lines | Wheel events carry the lines a trackpad moved. An older server gets one plain event per three lines. |
 
 Input ACKs count `Key`, `Text` and `Paste` messages from 1 per
 connection, including rejected input. After 250 ms without newer
