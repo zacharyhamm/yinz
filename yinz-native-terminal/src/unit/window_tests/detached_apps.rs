@@ -141,8 +141,9 @@ fn a_window_has_the_apps_of_its_session_on_its_host() {
     apps[0].settled = false;
     window.has(&mut apps, &[(4, true), (5, false)]);
     let [_, .., app] = &mut apps;
-    app.links.clear();
+    // The socket first, or the window can connect again to an app that no longer answers.
     fs::remove_file(window.app.paths.app_socket_dir().join(app.id.as_str())).unwrap();
+    app.links.clear();
     window.has(&mut apps[..1], &[(5, false)]);
 
     // A capture is no window that a user works in.
