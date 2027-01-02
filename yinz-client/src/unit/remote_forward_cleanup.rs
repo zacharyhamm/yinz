@@ -69,7 +69,7 @@ fn fatal_exit_reaps_owned_forwards_with_inherited_stderr() {
             }
         }
         // atexit runs in reverse registration order, after the production cleanup callback.
-        crate::test_support::at_exit(check_reaped);
+        yinz_sys::process::at_exit(check_reaped).unwrap();
         let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
         let start = |name: &str| {
             let socket = root.join(name).with_extension("sock");

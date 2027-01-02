@@ -94,7 +94,7 @@ fn set_password_command_entry_stdin_local_errors_clear_revoke() {
         .success());
 }
 
-struct Prompt {
+struct PromptProcess {
     child: std::process::Child,
     slave: Option<std::fs::File>,
     master: std::fs::File,
@@ -102,7 +102,7 @@ struct Prompt {
     reader: Option<std::thread::JoinHandle<()>>,
     original: nix::sys::termios::Termios,
 }
-impl Prompt {
+impl PromptProcess {
     fn new(dir: &Path) -> Self {
         use std::{io::Read, process::Command, sync::Arc};
         use yinz_sys::child::{ChildSetup, Step};
@@ -158,7 +158,7 @@ impl Prompt {
     }
     fn input(&mut self, text: &[u8]) {
         use std::io::Write;
-        // Seeing the prompt precedes console's ECHO change; wait for the actual termios
+        // Seeing the prompt precedes its ECHO change; wait for the actual termios
         // state, not a guessed delay, before entering a secret.
         let slave = self.slave.as_ref().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -179,13 +179,14 @@ impl Prompt {
         self.master.write_all(text).unwrap();
     }
     fn restored(&self) {
+        // macOS revokes the slave when the command, which leads its session, exits.
         assert_eq!(
-            nix::sys::termios::tcgetattr(self.slave.as_ref().unwrap()).unwrap(),
+            nix::sys::termios::tcgetattr(&self.master).unwrap(),
             self.original
         );
     }
 }
-impl Drop for Prompt {
+impl Drop for PromptProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -197,7 +198,7 @@ impl Drop for Prompt {
 fn set_password_pty_confirmation_no_echo_and_ctrl_c_restores_terminal() {
     let temp = tempfile::tempdir().unwrap();
     {
-        let mut prompt = Prompt::new(temp.path());
+        let mut prompt = PromptProcess::new(temp.path());
         prompt.wait("Web password");
         prompt.input(b"never echoed secret\n");
         prompt.wait("Confirm web password");
@@ -213,10 +214,10 @@ fn set_password_pty_confirmation_no_echo_and_ctrl_c_restores_terminal() {
     }
     let previous = yinz_web::auth::password::read_state(temp.path());
     {
-        let mut prompt = Prompt::new(temp.path());
+        let mut prompt = PromptProcess::new(temp.path());
         prompt.wait("Web password");
-        // The handler has to stop the prompt itself. A prompt that runs on beside it can turn
-        // echo off again after the terminal was restored, and leave the shell without echo.
+        // The prompt has to restore the terminal itself. One that runs on beside a thread which
+        // does can turn echo off again afterwards, and leave the shell without echo.
         #[cfg(target_os = "linux")]
         {
             let threads = std::fs::read_dir(format!("/proc/{}/task", prompt.child.id())).unwrap();
@@ -228,6 +229,41 @@ fn set_password_pty_confirmation_no_echo_and_ctrl_c_restores_terminal() {
         prompt.restored();
     }
     assert_eq!(yinz_web::auth::password::read_state(temp.path()), previous);
+}
+
+#[test]
+fn set_password_pty_asks_again_and_stops_for_signals() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = || {
+        assert_eq!(
+            yinz_web::auth::password::read_state(temp.path()),
+            yinz_web::auth::password::PasswordState::Missing
+        )
+    };
+    let mut prompt = PromptProcess::new(temp.path());
+    prompt.wait("Web password: ");
+    prompt.input(b"short\n");
+    prompt.wait("at least 12 characters");
+    prompt.input(b"the first password\n");
+    prompt.wait("Confirm web password: ");
+    prompt.input(b"another password\n");
+    prompt.wait("Passwords do not match");
+    missing();
+    prompt.input(b"half a pass");
+    let pid = nix::unistd::Pid::from_raw(prompt.child.id() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    prompt.wait("Password entry cancelled");
+    assert_eq!(prompt.child.wait().unwrap().code(), Some(143));
+    prompt.restored();
+    missing();
+
+    let mut prompt = PromptProcess::new(temp.path());
+    prompt.wait("Web password: ");
+    prompt.input(b"\x04");
+    prompt.wait("password entry cancelled; no files changed");
+    assert_eq!(prompt.child.wait().unwrap().code(), Some(1));
+    prompt.restored();
+    missing();
 }
 
 #[test]

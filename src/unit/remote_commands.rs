@@ -551,3 +551,55 @@ fn the_first_published_exit_signal_wins() {
     publish_exit_signal(129);
     assert_eq!(exit_signal(), Some(143));
 }
+
+#[test]
+fn a_host_request_restarts_without_the_callers_pane() {
+    let args = ["yinz", "remote-command", "{}"].map(std::ffi::OsString::from);
+    let command = without_caller_pane(Path::new("/image"), args.into_iter());
+    assert_eq!(command.get_program(), "/image");
+    assert!(command.get_args().eq(["remote-command", "{}"]));
+    let removed: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+    assert_eq!(removed, CALLER_PANE.map(|key| (key.as_ref(), None)).into());
+
+    // With a caller pane, the real program still answers, and only once.
+    let request = Request {
+        version: VERSION.into(),
+        contract: CLIENT_SERVER_CONTRACT_VERSION,
+        bootstrap: REMOTE_BOOTSTRAP_VERSION,
+        command: Some(Command::Sessions(Sessions::ListSessions {
+            no_formatting: true,
+            short: false,
+            exited: false,
+            reverse: false,
+        })),
+        session: None,
+    };
+    let request = serde_json::to_string(&request).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let answer = |caller: bool| {
+        let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/yinz");
+        let mut command = ProcessCommand::new(binary);
+        command.args(["remote-command", &request]);
+        for key in [
+            "HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "TMPDIR",
+            "YINZ_SOCKET_DIR",
+        ] {
+            command.env(key, directory.path());
+        }
+        for key in CALLER_PANE {
+            if caller {
+                command.env(key, "stale");
+            } else {
+                command.env_remove(key);
+            }
+        }
+        command.output().unwrap()
+    };
+    let (expected, output) = (answer(false), answer(true));
+    assert!(!expected.stdout.is_empty() || !expected.stderr.is_empty());
+    assert_eq!(output, expected);
+}

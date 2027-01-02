@@ -5,6 +5,7 @@
 //! fork, and no thread is left to release it. A closure can break that rule. A [`Step`] cannot.
 //! The parent allocates everything a step needs, and the child only makes system calls.
 
+use crate::limit::Limit;
 use rustix::process::Pid;
 use std::{
     ffi::{c_char, c_int, CStr, CString},
@@ -16,6 +17,7 @@ use std::{
     },
     process::Command,
     sync::{atomic::AtomicPtr, Arc},
+    time::Duration,
 };
 
 /// A descriptor the command keeps open until it is dropped. Drop the command after spawning if
@@ -53,6 +55,11 @@ pub enum Step {
     IgnoreSignals(Vec<c_int>),
     /// Starts the program with the default action for these signals.
     ResetSignals(Vec<c_int>),
+    /// Limits what the program can use.
+    Limit(Limit),
+    /// Ends the program with SIGALRM after this time, unless it handles that signal or stops the
+    /// timer.
+    EndAfter(Duration),
     /// Kills the program when the thread that spawned it ends, however it ends.
     #[cfg(target_os = "linux")]
     EndWithParent,
@@ -127,6 +134,8 @@ impl Step {
                     crate::signal::reset(*signal)?;
                 }
             },
+            Self::Limit(limit) => limit.apply()?,
+            Self::EndAfter(time) => crate::alarm::end_after(*time)?,
             #[cfg(target_os = "linux")]
             Self::EndWithParent => {
                 rustix::process::set_parent_process_death_signal(Some(

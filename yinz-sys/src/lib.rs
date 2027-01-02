@@ -6,8 +6,12 @@
 #![cfg(unix)]
 
 #[cfg(feature = "full")]
+pub mod alarm;
+#[cfg(feature = "full")]
 pub mod child;
 pub mod heap;
+#[cfg(feature = "full")]
+pub mod limit;
 // libc has no `statx` for musl.
 #[cfg(all(feature = "full", target_os = "linux", target_env = "gnu"))]
 pub mod linux;
@@ -15,6 +19,8 @@ pub mod linux;
 pub mod macos;
 #[cfg(feature = "full")]
 pub mod process;
+#[cfg(feature = "full")]
+pub mod select;
 #[cfg(feature = "full")]
 pub mod signal;
 #[cfg(feature = "full")]

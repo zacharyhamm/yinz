@@ -11,11 +11,12 @@ workspace = true
 [features]
 default = ["full"]
 # Everything but `heap`. The plugin SDK leaves this off, so what it adds stays out of plugins.
-full = ["dep:close_fds", "rustix/fs", "rustix/process", "rustix/termios"]
+full = ["dep:close_fds", "dep:nix", "rustix/event", "rustix/fs", "rustix/process", "rustix/termios"]
 
 [target.'cfg(unix)'.dependencies]
 close_fds = { version = "0.3.2", optional = true }
 libc = { workspace = true }
+nix = { workspace = true, features = ["resource", "signal"], optional = true }
 rustix = { workspace = true, features = ["param"] }
 
 [dev-dependencies]

@@ -335,10 +335,26 @@ fn confirm_all_sessions(
     Ok(())
 }
 
-#[expect(
-    unsafe_code,
-    reason = "std has no safe way to change this process's environment"
-)]
+/// What names the pane that runs a command. SSH may forward it through SendEnv.
+const CALLER_PANE: [&str; 4] = ["YINZ", "YINZ_SESSION_NAME", "YINZ_PANE_ID", "YINZ_PANE_REF"];
+
+/// This process again, without a caller pane.
+fn without_caller_pane(
+    image: &Path,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> ProcessCommand {
+    use std::os::unix::process::CommandExt;
+    let mut command = ProcessCommand::new(image);
+    if let Some(name) = args.next() {
+        command.arg0(name);
+    }
+    command.args(args);
+    for key in CALLER_PANE {
+        command.env_remove(key);
+    }
+    command
+}
+
 fn handle(paths: &yinz_runtime::RuntimePaths, request: &str, opts: &mut CliArgs) -> Result<()> {
     let versions: RequestVersions =
         serde_json::from_str(request).context("decode remote CLI request versions")?;
@@ -363,12 +379,15 @@ fn handle(paths: &yinz_runtime::RuntimePaths, request: &str, opts: &mut CliArgs)
         route(Some(&command)) == Route::Host,
         "unsupported remote host command"
     );
-    // SSH may forward shell context through SendEnv; a host request has no caller pane.
-    for key in ["YINZ", "YINZ_SESSION_NAME", "YINZ_PANE_ID", "YINZ_PANE_REF"] {
-        // SAFETY: only the main thread exists, so nothing else can read the environment. `main`
-        // has parsed the arguments and resolved paths by now, which starts no threads. Logging,
-        // the first thing that does, starts after dispatch returns.
-        unsafe { std::env::remove_var(key) };
+    // A host request has no caller pane. Nothing has been read from stdin or written yet.
+    if CALLER_PANE
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+    {
+        use std::os::unix::process::CommandExt;
+        let image = yinz_runtime::own_binary::running_image().context("find this program")?;
+        return Err(without_caller_pane(&image, std::env::args_os()).exec())
+            .context("restart without the caller's pane");
     }
     *opts = host_options(command, request.session, opts);
     Ok(())

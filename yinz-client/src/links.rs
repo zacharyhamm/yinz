@@ -13,14 +13,10 @@ pub fn opener() -> Option<&'static str> {
         Some("xdg-open")
     } else if cfg!(target_os = "macos") {
         Some("open")
-    } else if cfg!(windows) {
-        Some(SHELL_EXECUTE)
     } else {
         None
     }
 }
-
-const SHELL_EXECUTE: &str = "ShellExecuteW";
 
 /// Open a URL in the default application of this machine.
 pub fn open(uri: &str) -> Result<(), String> {
@@ -39,25 +35,6 @@ pub fn open_with(
         return Err("this platform has no known way to open a link".to_owned());
     };
     launch(opener, uri)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub struct ShellExecuteArgs {
-    pub verb: Vec<u16>,
-    pub file: Vec<u16>,
-}
-
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub fn shell_execute_args(uri: &str) -> Result<ShellExecuteArgs, String> {
-    if uri.contains('\0') {
-        return Err(format!("refusing to open {:?}: it contains a NUL", uri));
-    }
-    let wide = |text: &str| text.encode_utf16().chain(std::iter::once(0)).collect();
-    Ok(ShellExecuteArgs {
-        verb: wide("open"),
-        file: wide(uri),
-    })
 }
 
 #[cfg(test)]

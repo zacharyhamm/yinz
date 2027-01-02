@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod os_input_output;
 
 #[path = "os_input_output_unix.rs"]

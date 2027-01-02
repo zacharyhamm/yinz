@@ -1,5 +1,7 @@
 //! Compiles the vendored libxkbcommon. Smithay's bindings ask for a library of that name, and
 //! find this static one first.
+#![forbid(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 
 fn main() {

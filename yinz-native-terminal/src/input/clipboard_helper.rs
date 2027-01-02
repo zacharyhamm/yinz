@@ -14,10 +14,7 @@ use super::clipboard::REAP_MARGIN;
 use crate::resume::ClipboardState;
 use crate::resume::ClipboardText;
 use nix::{
-    sys::{
-        resource::{getrlimit, setrlimit, Resource},
-        signal::{self, SigSet, Signal},
-    },
+    sys::signal::{self, Signal},
     unistd,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -34,6 +31,11 @@ use std::{
 };
 use yinz_client::update::resume::MAX_RESUME_BYTES;
 use yinz_runtime::errors::prelude::*;
+use yinz_sys::{
+    alarm,
+    child::{ChildSetup, Step},
+    limit::{Limit, Resource},
+};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -327,9 +329,7 @@ impl ReaderProgram {
     }
 }
 
-/// Build a supervised reader. Everything that needs allocation or locks happens
-/// here, before fork; the hook only makes async-signal-safe calls.
-#[expect(unsafe_code, reason = "no safe crate sets these limits before exec")]
+/// Build a supervised reader.
 pub(super) fn command(program: &ReaderProgram, mode: Mode, budget: Duration) -> Command {
     let mut command = Command::new(&program.path);
     command
@@ -340,120 +340,36 @@ pub(super) fn command(program: &ReaderProgram, mode: Mode, budget: Duration) -> 
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    let supervision = Supervision::new(budget);
-    // SAFETY: the hook only makes system calls, through crates that neither allocate nor take
-    // locks around them. Its inputs were computed before fork.
-    unsafe { command.pre_exec(move || supervision.before_exec()) };
+    // The thread that spawns the reader also reaps it.
+    #[cfg(target_os = "linux")]
+    command.child_setup([Step::EndWithParent]);
+    command
+        .child_setup([Step::CloseOnExecFrom(3)])
+        .child_setup(limits(budget).into_iter().map(Step::Limit))
+        .child_setup([Step::EndAfter(budget + TIMER_GRACE)]);
     command
 }
 
-#[derive(Clone, Copy)]
-struct Supervision {
-    #[cfg(target_os = "linux")]
-    parent: unistd::Pid,
-    budget: Duration,
-}
-
-impl Supervision {
-    fn new(budget: Duration) -> Self {
-        Self {
-            #[cfg(target_os = "linux")]
-            parent: unistd::getpid(),
-            budget,
-        }
-    }
-
-    fn before_exec(&self) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        die_with(self.parent)?;
-        reset_alarm()?;
-        // Closing the inherited descriptors would also close std's error pipe, which reports a
-        // failed exec to the parent.
-        close_fds::set_fds_cloexec(3, &[]);
-        apply_limits(self.budget)?;
-        arm_timer(self.budget + TIMER_GRACE)
-    }
-}
-
-/// Kill this child when the thread that spawned it ends. That thread also reaps it.
-#[cfg(target_os = "linux")]
-fn die_with(parent: unistd::Pid) -> io::Result<()> {
-    nix::sys::prctl::set_pdeathsig(Signal::SIGKILL)?;
-    // The parent may have died before the signal was armed.
-    if unistd::getppid() != parent {
-        // This runs none of the handlers and destructors that the child copied from its parent.
-        yinz_sys::process::exit_immediately(1);
-    }
-    Ok(())
-}
-
-/// Let ITIMER_REAL end the reader even if the spawning thread blocked or ignored SIGALRM.
-fn reset_alarm() -> io::Result<()> {
-    yinz_sys::signal::reset(libc::SIGALRM)?;
-    let mut alarm = SigSet::empty();
-    alarm.add(Signal::SIGALRM);
-    signal::sigprocmask(signal::SigmaskHow::SIG_UNBLOCK, Some(&alarm), None)?;
-    Ok(())
-}
-
 /// Bound the reader's resources. Values never exceed the current hard limits.
-fn apply_limits(budget: Duration) -> io::Result<()> {
-    let cpu = budget.as_secs() + u64::from(budget.subsec_nanos() > 0) + 1;
-    let set = |resource, soft: u64, hard: u64| -> io::Result<()> {
-        let (_, most) = getrlimit(resource)?;
-        let hard = (hard as libc::rlim_t).min(most);
-        setrlimit(resource, (soft as libc::rlim_t).min(hard), hard)?;
-        Ok(())
+fn limits(budget: Duration) -> Vec<Limit> {
+    let limit = |resource, soft, hard| Limit {
+        resource,
+        soft,
+        hard,
     };
-    // macOS does not enforce RLIMIT_AS or RLIMIT_DATA. There the timer, CPU limit and
-    // the parent's group kill bound a reader that AppKit makes large.
-    #[cfg(target_os = "linux")]
-    set(Resource::RLIMIT_AS, 256 << 20, 256 << 20)?;
-    set(Resource::RLIMIT_CPU, cpu, cpu + 1)?;
+    let cpu = budget.as_secs() + u64::from(budget.subsec_nanos() > 0) + 1;
     // AppKit and XPC open more descriptors than the X11 and Wayland clients.
     let files = if cfg!(target_os = "macos") { 256 } else { 64 };
-    set(Resource::RLIMIT_NOFILE, files, files)?;
-    set(Resource::RLIMIT_FSIZE, 0, 0)?;
-    set(Resource::RLIMIT_CORE, 0, 0)
-}
-
-#[expect(unsafe_code, reason = "no crate wraps setitimer")]
-fn arm_timer(after: Duration) -> io::Result<()> {
-    let timer = libc::itimerval {
-        it_interval: libc::timeval {
-            tv_sec: 0,
-            tv_usec: 0,
-        },
-        it_value: libc::timeval {
-            tv_sec: after.as_secs() as libc::time_t,
-            tv_usec: after.subsec_micros() as libc::suseconds_t,
-        },
-    };
-    // SAFETY: setitimer reads one local itimerval and discards the old one.
-    if unsafe { libc::setitimer(libc::ITIMER_REAL, &timer, std::ptr::null_mut()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Time left on ITIMER_REAL, if a supervising parent armed it before exec.
-#[expect(unsafe_code, reason = "no crate wraps getitimer")]
-fn timer_remaining() -> Option<Duration> {
-    let zero = libc::timeval {
-        tv_sec: 0,
-        tv_usec: 0,
-    };
-    let mut timer = libc::itimerval {
-        it_interval: zero,
-        it_value: zero,
-    };
-    // SAFETY: getitimer writes one local itimerval.
-    if unsafe { libc::getitimer(libc::ITIMER_REAL, &mut timer) } != 0 {
-        return None;
-    }
-    let remaining = Duration::from_secs(timer.it_value.tv_sec.max(0) as u64)
-        + Duration::from_micros(timer.it_value.tv_usec.max(0) as u64);
-    (!remaining.is_zero()).then_some(remaining)
+    vec![
+        // macOS does not enforce RLIMIT_AS or RLIMIT_DATA. There the timer, CPU limit and
+        // the parent's group kill bound a reader that AppKit makes large.
+        #[cfg(target_os = "linux")]
+        limit(Resource::RLIMIT_AS, 256 << 20, 256 << 20),
+        limit(Resource::RLIMIT_CPU, cpu, cpu + 1),
+        limit(Resource::RLIMIT_NOFILE, files, files),
+        limit(Resource::RLIMIT_FSIZE, 0, 0),
+        limit(Resource::RLIMIT_CORE, 0, 0),
+    ]
 }
 
 #[cfg(target_os = "macos")]
@@ -935,13 +851,14 @@ pub fn run(args: ReaderArgs) -> Result<()> {
         .peer_addr()
         .context("clipboard helper requires a connected private Unix socket")?;
     let budget = reader_budget(args.protocol);
-    reset_alarm().context("restore the clipboard reader timer signal")?;
-    apply_limits(budget).context("bound clipboard reader resources")?;
+    for limit in limits(budget) {
+        limit.apply().context("bound clipboard reader resources")?;
+    }
     // ITIMER_REAL is preserved across exec on Linux. Re-arm it in case a platform does not.
-    arm_timer(budget + TIMER_GRACE).context("arm clipboard reader timer")?;
+    alarm::end_after(budget + TIMER_GRACE).context("arm clipboard reader timer")?;
     let deadline = Instant::now() + budget;
     let mut rearm = |until: Instant| {
-        let _ = arm_timer(until.saturating_duration_since(Instant::now()) + TIMER_GRACE);
+        let _ = alarm::end_after(until.saturating_duration_since(Instant::now()) + TIMER_GRACE);
     };
     serve(
         &mut stream,
@@ -957,7 +874,7 @@ pub fn run(args: ReaderArgs) -> Result<()> {
 fn reader_budget(protocol: Protocol) -> Duration {
     match protocol {
         Protocol::Legacy => TIMEOUT,
-        Protocol::Correlated => timer_remaining()
+        Protocol::Correlated => alarm::remaining()
             .and_then(|left| left.checked_sub(TIMER_GRACE))
             .filter(|left| !left.is_zero())
             .unwrap_or(TIMEOUT),

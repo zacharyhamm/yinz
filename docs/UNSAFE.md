@@ -1,7 +1,9 @@
 # Unsafe code
 
-Most crates contain `#![forbid(unsafe_code)]`. The workspace denies unsafe code
-everywhere else, so each use has to be allowed on its own item, with a reason.
+Most crates contain `#![forbid(unsafe_code)]`. A test in
+[`xtask/src/unit/metadata.rs`](../xtask/src/unit/metadata.rs) lists the crate roots
+that may leave it out. The workspace denies unsafe code in those, so each use has to
+be allowed on its own item, with a reason.
 `cargo x lint` rejects a use that nothing allows, an `allow` or a missing reason
 in place of `#[expect(unsafe_code, reason = "…")]`, and a block without a `SAFETY`
 comment. It does not check how much one attribute covers.
@@ -9,7 +11,8 @@ comment. It does not check how much one attribute covers.
 ## Adding an unsafe block
 
 1. Look for a safe alternative first: `std`, then `rustix` or `nix` for system
-   calls, `bytemuck` to view values as bytes, `close_fds` for inherited descriptors.
+   calls, `signal-hook` for signals and `_exit`, `bytemuck` to view values as bytes.
+   Between fork and exec use the steps in `yinz_sys::child`.
 2. If none fits and the operation is a system or C library call, add a safe
    wrapper to [`yinz-sys`](../yinz-sys/src/lib.rs). Do not repeat it in the caller.
    Put it behind the `full` feature unless the plugin SDK calls it.
@@ -32,17 +35,13 @@ another thread may be reading the environment.
 
 | Place | Why it cannot be safe |
 |---|---|
-| `yinz-sys` | `pre_exec`, `dup2`, `execve` without allocation, `_exit`, signal actions and masks, terminal speeds, `malloc_trim`, `madvise`, raw `statx` and macOS process information. Its callers are safe. |
-| `yinz-process/src/pty_host/host.rs` | Takes over descriptors that arrive as numbers in a new process. |
+| `yinz-sys` | `pre_exec`, `dup2`, `execve` without allocation, `atexit`, signal actions, the real-time timer, `select` with descriptors past `FD_SETSIZE` (`poll` rejects terminals on macOS), terminal speeds, `malloc_trim`, `madvise`, raw `statx` and macOS process information. Its callers are safe. |
+| `yinz-process/src/pty_host/host.rs` | Takes over a descriptor that arrives as a number in a new process, and closes the others. The server that starts it can be older, so it cannot rely on that server to do so. |
 | `yinz-native-terminal/src/render/gl.rs` | OpenGL. The wrapper checks the size of every buffer it passes to the driver. |
 | `yinz-native-terminal/src/text/discovery/fontconfig/ffi.rs` | Fontconfig, a C library. |
 | `yinz-native-terminal/src/text/font/files.rs` | Maps font files, which another process could change. |
-| `yinz-native-terminal`, windows and clipboard | Raw window-system handles, and a clipboard helper that sets itself up between fork and exec. |
-| `yinz-native-terminal/src/detached_app.rs` | A new process that closes the descriptors its window left open and goes on in a fork. |
-| `yinz-display` | Pixels in memory that the app can change at any time, and an event source that calloop cannot check. |
-| `yinz-client` | `select` with descriptors past `FD_SETSIZE` (`poll` rejects terminals on macOS), an `atexit` hook and the Windows link launcher. |
-| `src/remote_commands.rs` | Removes an environment variable before any thread starts. |
-| `src/set_password.rs` | A signal handler that restores the terminal and exits. On a thread the prompt would run on beside it, and could turn echo off again. |
+| `yinz-native-terminal`, windows and clipboard | Raw window-system handles, and macOS calls of the clipboard helper. |
+| `yinz-display` | Pixels in memory that the app can change at any time. |
 | Tests | Fixtures that fork, replace C library functions, count allocations, inspect descriptors by number or share their environment with a server in the same process. |
 
 ## Miri

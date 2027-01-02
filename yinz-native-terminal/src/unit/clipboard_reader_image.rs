@@ -1,4 +1,5 @@
 use super::*;
+use nix::sys::signal::SigSet;
 #[cfg(target_os = "linux")]
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 #[cfg(target_os = "macos")]
@@ -1061,7 +1062,7 @@ impl ReaderHost for PinnedImage {
 #[ignore = "clipboard reader re-exec helper"]
 fn clipboard_reader_stub_image() {
     let args = stub_args();
-    let budget = timer_remaining().map_or(TIMEOUT, |left| left.saturating_sub(TIMER_GRACE));
+    let budget = alarm::remaining().map_or(TIMEOUT, |left| left.saturating_sub(TIMER_GRACE));
     serve(
         &mut stub_channel(),
         args,
@@ -1081,7 +1082,7 @@ const LIMITS: &str = "input::clipboard_helper::tests::clipboard_reader_stub_limi
 #[ignore = "clipboard reader re-exec helper"]
 fn clipboard_reader_stub_limits() {
     stub_args();
-    let limit = |resource| getrlimit(resource).unwrap().0;
+    let limit = |resource| nix::sys::resource::getrlimit(resource).unwrap().0;
     // Opening descriptors past the limit fails instead of succeeding.
     let opened = (0..512)
         .map_while(|_| fs::File::open("/dev/null").ok())
@@ -1093,7 +1094,7 @@ fn clipboard_reader_stub_limits() {
         "size": limit(Resource::RLIMIT_FSIZE),
         "core": limit(Resource::RLIMIT_CORE),
         "opened": opened,
-        "timer": timer_remaining().map(|left| left.as_millis() as u64),
+        "timer": alarm::remaining().map(|left| left.as_millis() as u64),
     });
     send(
         &mut stub_channel(),

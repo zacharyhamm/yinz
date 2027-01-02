@@ -24,6 +24,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+use yinz_sys::child::{ChildSetup, Step};
 
 /// How long a process has to start its app. It only has to load a keymap and run a program.
 const START_LIMIT: Duration = Duration::from_secs(20);
@@ -74,7 +75,10 @@ impl Launcher {
             .args(args)
             .stdin(process)
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            // The libraries of a window leave some descriptors open. With its connection to the
+            // desktop, the desktop would not notice that the window is gone.
+            .child_setup([Step::CloseOnExecFrom(3)]);
         let mut child = command
             .spawn()
             .context("start a process for the app's display")?;

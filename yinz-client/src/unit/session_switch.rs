@@ -797,7 +797,7 @@ fn fatal_client_exit_reaps_preparation_children() {
             .lock()
             .unwrap()
             .push(prepare_blocked_ssh(&mut sessions, &fifo));
-        crate::test_support::at_exit(check_reaped);
+        yinz_sys::process::at_exit(check_reaped).unwrap();
         let os = FakeClientOsApi::new().capturing_stdout();
         let (tx, rx) = channels::unbounded();
         let instruction = if std::env::var_os("YINZ_TEST_FATAL_EXIT_REASON").is_some() {

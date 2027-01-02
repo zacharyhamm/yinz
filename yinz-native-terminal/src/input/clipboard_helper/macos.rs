@@ -1,14 +1,16 @@
 use crate::resume::ClipboardText;
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-use objc2_foundation::{
-    NSRange, NSString, NSStringEncodingConversionOptions, NSUTF8StringEncoding,
-};
+use objc2_app_kit::NSPasteboard;
+use objc2_foundation::{ns_string, NSString};
 use yinz_client::update::resume::MAX_RESUME_BYTES;
+
+/// The value of `NSPasteboardTypeString`, which objc2 leaves unsafe to read.
+fn text_type() -> &'static NSString {
+    ns_string!("public.utf8-plain-text")
+}
 
 /// Read text from `pasteboard`. Production passes the general pasteboard; tests
 /// pass a uniquely named one.
-#[expect(unsafe_code, reason = "objc2 leaves every foreign constant unsafe")]
 pub(super) fn read_text(pasteboard: &NSPasteboard) -> ClipboardText {
     autoreleasepool(|_| {
         // AppKit returns complete objects. This call runs in the disposable reader,
@@ -20,8 +22,7 @@ pub(super) fn read_text(pasteboard: &NSPasteboard) -> ClipboardText {
             return ClipboardText::Absent;
         }
         for item in items.iter() {
-            // SAFETY: AppKit provides this constant pasteboard type for the lifetime of the process.
-            if let Some(text) = item.stringForType(unsafe { NSPasteboardTypeString }) {
+            if let Some(text) = item.stringForType(text_type()) {
                 return bounded_utf8(&text, MAX_RESUME_BYTES);
             }
         }
@@ -29,10 +30,6 @@ pub(super) fn read_text(pasteboard: &NSPasteboard) -> ClipboardText {
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "objc2 leaves calls that write through raw pointers unsafe"
-)]
 fn bounded_utf8(text: &NSString, limit: usize) -> ClipboardText {
     let units = text.len_utf16();
     if units > limit {
@@ -48,26 +45,9 @@ fn bounded_utf8(text: &NSString, limit: usize) -> ClipboardText {
     if len == 0 {
         return ClipboardText::Indeterminate;
     }
-    let mut bytes = vec![0u8; len];
-    let mut written = 0;
-    let mut remaining = NSRange::new(0, units);
-    // SAFETY: All out pointers are writable and the buffer has the declared length.
-    // Using the exact byte count preserves embedded NUL characters.
-    let converted = unsafe {
-        text.getBytes_maxLength_usedLength_encoding_options_range_remainingRange(
-            bytes.as_mut_ptr().cast(),
-            len,
-            &mut written,
-            NSUTF8StringEncoding,
-            NSStringEncodingConversionOptions::empty(),
-            NSRange::new(0, units),
-            &mut remaining,
-        )
-    };
-    if !converted || written != len || remaining.length != 0 {
-        return ClipboardText::Indeterminate;
-    }
-    String::from_utf8(bytes).map_or(ClipboardText::Indeterminate, ClipboardText::Text)
+    // Keeps embedded NUL characters. It expects text that UTF-8 can represent, which a length
+    // above zero shows.
+    ClipboardText::Text(text.to_string())
 }
 
 #[cfg(test)]

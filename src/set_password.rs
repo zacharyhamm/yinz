@@ -1,7 +1,13 @@
 //! Strictly local password provisioning. Secrets never enter argv or remote routing.
+use nix::sys::termios::{tcgetattr, tcsetattr, LocalFlags, SetArg, Termios};
 use std::{
-    io::{BufRead, IsTerminal},
+    io::{BufRead, IsTerminal, Write},
+    os::{fd::AsFd, unix::net::UnixStream},
     path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 use yinz_runtime::errors::prelude::*;
 use zeroize::Zeroizing;
@@ -35,81 +41,159 @@ fn validate(text: &str) -> Result<()> {
     Ok(())
 }
 
-// dialoguer's password reader uses canonical stdin. SIGINT can terminate that read
-// before console restores ECHO, so install an async-signal-safe restore-and-exit
-// handler only around the local prompt. No filesystem mutation precedes the prompt.
-struct PromptRestore {
-    original: nix::sys::termios::Termios,
+/// Notices the signals that cancel the prompt. A handler that restores the terminal itself would
+/// need unsafe code, so the prompt waits for these together with its input.
+struct Cancellation {
+    wake: UnixStream,
+    signal: Arc<AtomicUsize>,
     handlers: Vec<signal_hook::SigId>,
 }
-impl PromptRestore {
-    #[expect(
-        unsafe_code,
-        reason = "a thread that waits for the signal leaves the prompt running, which can turn \
-                  ECHO off again after the thread has restored it"
-    )]
-    fn new(original: nix::sys::termios::Termios) -> Result<Self> {
-        let mut guard = Self {
-            original,
+impl Cancellation {
+    fn new() -> Result<Self> {
+        let (wake, notify) = UnixStream::pair().context("create the cancellation pipe")?;
+        let mut cancellation = Self {
+            wake,
+            signal: Arc::default(),
             handlers: Vec::new(),
         };
         for signal in [nix::libc::SIGINT, nix::libc::SIGTERM, nix::libc::SIGHUP] {
-            let raw: nix::libc::termios = guard.original.clone().into();
-            // SAFETY: the handler uses only async-signal-safe POSIX operations with
-            // captured immutable data, and exits before any password can be published.
-            // It interrupts the prompt, which is this process's only thread.
-            let id = unsafe {
-                signal_hook::low_level::register(signal, move || {
-                    nix::libc::tcsetattr(0, nix::libc::TCSANOW, &raw);
-                    let message = b"\x1b[?25h\r\nPassword entry cancelled; no files changed.\r\n";
-                    nix::libc::write(2, message.as_ptr().cast(), message.len());
-                    nix::libc::_exit(128 + signal);
-                })
-            }
-            .context("install password prompt cancellation handler")?;
-            guard.handlers.push(id);
+            // Handlers run in this order, so the signal is known once the pipe is readable.
+            let remember = signal_hook::flag::register_usize(
+                signal,
+                cancellation.signal.clone(),
+                signal as usize,
+            )
+            .context("remember a password prompt cancellation")?;
+            cancellation.handlers.push(remember);
+            let notify = notify.try_clone().context("share the cancellation pipe")?;
+            let wake = signal_hook::low_level::pipe::register(signal, notify)
+                .context("install password prompt cancellation handler")?;
+            cancellation.handlers.push(wake);
         }
-        Ok(guard)
+        Ok(cancellation)
+    }
+    fn signal(&self) -> Option<i32> {
+        match self.signal.load(Ordering::SeqCst) {
+            0 => None,
+            signal => Some(signal as i32),
+        }
     }
 }
-impl Drop for PromptRestore {
+impl Drop for Cancellation {
     fn drop(&mut self) {
-        use nix::sys::termios::{tcsetattr, SetArg};
-        tcsetattr(std::io::stdin(), SetArg::TCSANOW, &self.original)
-            .context("restore password terminal settings")
-            .non_fatal();
-        console::Term::stderr()
-            .show_cursor()
-            .context("restore password cursor")
-            .non_fatal();
         for handler in self.handlers.drain(..) {
             signal_hook::low_level::unregister(handler);
         }
     }
 }
 
+/// Reads lines from the terminal without echo, and restores it when dropped.
+struct Prompt {
+    stdin: std::io::Stdin,
+    original: Termios,
+    cancellation: Cancellation,
+}
+impl Prompt {
+    fn new() -> Result<Self> {
+        let stdin = std::io::stdin();
+        Ok(Self {
+            original: tcgetattr(&stdin).context("read terminal settings")?,
+            cancellation: Cancellation::new()?,
+            stdin,
+        })
+    }
+
+    fn password(&self) -> Result<Zeroizing<String>> {
+        loop {
+            let line = self.ask("Web password")?;
+            let password = match read_password(line.as_slice()) {
+                Ok(password) => password,
+                Err(error) => {
+                    say(&format!("{error:#}\n"))?;
+                    continue;
+                },
+            };
+            if self.ask("Confirm web password")? == line {
+                return Ok(password);
+            }
+            say("Passwords do not match\n")?;
+        }
+    }
+
+    fn ask(&self, question: &str) -> Result<Zeroizing<Vec<u8>>> {
+        say(&format!("{question}: "))?;
+        let mut hidden = self.original.clone();
+        hidden.local_flags.remove(LocalFlags::ECHO);
+        tcsetattr(&self.stdin, SetArg::TCSAFLUSH, &hidden).context("hide the password")?;
+        let line = self.read_line()?;
+        tcsetattr(&self.stdin, SetArg::TCSAFLUSH, &self.original)
+            .context("restore password terminal settings")?;
+        say("[hidden]\n")?;
+        Ok(line)
+    }
+
+    fn read_line(&self) -> Result<Zeroizing<Vec<u8>>> {
+        /// The terminal itself ends a line here.
+        const LINE: usize = 4096;
+        let mut chunk = Zeroizing::new([0; 1024]);
+        // Never grows, which would leave a copy in freed memory.
+        let mut line = Zeroizing::new(Vec::with_capacity(LINE + chunk.len()));
+        loop {
+            let ready = yinz_sys::select::readable(
+                [self.stdin.as_fd(), self.cancellation.wake.as_fd()],
+                None,
+            );
+            match ready {
+                Ok([_, true]) => bail!("password entry cancelled; no files changed"),
+                Ok([true, false]) => {},
+                Ok([false, false]) | Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(error).context("wait for the password"),
+            }
+            let read = match nix::unistd::read(&self.stdin, chunk.as_mut_slice()) {
+                Ok(0) => bail!("password entry cancelled; no files changed"),
+                Ok(read) => &chunk[..read],
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(error) => return Err(error).context("read password from terminal"),
+            };
+            line.extend_from_slice(read);
+            if read.contains(&b'\n') {
+                return Ok(line);
+            }
+            if line.len() > LINE {
+                bail!("password input exceeds 1024 bytes");
+            }
+        }
+    }
+}
+impl Drop for Prompt {
+    fn drop(&mut self) {
+        tcsetattr(&self.stdin, SetArg::TCSANOW, &self.original)
+            .context("restore password terminal settings")
+            .non_fatal();
+    }
+}
+
+fn say(text: &str) -> Result<()> {
+    std::io::stderr()
+        .write_all(text.as_bytes())
+        .context("write to the terminal")
+}
+
 fn prompt() -> Result<Zeroizing<String>> {
-    use nix::sys::termios::tcgetattr;
-    let stdin = std::io::stdin();
-    if !stdin.is_terminal() {
+    if !std::io::stdin().is_terminal() {
         bail!("password entry requires a terminal; use --password-stdin explicitly");
     }
-    let original = tcgetattr(&stdin).context("read terminal settings")?;
-    let _restore = PromptRestore::new(original)?;
-    let term = console::Term::stderr();
-    let answer = dialoguer::Password::new()
-        .with_prompt("Web password")
-        .with_confirmation("Confirm web password", "Passwords do not match")
-        .validate_with(|text: &String| validate(text).map_err(|e| e.to_string()))
-        .interact_on(&term)
-        .map(Zeroizing::new);
-    match answer {
-        Ok(password) => Ok(password),
-        Err(dialoguer::Error::IO(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
-            bail!("password entry cancelled; no files changed")
-        },
-        Err(e) => Err(e).context("read password from terminal"),
+    let prompt = Prompt::new()?;
+    let answer = prompt.password();
+    // A signal that came after the last answer also keeps the password from being saved.
+    let signal = prompt.cancellation.signal();
+    drop(prompt);
+    if let Some(signal) = signal {
+        // The terminal can be gone.
+        let _ = say("\r\nPassword entry cancelled; no files changed.\r\n");
+        std::process::exit(128 + signal);
     }
+    answer
 }
 
 pub(crate) fn run(

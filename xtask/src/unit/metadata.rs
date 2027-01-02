@@ -279,6 +279,44 @@ fn every_workspace_package_inherits_the_workspace_lints() {
     }
 }
 
+// The workspace only denies unsafe code, which an `expect` overrides. See docs/UNSAFE.md.
+#[test]
+fn every_crate_root_without_unsafe_code_forbids_it() {
+    // These roots have unsafe code, some only in tests or test support.
+    const UNSAFE: [&str; 10] = [
+        "yinz-config/src/lib.rs",
+        "yinz-display/src/lib.rs",
+        "yinz-integration-tests/src/lib.rs",
+        "yinz-integration-tests/tests/new_agent_modal.rs",
+        "yinz-native-terminal/src/lib.rs",
+        "yinz-plugin-protocol/src/lib.rs",
+        "yinz-plugin-protocol/src/unit/supervisor_native.rs",
+        "yinz-plugin-sdk/src/lib.rs",
+        "yinz-process/src/lib.rs",
+        "yinz-server/tests/remote_pane_ssh.rs",
+    ];
+    let sh = Shell::new().unwrap();
+    let root = crate::project_root();
+    let _dir = sh.push_dir(&root);
+    let metadata = get_cargo_metadata(&sh).unwrap();
+    let mut found = BTreeSet::new();
+    for package in workspace_packages(&metadata).unwrap() {
+        // The crate for unsafe code.
+        if package["name"] == "yinz-sys" {
+            continue;
+        }
+        for target in package["targets"].as_array().unwrap() {
+            let path = Path::new(target["src_path"].as_str().unwrap());
+            let source = fs::read_to_string(path).unwrap();
+            if !source.lines().any(|line| line == "#![forbid(unsafe_code)]") {
+                let path = path.strip_prefix(&root).unwrap();
+                found.insert(path.to_str().unwrap().to_owned());
+            }
+        }
+    }
+    assert_eq!(found, UNSAFE.map(str::to_owned).into());
+}
+
 #[test]
 fn http_clients_do_not_inherit_openssl_from_the_binary() {
     let mut workspace = allowed_workspace();

@@ -7,14 +7,15 @@ use nix::{
     sys::{
         memfd::{memfd_create, MFdFlags},
         socket::{
-            accept4, bind, listen, recv, sendmsg, socket, AddressFamily, Backlog, ControlMessage,
-            MsgFlags, SockFlag, SockType, UnixAddr,
+            bind, listen, recv, sendmsg, socket, AddressFamily, Backlog, ControlMessage, MsgFlags,
+            SockFlag, SockType, UnixAddr,
         },
     },
 };
+use rustix::net::SocketFlags;
 use std::{
     io::{IoSlice, Write},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::fd::{AsRawFd, OwnedFd},
 };
 use yinz_display::{Input, Modifiers, Unit, View};
 use yinz_types::{
@@ -301,12 +302,10 @@ impl Listener {
 
     /// A connection that waits.
     pub(super) fn accept(&self) -> nix::Result<Link> {
-        let flags = SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC;
-        let link = accept4(self.0.as_raw_fd(), flags)?;
-        #[expect(unsafe_code, reason = "nix returns the new descriptor as a number")]
-        // SAFETY: accept4 returned this new descriptor, which nothing else owns.
-        let link = unsafe { OwnedFd::from_raw_fd(link) };
-        Ok(Link(link))
+        let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
+        rustix::net::accept_with(&self.0, flags)
+            .map(Link)
+            .map_err(|error| Errno::from_raw(error.raw_os_error()))
     }
 
     /// The connection that asks for the app, and what it asks. A window first connects to every

@@ -1451,7 +1451,6 @@ dependencies = [
  "console 0.15.0",
  "shell-words",
  "thiserror 1.0.61",
- "zeroize",
 ]
 
 [[package]]
@@ -7319,10 +7318,10 @@ dependencies = [
  "nix",
  "serde",
  "serde_json",
+ "signal-hook",
  "tempfile",
  "uuid",
  "yinz-errors",
- "yinz-sys",
  "yinz-types",
 ]
 
@@ -8224,6 +8223,7 @@ version = "0.1.9-alpha.0"
 dependencies = [
  "close_fds",
  "libc",
+ "nix",
  "rustix 1.1.2",
  "tempfile",
 ]

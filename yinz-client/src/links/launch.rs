@@ -1,15 +1,8 @@
 use std::process::{Command, Stdio};
 use yinz_runtime::errors::prelude::{Context, FatalError};
 
-#[cfg_attr(windows, path = "launch/windows.rs")]
-#[cfg_attr(not(windows), path = "launch/other.rs")]
-mod native;
-
 /// Run `opener` on `uri` without waiting for it.
 pub fn launch(opener: &str, uri: &str) -> Result<(), String> {
-    if let Some(opened) = native::open(opener, uri) {
-        return opened;
-    }
     let mut command = Command::new(opener);
     command
         .arg(uri)

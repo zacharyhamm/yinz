@@ -225,7 +225,7 @@ impl Session {
     ) -> anyhow::Result<Self> {
         let Setup {
             events,
-            clients,
+            mut clients,
             globals,
         } = setup;
         listener
@@ -256,15 +256,14 @@ impl Session {
                 Ok(PostAction::Remove)
             },
         )?;
+        // calloop only lends a source that it watches, and the display has to change.
+        let ready = clients
+            .as_fd()
+            .try_clone_to_owned()
+            .context("watch the app's requests")?;
         session.insert(
-            Generic::new(clients, Interest::READ, Mode::Level),
-            |_, clients, display| {
-                #[expect(
-                    unsafe_code,
-                    reason = "calloop cannot tell that a source keeps its descriptor"
-                )]
-                // SAFETY: the display stays where it is, and keeps its descriptor.
-                let clients = unsafe { clients.get_mut() };
+            Generic::new(ready, Interest::READ, Mode::Level),
+            move |_, _, display| {
                 clients.dispatch_clients(display)?;
                 Ok(PostAction::Continue)
             },

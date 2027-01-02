@@ -1,4 +1,5 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
+#![forbid(unsafe_code)]
 
 #[path = "lifetime.rs"]
 mod lifetime;

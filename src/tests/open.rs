@@ -1,4 +1,6 @@
 //! `yinz open` as a user runs it. The display itself is tested in `yinz-display`.
+#![forbid(unsafe_code)]
+
 use std::process::{Command, Output};
 use tempfile::TempDir;
 

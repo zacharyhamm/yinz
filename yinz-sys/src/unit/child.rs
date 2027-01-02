@@ -192,3 +192,43 @@ fn programs_search_like_execvp() {
     let path = CString::new(denied).unwrap();
     assert_eq!(errno(Program::at(path, arguments())), Some(libc::EACCES));
 }
+
+#[test]
+fn a_program_ends_after_its_time_even_if_its_parent_masked_the_alarm() {
+    use nix::sys::signal::{SigSet, Signal};
+    use std::os::unix::process::ExitStatusExt;
+    let time = Duration::from_millis(50);
+    // The mask is this thread's own.
+    SigSet::from(Signal::SIGALRM).thread_block().unwrap();
+    let started = std::time::Instant::now();
+    let status = shell("read line")
+        .stdin(Stdio::piped())
+        .child_setup([
+            Step::IgnoreSignals(vec![libc::SIGALRM]),
+            Step::EndAfter(time),
+        ])
+        .spawn()
+        .and_then(|mut child| {
+            // `wait` would close the pipe and let the program end by itself.
+            let _input = child.stdin.take();
+            child.wait()
+        })
+        .unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGALRM));
+    assert!(started.elapsed() >= time);
+}
+
+#[test]
+fn limits_reach_the_program_and_never_rise() {
+    use crate::limit::Resource;
+    let limit = |soft, hard| {
+        Step::Limit(Limit {
+            resource: Resource::RLIMIT_NOFILE,
+            soft,
+            hard,
+        })
+    };
+    let limits = |steps: Vec<Step>| stdout(shell("ulimit -Sn; ulimit -Hn").child_setup(steps));
+    assert_eq!(limits(vec![limit(20, 30)]), "20\n30\n");
+    assert_eq!(limits(vec![limit(20, 30), limit(40, 50)]), "30\n30\n");
+}

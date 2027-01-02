@@ -43,9 +43,9 @@ yinz-test-support = { path = "../yinz-test-support", optional = true }
 rustix = { workspace = true, features = ["event"] }
 signal-hook = { workspace = true }
 nix = { workspace = true, features = ["fs", "poll", "term"] }
+yinz-sys = { workspace = true }
 
 [dev-dependencies]
-yinz-sys = { workspace = true }
 nix = { workspace = true, features = ["resource"] }
 hegeltest = "0.29.3"
 insta = "1.48"

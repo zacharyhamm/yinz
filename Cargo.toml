@@ -286,7 +286,7 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 console = { version = "0.15", default-features = false }
 crossterm = { version = "0.29", default-features = false }
 daemonize = { package = "daemonix", version = "0.1", default-features = false }
-dialoguer = { version = "0.11", default-features = false, features = ["password", "completion"] }
+dialoguer = { version = "0.11", default-features = false, features = ["completion"] }
 futures-lite = { version = "1.13", default-features = false, features = ["std"] }
 # Codex needs the sink API in the binary; the shared process graph keeps integration features equal.
 futures-util = { version = "0.3", features = ["sink"] }

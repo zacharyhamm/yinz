@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::io::Write;
 use yinz_runtime::errors::prelude::*;
 mod agent;

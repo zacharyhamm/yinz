@@ -6,10 +6,14 @@ use std::os::fd::{AsFd, AsRawFd};
 
 /// Calls `statx`. Fields that the kernel does not report are zero.
 ///
-/// rustix drops request bits newer than itself, such as `STATX_MNT_ID_UNIQUE`, and reports
-/// `ENOSYS` for other errors when it finds `statx` unavailable. The C library emulates the call
-/// on `ENOSYS`. This does neither.
-#[expect(unsafe_code, reason = "no safe crate passes on newer request bits")]
+/// rustix means to drop request bits that it does not know, such as `STATX_MNT_ID_UNIQUE`. Version
+/// 1.1 lets them through, but only because its flag type counts every bit as known. It also
+/// reports `ENOSYS` for other errors when it finds `statx` unavailable. The C library emulates the
+/// call on `ENOSYS`. This does none of that.
+#[expect(
+    unsafe_code,
+    reason = "no safe crate promises to pass on newer request bits"
+)]
 pub fn statx(
     directory: impl AsFd,
     name: &CStr,

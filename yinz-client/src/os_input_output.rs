@@ -1023,32 +1023,6 @@ impl Write for StdoutWriter {
     }
 }
 
-/// Wait until one of `fds` is readable or the timeout expires, and say which are.
-///
-/// macOS ttys support `select` but not `poll`. Unlike `FdSet`, this takes any descriptor number:
-/// a client with many inherited descriptors can exceed FD_SETSIZE.
-#[expect(
-    unsafe_code,
-    reason = "nix's safe select cannot take a descriptor past FD_SETSIZE"
-)]
-fn select_readable<const N: usize>(
-    fds: [std::os::fd::BorrowedFd<'_>; N],
-    timeout: Option<&rustix::event::Timespec>,
-) -> rustix::io::Result<[bool; N]> {
-    use rustix::event::{fd_set_insert, fd_set_num_elements, select, FdSetElement, FdSetIter};
-    use std::os::fd::AsRawFd;
-    let fds = fds.map(|fd| fd.as_raw_fd());
-    let nfds = fds.iter().max().map_or(0, |highest| highest + 1);
-    let mut readable = vec![FdSetElement::default(); fd_set_num_elements(N, nfds)];
-    for fd in fds {
-        fd_set_insert(&mut readable, fd);
-    }
-    // SAFETY: the set holds only borrowed descriptors, which stay open during the call, and has
-    // room for every number below nfds.
-    unsafe { select(nfds, Some(&mut readable), None, None, timeout) }?;
-    Ok(fds.map(|fd| FdSetIter::new(&readable).any(|ready| ready == fd)))
-}
-
 /// A closed stop pipe wakes an idle tty reader. Give it priority when both
 /// descriptors are readable so the next attachment can consume the input.
 fn wait_for_stdin(
@@ -1056,7 +1030,7 @@ fn wait_for_stdin(
     stop: &impl std::os::fd::AsFd,
 ) -> io::Result<bool> {
     loop {
-        match select_readable([stdin.as_fd(), stop.as_fd()], None) {
+        match yinz_sys::select::readable([stdin.as_fd(), stop.as_fd()], None) {
             Err(rustix::io::Errno::INTR) => continue,
             Err(error) => return Err(error.into()),
             Ok([_, true]) => return Ok(false),
@@ -1121,7 +1095,7 @@ pub(crate) fn wait_until_readable(
     loop {
         let left = deadline.saturating_duration_since(time::Instant::now());
         let timeout = rustix::event::Timespec::try_from(left).map_err(io::Error::other)?;
-        match select_readable([fd.as_fd()], Some(&timeout)) {
+        match yinz_sys::select::readable([fd.as_fd()], Some(&timeout)) {
             Err(rustix::io::Errno::INTR) => continue,
             Err(error) => return Err(error.into()),
             Ok([ready]) => return Ok(ready),

@@ -38,12 +38,3 @@ pub fn isolated_test(
             .into()
     })
 }
-
-/// Runs `callback` when this process exits, before the callbacks registered earlier.
-#[cfg(test)]
-#[expect(unsafe_code, reason = "std and nix have no exit hook")]
-pub fn at_exit(callback: extern "C" fn()) {
-    // SAFETY: the callback is a function of this binary, which is never unloaded, and aborts
-    // instead of unwinding into C.
-    assert_eq!(unsafe { nix::libc::atexit(callback) }, 0);
-}

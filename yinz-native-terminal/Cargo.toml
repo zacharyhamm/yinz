@@ -14,7 +14,7 @@ libc = { workspace = true }
 close_fds = "0.3.2"
 yinz-sys = { workspace = true }
 signal-hook = { workspace = true }
-nix = { workspace = true, features = ["fs", "poll", "process", "resource", "signal", "socket", "user"] }
+nix = { workspace = true, features = ["fs", "poll", "process", "signal", "socket", "user"] }
 yinz-key-codec = { workspace = true }
 yinz-session = { workspace = true }
 yinz-types = { workspace = true }
@@ -85,6 +85,10 @@ yinz-terminal = { path = "../yinz-terminal", version = "0.1.9-alpha.0" }
 # Update participant and prepared remote attachment fixtures use warm helpers and bounded waits.
 yinz-client = { path = "../yinz-client", features = ["attachment-test-support"] }
 yinz-test-support = { path = "../yinz-test-support", features = ["synced-fixture"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Plays the app's end of its socket.
+rustix = { workspace = true, features = ["net"] }
 
 [features]
 # The restart fixture names its participant's prepared installation through the client.
