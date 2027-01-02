@@ -305,6 +305,12 @@ impl Session {
         self.display.waiting_keys()
     }
 
+    /// Whether the user sees the pane's text and no app.
+    #[cfg(test)]
+    pub(crate) fn shows_text(&self) -> bool {
+        self.display.shows_text()
+    }
+
     /// Let windows find the app.
     fn wait_for_windows(&mut self, listener: Listener) -> anyhow::Result<()> {
         self.watch(listener, |listener, display| {

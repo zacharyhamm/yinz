@@ -169,7 +169,7 @@ pub(super) fn run(part: &str) {
     app.wait(|seen| seen.configured);
     match part {
         "frames" => app.animate(&surface),
-        "minimum" => app.keep_minimum(&surface),
+        "minimum" | "minimum-still" => app.keep_minimum(&surface, part == "minimum-still"),
         "keys" | "keys-late" | "keys-busy" => {
             seat.get_pointer(&handle, ());
             app.record_keys(&surface, part == "keys-busy")
@@ -331,8 +331,10 @@ impl App {
         }
     }
 
-    /// Draw once for each size that the display asks for, and never smaller than `MINIMUM`.
-    fn keep_minimum(&mut self, surface: &WlSurface) -> ! {
+    /// Draw once for each size that the display asks for, and never smaller than `MINIMUM`. A
+    /// `still` app draws only if its own size changes, as toolkits do.
+    fn keep_minimum(&mut self, surface: &WlSurface, still: bool) -> ! {
+        let mut drawn = None;
         loop {
             self.wait(|seen| seen.configured);
             self.seen.configured = false;
@@ -341,10 +343,17 @@ impl App {
                 MINIMUM.0.max(width as usize),
                 MINIMUM.1.max(height as usize),
             );
-            self.draw(surface, size, Format::Argb8888, |_, _| PATCH);
+            let keeps = still && drawn.replace(size) == Some(size);
+            if !keeps {
+                self.draw(surface, size, Format::Argb8888, |_, _| PATCH);
+            }
             surface.commit();
             self.queue.roundtrip(&mut self.seen).unwrap();
-            println!("drew {}x{}", size.0, size.1);
+            if keeps {
+                println!("keeps its picture for {width}x{height}");
+            } else {
+                println!("drew {}x{}", size.0, size.1);
+            }
         }
     }
 

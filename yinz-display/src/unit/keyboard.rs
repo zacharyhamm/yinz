@@ -35,7 +35,12 @@ impl Typist {
     fn focused() -> Self {
         let mut typist = Self::new(open_part("keys"));
         typist.window.show(64, 48, true);
-        typist.app.wait_for_line("env: has the keyboard");
+        // The app hears of the modifiers right after the focus, and says that in a line of its own.
+        typist.app.wait_for("the app to have the keyboard", |_| {
+            heard(&[])
+                .ends_with(&["has the keyboard", "holds 0"].map(str::to_owned))
+                .then_some(())
+        });
         typist.app.wait_for_line("env: drew 64x48");
         typist.window.draws(&mut typist.app, (64, 48));
         log_lines().lock().clear();
@@ -48,6 +53,13 @@ impl Typist {
         let terminal = &self.terminal;
         self.app.wait_for("the keys to be read", |_| {
             (ioctl_fionread(terminal).unwrap() == 0).then_some(())
+        });
+    }
+
+    /// Wait until the user sees no app, as its picture has not fitted the pane for a while.
+    fn shows_text(&mut self) {
+        self.app.wait_for("the pane to show its text", |session| {
+            session.shows_text().then_some(())
         });
     }
 
@@ -305,6 +317,52 @@ fn the_user_can_end_an_app_that_no_longer_fits_its_pane() {
         session.status()
     });
     assert_eq!(status, CLOSED);
+}
+
+/// The app has no reason to draw again when its pane gets the size of its picture, and the window
+/// shows the picture that it has.
+#[test]
+fn an_app_gets_its_keys_when_its_pane_grows_to_the_size_of_its_picture() {
+    alone!();
+    let (width, height) = (MINIMUM.0 as u32, MINIMUM.1 as u32);
+    let kept = format!("env: keeps its picture for {width}x{height}");
+    let mut typist = Typist::new(open_part("minimum-still"));
+    // The pane is too small from the start.
+    typist.window.show(64, 48, true);
+    typist.window.draws(&mut typist.app, MINIMUM);
+    typist.window.show(width, height, true);
+    typist.app.wait_for_line(&kept);
+    typist.types("\x03");
+    typist.gets(&["Ctrl+c"]);
+
+    // It becomes too small after a window drew the app.
+    typist.window.show(400, 250, true);
+    typist.window.draws(&mut typist.app, (400, 250));
+    typist.window.show(64, 48, true);
+    typist.window.draws(&mut typist.app, MINIMUM);
+    typist.shows_text();
+    typist.window.show(width, height, true);
+    typist.app.wait_for_line(&kept);
+    typist.types("\x03");
+    typist.gets(&["Ctrl+c"]);
+}
+
+/// The app does not draw again either when its pane becomes too small for its picture.
+#[test]
+fn the_user_can_end_an_app_whose_pane_shrinks_below_the_size_of_its_picture() {
+    alone!();
+    let mut typist = Typist::new(open_part("minimum-still"));
+    typist.window.show(64, 48, true);
+    typist.window.draws(&mut typist.app, MINIMUM);
+    let (width, height) = MINIMUM;
+    typist.window.show(width as u32, height as u32, true);
+    let kept = format!("env: keeps its picture for {width}x{height}");
+    typist.app.wait_for_line(&kept);
+    assert!(!typist.app.session.shows_text());
+    typist.window.show(64, 48, true);
+    typist.shows_text();
+    typist.types("\x03");
+    assert_eq!(typist.app.wait_for_exit(), CLOSED);
 }
 
 #[test]

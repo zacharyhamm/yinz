@@ -72,8 +72,8 @@ pub(crate) struct Viewer {
     pub(crate) view: Option<View>,
     outbox: Outbox,
     sent: Sent,
-    /// The window has a picture, rather than nothing.
-    has_picture: bool,
+    /// The size of the picture that the window has. None if it has nothing.
+    pub(crate) picture: Option<(usize, usize)>,
     /// The window presented the last picture, so it can take another.
     pub(crate) ready: bool,
     /// Callbacks to answer when the window presents the last picture.
@@ -88,24 +88,24 @@ impl Viewer {
             view: Some(view),
             outbox: Outbox::default(),
             sent: Sent::default(),
-            has_picture: false,
+            picture: None,
             ready: true,
             frames: Vec::new(),
         }
     }
 
     /// Send the scene, unless the window has it. The callbacks wait for the window if it gets a
-    /// picture. Returns the size of that picture.
+    /// picture. Returns whether it got one.
     pub(crate) fn send(
         &mut self,
         scene: &Scene,
         frames: &mut Vec<WlCallback>,
-    ) -> anyhow::Result<Option<(usize, usize)>> {
+    ) -> anyhow::Result<bool> {
         if self.sent.is(scene) {
-            return Ok(None);
+            return Ok(false);
         }
         let picture = scene.picture();
-        if picture.is_some() || self.has_picture {
+        if picture.is_some() || self.picture.is_some() {
             self.outbox.send(&self.socket, picture.as_ref())?;
         }
         self.sent = Sent {
@@ -116,19 +116,19 @@ impl Viewer {
                 .collect(),
             geometry: scene.geometry,
         };
-        self.has_picture = picture.is_some();
-        if self.has_picture {
+        self.picture = picture.map(|picture| (picture.width(), picture.height()));
+        if self.picture.is_some() {
             self.ready = false;
             self.frames.append(frames);
         }
-        Ok(picture.map(|picture| (picture.width(), picture.height())))
+        Ok(self.picture.is_some())
     }
 
     /// Take the picture back, as another window gets the app. The window still answers a
     /// picture that it has not presented.
     pub(crate) fn withdraw(&mut self) -> anyhow::Result<()> {
         self.sent = Sent::default();
-        if std::mem::take(&mut self.has_picture) {
+        if self.picture.take().is_some() {
             self.outbox.send(&self.socket, None)?;
         }
         Ok(())
