@@ -272,3 +272,99 @@ fn a_macro_that_cannot_be_saved_stays_in_its_form() {
     assert!(text.contains("rename-pane \"marked\""), "{text}");
     yinz.quit();
 }
+
+#[test]
+fn the_palette_says_that_a_later_file_still_defines_a_macro() {
+    let config_dir = yinz_integration_tests::test_env::init()
+        .join("config")
+        .join("palette-macros-later-file");
+    let overlays = config_dir.join("config.d");
+    std::fs::create_dir_all(&overlays).unwrap();
+    let later = r#"macros { "Mark pane" { rename-pane "later"; }; }"#;
+    std::fs::write(overlays.join("zz.kdl"), later).unwrap();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(&format!(
+            "load_plugins clear-defaults=true {{}}\npane_frame_style \"full\"\n{later}"
+        ))
+        .with_config_dir(config_dir.clone())
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start();
+    let root = yinz.expect_pty_spawn();
+    root.output(PROMPT);
+    yinz.wait_until("shell ready", |grid| grid.contains("$"));
+
+    let edit = || {
+        palette_query(&yinz, "Edit macro…");
+        yinz.wait_until("macro list", |grid| {
+            grid.contains("Edit macro") && grid.contains("Mark pane") && grid.contains("Esc Back")
+        });
+        yinz.send_stdin(&keys::ENTER);
+        yinz.wait_until("editor opened", |grid| {
+            grid.contains("Commands:") && grid.contains("Delete macro…")
+        });
+    };
+    // The notice wraps, so its parts are on two rows.
+    let overridden = |change: &str| {
+        yinz.wait_until("the change is not called completed", |grid| {
+            palette_closed(grid)
+                && grid.contains(&format!("{change} macro Mark pane: another configuration"))
+                && grid.contains("file still defines \"Mark pane\"")
+        });
+    };
+    let managed = || std::fs::read_to_string(overlays.join("yinz-managed.kdl")).unwrap();
+
+    edit();
+    yinz.send_stdin(b"\r\r");
+    yinz.send_stdin(&keys::ctrl('u'));
+    yinz.send_stdin(b"rename-pane \"edited\"\r\r");
+    overridden("Save");
+    assert!(managed().contains("edited"), "{}", managed());
+
+    edit();
+    yinz.send_stdin(b"\r\r\r\x1b[B\r");
+    yinz.wait_until("deleting asks first", |grid| {
+        grid.contains("Delete macro Mark pane?") && grid.contains("Cancel")
+    });
+    yinz.send_stdin(b"\x1b[B\r");
+    overridden("Delete");
+    assert!(managed().contains("remove"), "{}", managed());
+
+    let run = CliAction::RunMacro {
+        name: "Mark pane".into(),
+        args: vec![],
+    };
+    assert_eq!(yinz.run_cli_action(run), 0);
+    yinz.wait_until("the later file decides", |grid| {
+        grid.contains("later") && !grid.contains("edited")
+    });
+    yinz.quit();
+}
+
+/// The plugin registers its actions some time after the step that loads it.
+#[test]
+fn a_macro_loads_a_plugin_and_opens_its_page() {
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(
+            r#"
+            load_plugins clear-defaults=true {}
+            macros {
+                "Layouts" {
+                    LaunchPlugin "yinz:layout-palette" { floating true; }
+                    plugin-action provider="layouts" action="layouts"
+                }
+            }
+            "#,
+        )
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start_with_plugin_server("printf 'READY$ '; exec cat");
+    yinz.wait_until("shell ready", |grid| grid.contains("READY$"));
+    let run = CliAction::RunMacro {
+        name: "Layouts".into(),
+        args: vec![],
+    };
+    assert_eq!(yinz.run_cli_action(run), 0);
+    yinz.wait_until("the page of the plugin", |grid| {
+        grid.contains("Layouts") && grid.contains("compact") && !grid.contains("Loading…")
+    });
+    yinz.quit();
+}

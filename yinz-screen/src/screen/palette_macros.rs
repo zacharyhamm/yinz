@@ -512,9 +512,9 @@ impl Screen {
         provider: String,
         action: String,
     ) -> Result<(), String> {
-        let target = self.palette.plugin_action(client, provider, action)?;
         self.open_palette_root(client)?;
-        self.palette.launch(&self.core, client, target);
+        self.palette
+            .launch_plugin_action(&self.core, client, provider, action);
         Ok(())
     }
 

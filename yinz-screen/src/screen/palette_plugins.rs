@@ -147,7 +147,7 @@ struct Pending {
 
 /// The action of a provider that the palette opens at.
 #[derive(Clone)]
-pub(super) struct LaunchTarget {
+struct LaunchTarget {
     provider: String,
     action: String,
     title: String,
@@ -607,17 +607,6 @@ impl CommandPaletteState {
 }
 
 impl Registry {
-    fn find(&self, client: ClientId, id: &str) -> Option<&ProviderKey> {
-        self.providers
-            .iter()
-            .find(|(key, provider)| {
-                provider.id == id
-                    && key.0.client_id.is_none_or(|owner| owner == client)
-                    && !provider.unavailable.load(Ordering::Acquire)
-            })
-            .map(|(key, _)| key)
-    }
-
     pub(super) fn disconnect(
         &mut self,
         senders: &yinz_bus::thread_bus::ThreadSenders,
@@ -651,32 +640,24 @@ impl CommandPaletteController {
         self.launch(host, client, LaunchTarget::sessions());
     }
 
-    /// An action by the ID that its provider gave it, or why nobody can run it.
-    pub(super) fn plugin_action(
-        &self,
+    /// Show a loading page, and run an action by the ID that its provider gave it.
+    pub(super) fn launch_plugin_action(
+        &mut self,
+        host: &impl ProviderHost,
         client: ClientId,
         provider: String,
         action: String,
-    ) -> Result<LaunchTarget, String> {
+    ) {
         let title = format!("{provider} · {action}");
         let target = LaunchTarget {
             provider,
             action,
             title,
         };
-        match self.palette_providers.find(client, &target.provider) {
-            Some(_) => Ok(target),
-            None => Err(target.not_started()),
-        }
+        self.launch(host, client, target);
     }
 
-    /// Show a loading page, and run the action once its provider answers.
-    pub(super) fn launch(
-        &mut self,
-        host: &impl ProviderHost,
-        client: ClientId,
-        target: LaunchTarget,
-    ) {
+    fn launch(&mut self, host: &impl ProviderHost, client: ClientId, target: LaunchTarget) {
         let Some(state) = self.command_palettes.get_mut(&client) else {
             return;
         };
@@ -706,8 +687,14 @@ impl CommandPaletteController {
         state.cancel_requests(host.senders(), client);
         let provider = self
             .palette_providers
-            .find(client, &target.provider)
-            .cloned();
+            .providers
+            .iter()
+            .find(|(key, provider)| {
+                provider.id == target.provider
+                    && key.0.client_id.is_none_or(|owner| owner == client)
+                    && !provider.unavailable.load(Ordering::Acquire)
+            })
+            .map(|(key, _)| key.clone());
         state.plugins.launch = Some(Launch {
             target,
             provider: provider.clone(),

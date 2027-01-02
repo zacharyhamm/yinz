@@ -2957,6 +2957,9 @@ fn reconfigure_target(
         // loop, but let client routers use the live session throughout the file lock wait,
         // managed validation, persistence and checked reread.
         let (definitions, only) = Config::runner_fragment(&config).map_err(|e| anyhow!("{e}"))?;
+        let edited_macros = yinz_config::macros::EditedMacros::read(&config)
+            .map_err(|e| anyhow!("{e}"))
+            .context("reading the macros to save")?;
         let written = writer(&fragment)?.map(|_| disk.observe());
         // Parsing actions can read layouts. Keep this check outside the session lock too.
         let scope = match &written {
@@ -2966,6 +2969,14 @@ fn reconfigure_target(
             },
             _ => SaveScope::Settings,
         };
+        if let Ok((_, Some(view))) = &written {
+            // A file that is read after the managed one can still define these macros. The
+            // session must not hold an edit that the next reload would undo.
+            let clients = save.staged.runtime_config.values_mut();
+            for live in clients.chain([&mut save.candidate, &mut save.source]) {
+                edited_macros.take_from(&view.resolved.macros, &mut live.macros);
+            }
+        }
         with_session_mut(session_data, |session| {
             update_new_saved_config(session, save, definitions, scope, written)
         })?

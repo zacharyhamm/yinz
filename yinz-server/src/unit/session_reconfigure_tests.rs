@@ -2341,6 +2341,70 @@ overlay_tab_plugins {{ tool; }}"#
         }
     }
 
+    /// The screen compares its macros with the edit to tell the user whether it took effect.
+    #[test]
+    fn a_macro_save_keeps_what_a_later_file_defines() {
+        const LATER: &str = r#"macros { "Leave" { detach; }; }"#;
+        let close = Config::from_kdl(r#"macros { "Leave" { close-tab; }; }"#, None)
+            .unwrap()
+            .macros;
+        let edit = |replaces: Option<&str>, stored: Option<&str>| {
+            let stored = stored.map(|name| (name, &close["Leave"]));
+            yinz_config::macros::edit_fragment(replaces, stored).unwrap()
+        };
+        let edited = edit(Some("Leave"), Some("Leave"));
+        let renamed = edit(Some("Leave"), Some("Renamed"));
+        let deleted = edit(Some("Leave"), None);
+        for (later, fragment, expected) in [
+            (true, &edited, vec![("Leave", "detach")]),
+            (
+                true,
+                &renamed,
+                vec![("Leave", "detach"), ("Renamed", "close-tab")],
+            ),
+            (true, &deleted, vec![("Leave", "detach")]),
+            (false, &edited, vec![("Leave", "close-tab")]),
+            (false, &renamed, vec![("Renamed", "close-tab")]),
+            (false, &deleted, vec![]),
+        ] {
+            for all in [false, true] {
+                let f = Fixture::new(&[CLIENT, ClientId::new(2)]);
+                let clients = f.state.read().unwrap().interactive_client_ids();
+                if later {
+                    let overlay = f.dir.path().join("config.d");
+                    std::fs::create_dir_all(&overlay).unwrap();
+                    std::fs::write(overlay.join("zz.kdl"), LATER).unwrap();
+                }
+                f.seed(if later { "" } else { LATER });
+                f.drain();
+                f.apply(clients[0], fragment, true, all).unwrap();
+
+                let case = format!("later={later} all={all} {fragment}");
+                let check = |macros: &yinz_config::macros::Macros| {
+                    let macros: Vec<_> = macros
+                        .iter()
+                        .map(|(name, it)| (name.as_str(), it.steps[0].name.as_str()))
+                        .collect();
+                    assert_eq!(macros, expected, "{case}");
+                };
+                check(&f.reload().macros);
+                for client in &clients {
+                    check(&f.client_config(*client).macros);
+                }
+                f.with(|session| {
+                    let state = &session.session_configuration;
+                    check(&state.saved_config.macros);
+                    check(&state.application_theme_source().macros);
+                });
+                for (instruction, _) in f.screen.try_iter() {
+                    if let ScreenInstruction::Reconfigure { config, .. } = instruction {
+                        check(&config.macros);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn plugin_runners_mixed_save_shadowed_predictive_echo() {
         let f = Fixture::new(&[CLIENT, ClientId::new(2)]);

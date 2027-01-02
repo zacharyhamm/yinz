@@ -19,7 +19,7 @@ use crate::editor;
 use ::kdl::{KdlDocument, KdlNode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use yinz_types::configuration::{Node, Patch};
 use yinz_types::input::actions::Action;
 use yinz_types::input::options::Options;
@@ -660,6 +660,63 @@ pub fn edit_fragment(
     let stored = definition.map(|(name, it)| patch(name, Some(it.to_node(name))));
     let patches: Vec<_> = removed.into_iter().chain(stored).collect();
     editor::patches_to_kdl(&patches).map(|node| node.to_string())
+}
+
+/// The macros that a configuration fragment defines, changes or removes.
+#[derive(Debug, Default)]
+pub struct EditedMacros {
+    /// Whether an edit replaces the whole section.
+    all: bool,
+    names: BTreeSet<String>,
+}
+
+impl EditedMacros {
+    pub fn read(fragment: &str) -> Result<Self, String> {
+        let document: KdlDocument = fragment
+            .parse()
+            .map_err(|error: ::kdl::KdlError| error.to_string())?;
+        let mut edited = Self::default();
+        let blocks = document
+            .nodes()
+            .iter()
+            .filter(|node| node.name().value() == SECTION);
+        for node in blocks.flat_map(|block| block.children().into_iter().flat_map(|c| c.nodes())) {
+            edited.add(node.name().value());
+        }
+        let patches = document
+            .get(editor::EDITS_BLOCK)
+            .map(editor::patches_from_kdl)
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        for patch in patches.into_iter().flatten() {
+            match patch.path.as_slice() {
+                [section] if section == SECTION => edited.all = true,
+                [section, name, ..] if section == SECTION => edited.add(name),
+                _ => {},
+            }
+        }
+        Ok(edited)
+    }
+
+    fn add(&mut self, name: &str) {
+        let name = checked_name(name).unwrap_or_else(|_| name.to_owned());
+        self.names.insert(name);
+    }
+
+    /// Give the edited macros in `live` the value that they have in `saved`, or remove them if
+    /// they are not there.
+    pub fn take_from(&self, saved: &Macros, live: &mut Macros) {
+        if self.all {
+            live.clone_from(saved);
+            return;
+        }
+        for name in &self.names {
+            match saved.get(name) {
+                Some(it) => live.insert(name.clone(), it.clone()),
+                None => live.remove(name),
+            };
+        }
+    }
 }
 
 #[cfg(test)]

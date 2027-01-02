@@ -348,6 +348,38 @@ fn an_edit_fragment_creates_renames_and_removes_macros_of_any_file() {
 }
 
 #[test]
+fn edited_macros_take_their_saved_value_and_others_keep_theirs() {
+    let live = config(
+        r#"macros { "Set" { detach; }; "Gone" { detach; }; "Block" { detach; }; "Own" { detach; }; }"#,
+    )
+    .macros;
+    let saved = config(
+        r#"macros { "Set" { new-tab; }; "Block" { new-tab; }; "Own" { new-tab; }; "New" { new-tab; }; }"#,
+    )
+    .macros;
+    let after = |fragment: &str| {
+        let mut macros = live.clone();
+        EditedMacros::read(fragment)
+            .unwrap()
+            .take_from(&saved, &mut macros);
+        macros
+            .into_iter()
+            .map(|(name, it)| format!("{name} {}", it.steps[0].name))
+            .collect::<Vec<_>>()
+    };
+    let edit = edit_fragment(Some("Gone"), Some(("Set", &live["Set"]))).unwrap();
+    assert_eq!(
+        after(&format!("macros {{ \" Block \" {{ detach; }}; }}\n{edit}")),
+        ["Block new-tab", "Own detach", "Set new-tab"]
+    );
+    assert_eq!(
+        after("configuration_edits { remove \"macros\"; }"),
+        ["Block new-tab", "New new-tab", "Own new-tab", "Set new-tab"]
+    );
+    assert_eq!(after("mouse_mode true").len(), live.len());
+}
+
+#[test]
 fn saved_fragments_merge_by_macro_name() {
     let directory = tempfile::tempdir().unwrap();
     let save = |fragment: &str| {

@@ -459,18 +459,44 @@ fn a_macro_names_the_plugin_action_that_is_missing() {
     assert!(text.contains("other has no action import now."), "{text}");
 }
 
+/// A step before this one can have started the plugin.
 #[test]
-fn a_macro_fails_if_no_plugin_has_the_action() {
-    let (mut screen, receiver) =
-        macro_screen(r#""Import" { plugin-action provider="othr" action="import"; }"#);
-    let mut answer = run_and_wait(&mut screen, "Import");
-    let import = queued(&receiver).unwrap();
-    screen.continue_macro(import);
-    assert!(!screen.palette.has_open_palettes());
-    let error = answer.try_recv().unwrap().error_message.unwrap();
-    assert_eq!(
-        error,
-        "Macro \"Import\" stopped at step 1: No plugin provides othr actions. Has it started?"
+fn a_macro_waits_for_a_plugin_that_has_not_registered_its_actions() {
+    let config = Config::from_kdl(
+        r#"macros { "Import" { plugin-action provider="other" action="import"; }; }"#,
+        None,
+    )
+    .unwrap();
+    let open = || {
+        let mut view = SourceView::closed(screen());
+        view.screen.core.macros = config.macros.clone();
+        let receiver = palette_actions_receiver(&mut view.screen);
+        let mut answer = run_and_wait(&mut view.screen, "Import");
+        let import = queued(&receiver).unwrap();
+        view.screen.continue_macro(import);
+        // The command learns only that the page opened.
+        assert_eq!(answer.try_recv().unwrap().error_message, None);
+        let text = view.paint();
+        assert!(
+            text.contains("other · import") && text.contains("Loading…"),
+            "{text}"
+        );
+        view
+    };
+
+    let mut view = open();
+    view.register("other", "1");
+    view.discovered();
+    let number = view.reply(&["export", "import"]);
+    assert_eq!(view.executed().0, format!("import#{number}"));
+
+    let mut view = open();
+    let timeout = view.launch_timeout();
+    assert!(view.screen.plugin_palette_instruction(timeout));
+    let text = view.paint();
+    assert!(
+        text.contains("No plugin provides other actions. Has it started?"),
+        "{text}"
     );
 }
 
