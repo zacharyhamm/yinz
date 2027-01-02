@@ -418,6 +418,7 @@ impl Grid {
         cols: usize,
         rows: usize,
     ) -> KittyApcEffect {
+        self.cursor_before_shrink = None;
         let cursor_before = (self.cursor.x, self.cursor.y);
         let mut down_steps = rows.saturating_sub(1);
         let target_x = self.cursor.x + cols;
@@ -458,6 +459,29 @@ impl Grid {
             self.pending_messages_to_pty.push(reply_bytes);
         }
         Some(result.map(|(_, effect)| effect))
+    }
+    /// A graphics command ended without its terminator: whatever sent it was interrupted. Nothing
+    /// continues a chunked upload that it was part of, so the next command starts a new one.
+    pub fn abandon_kitty_apc(&mut self) {
+        self.kitty.parser.abort_pending();
+    }
+    /// Refuse a command longer than the interceptor captures, given its control data.
+    pub fn reject_oversized_kitty_apc(&mut self, control: &[u8]) {
+        if !self.kitty.host_support.protocol_is_enabled() {
+            return;
+        }
+        let error = self.kitty.parser.reject_oversized(control);
+        log::warn!(
+            "discarded an oversized kitty graphics command: image={:?} number={:?}",
+            error.image_id,
+            error.image_number
+        );
+        // A client that names no image does not wait for an answer.
+        if (error.image_id.is_some() || error.image_number.is_some())
+            && let Some(reply) = format_kitty_error(&error)
+        {
+            self.pending_messages_to_pty.push(reply);
+        }
     }
     pub(super) fn execute_kitty_command(
         &mut self,

@@ -295,6 +295,40 @@ pub(crate) fn context_menu(data: &Path) {
         s.wait("Open URL");
         s.keys(&["Down", "Down", "Enter"]);
         told("ClientOpenUrl", "https://example.test/a");
+    });
+    case(data, &[RunCommands], |s| {
+        s.fixture(
+            json!({}),
+            json!({"vi":"printf 'EDITOR<%s>\\r\\n' \"$*\"\nIFS= read -r line\n"}),
+        );
+        s.start(json!({
+            "columns":120,"rows":36,
+            "hooks":{"context_menu":"yinz:context-menu"},
+            "backgroundPlugins":["yinz:link"]}));
+        s.enter("cd /usr; clear; printf '%s\\n' bin/env:12");
+        s.wait("bin/env:12");
+        let pane = s.focus();
+        let (y, x) = (
+            number(&pane["pane_content_y"]),
+            number(&pane["pane_content_x"]) + 3,
+        );
+        // This is a link only once the plugin has listed the new folder, and an open menu stays as
+        // it is. Close one that came too early and ask again.
+        s.until("the path's row", || {
+            let screen = s.screen();
+            if screen.contains("Open bin/env:12") {
+                return true;
+            }
+            if screen.contains("Close pane") {
+                s.key("Esc");
+                s.gone("Close pane");
+            }
+            s.mouse("Press", y, x, true, false);
+            false
+        });
+        s.keys(&["Down", "Enter"]);
+        s.wait("EDITOR<");
+        s.view(&["/usr/bin/env>"], &[]);
     })
 }
 

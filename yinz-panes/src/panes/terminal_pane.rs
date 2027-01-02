@@ -456,9 +456,8 @@ impl TerminalPaneOps for TerminalPane {
         let state = self.grid.migration_state().map_err(|e| format!("{e:#}"))?;
         let state =
             serde_json::to_string(&state).map_err(|e| format!("encode terminal state: {e}"))?;
-        // A fullscreen application may not have redrawn after a shrink, leaving
-        // its cursor outside the new dimensions. Reject unrestorable state while
-        // the source still exists so transfer can use the legacy fallback.
+        // Reject unrestorable state while the source still exists so transfer can
+        // use the legacy fallback.
         Grid::validate_terminal_state(&state)
             .map_err(|e| format!("validate captured terminal state: {e:#}"))?;
         Ok(state)
@@ -2574,6 +2573,14 @@ impl TerminalPane {
                         return;
                     }
                 },
+                Piece::Abandoned(fwd) => {
+                    self.grid.abandon_kitty_apc();
+                    forwarded.to_mut().extend_from_slice(fwd.as_slice());
+                },
+                Piece::Oversized(control) => {
+                    self.parser_boundary.finish_kitty_command();
+                    self.grid.reject_oversized_kitty_apc(&control);
+                },
             }
         }
         if !forwarded.is_empty() {
@@ -2646,6 +2653,14 @@ impl TerminalPane {
                 InterceptorResult::Swallow | InterceptorResult::CaptureStarted => {},
                 InterceptorResult::Captured(command) => {
                     self.grid.handle_kitty_apc(&command);
+                },
+                InterceptorResult::Abandoned(forward) => {
+                    self.grid.abandon_kitty_apc();
+                    self.vte_parser.advance(&mut self.grid, forward.as_slice());
+                    self.parser_boundary.advance(forward.as_slice())
+                },
+                InterceptorResult::Oversized(control) => {
+                    self.grid.reject_oversized_kitty_apc(&control);
                 },
             }
         }

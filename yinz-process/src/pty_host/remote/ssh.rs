@@ -959,7 +959,6 @@ fn handshake_and_resume(
 }
 
 fn check_holder_over(socket: UnixStream, host: &str, pane_token: &str) -> Result<HolderCheck> {
-    // Longer than the broker waits for the session, which is the slowest part of the answer.
     socket
         .set_read_timeout(Some(Duration::from_secs(30)))
         .context("failed to bound a question to a broker")?;
@@ -970,6 +969,9 @@ fn check_holder_over(socket: UnixStream, host: &str, pane_token: &str) -> Result
     if !say_hello(&mut write_half, &mut read_half, host)?.checks_holders {
         return Ok(HolderCheck::CannotAsk);
     }
+    read_half
+        .set_read_timeout(Some(super::broker::HOLDER_CHECK_TIMEOUT))
+        .context("failed to bound the answer about who holds a pane")?;
     protocol::write_control(
         &mut write_half,
         &ServerToBrokerMsg::CheckHolder {

@@ -377,3 +377,108 @@ fn launch_transaction_checks_the_managed_provider_in_the_final_environment_witho
     std::fs::remove_file(&provider).unwrap();
     assert!(!can_exec(&command, Some(std::ffi::OsStr::new("/usr/bin"))));
 }
+
+#[test]
+fn only_agent_launches_drop_an_inherited_git_repository() {
+    use std::collections::BTreeMap;
+    use yinz_types::agent::{AgentInfo, AgentSource, AgentState, AGENT_PANE_ENV};
+    use yinz_types::data::{OriginatingPlugin, AGENT_PANE_CONTEXT};
+    const CHILD: &str = "YINZ_TEST_INHERITED_GIT_REPOSITORY";
+    const TEST: &str = "command::tests::only_agent_launches_drop_an_inherited_git_repository";
+
+    if std::env::var_os(CHILD).is_none() {
+        // The variables must be inherited, and setting them here would reach every other test.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", TEST, "--nocapture"]).env(CHILD, "1");
+        for key in yinz_runtime::envs::GIT_REPOSITORY_ENV_KEYS {
+            child.env(key, "inherited");
+        }
+        let output = child.env("GIT_SSH_COMMAND", "kept").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+
+    let script = yinz_runtime::envs::GIT_REPOSITORY_ENV_KEYS
+        .iter()
+        .chain(&["GIT_SSH_COMMAND"])
+        .map(|key| format!("printf '%s ' \"${{{key}-unset}}\""))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let shell = || RunCommand {
+        command: "/bin/sh".into(),
+        args: vec!["-c".into(), script.clone()],
+        ..Default::default()
+    };
+    let wrapped = |assignments: &[&str]| {
+        let mut command = shell();
+        command.args.insert(0, "/bin/sh".into());
+        command
+            .args
+            .splice(0..0, assignments.iter().map(|word| (*word).to_owned()));
+        command.command = "env".into();
+        command
+    };
+    let from_plugin = |context: &[&str]| RunCommand {
+        originating_plugin: Some(OriginatingPlugin::new(
+            yinz_types::internal_ids::PluginId::new(1),
+            yinz_types::data::ClientId::new(1),
+            context
+                .iter()
+                .map(|key| ((*key).to_owned(), "claude".to_owned()))
+                .collect::<BTreeMap<_, _>>(),
+        )),
+        ..shell()
+    };
+    let marker = format!("{AGENT_PANE_ENV}=1");
+    let inherited = "inherited ".repeat(6) + "kept ";
+    let dropped = "unset ".repeat(6) + "kept ";
+    for (name, command, expected) in [
+        ("command pane", shell(), &inherited),
+        ("user's own wrapper", wrapped(&["A=1"]), &inherited),
+        ("plugin command", from_plugin(&["other"]), &inherited),
+        ("marked launch", wrapped(&["A=1", &marker]), &dropped),
+        (
+            "chosen repository",
+            wrapped(&[&marker, "GIT_DIR=chosen"]),
+            &dropped.replacen("unset", "chosen", 1),
+        ),
+        (
+            "plugin launch",
+            from_plugin(&[AGENT_PANE_CONTEXT]),
+            &dropped,
+        ),
+        (
+            "restored agent",
+            RunCommand {
+                resume_agent: Some(
+                    AgentInfo {
+                        kind: "claude".into(),
+                        state: AgentState::Busy,
+                        source: AgentSource::Spawned,
+                        detail: None,
+                        waiting_on: None,
+                        wait_reason: None,
+                        wait_needs_a_person: false,
+                        cwd: None,
+                        session_id: None,
+                        run_id: None,
+                    }
+                    .into(),
+                ),
+                ..shell()
+            },
+            &dropped,
+        ),
+    ] {
+        let output = prepare_command(&command).unwrap().output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            *expected,
+            "{name}: {output:?}"
+        );
+    }
+}

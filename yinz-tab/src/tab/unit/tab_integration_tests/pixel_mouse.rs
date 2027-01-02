@@ -136,15 +136,34 @@ fn a_mouse_click_through_to_an_unfocused_pane_is_in_its_own_pixels() {
     assert_eq!(reported(&writes, TILED), ["\x1b[<0;2;11M"]);
 }
 
+/// The program is told that the button went up where it last saw the pointer, so that the release
+/// moves nothing.
 #[test]
-fn an_interrupted_pixel_mouse_press_is_released_in_the_middle_of_its_cell() {
+fn an_interrupted_pixel_mouse_press_is_released_at_its_last_pixel() {
     let (mut tab, writes) = shells();
-    let press = MouseEvent::new_left_press_event(cell_of(&tab, FLOATING, (5, 2)));
-    send(&mut tab, press, offset((7, 13)));
-    written(&writes);
-    tab.release_terminal_mouse(CLIENT, crate::tab::MouseButton::Left)
-        .unwrap();
-    assert_eq!(reported(&writes, FLOATING), ["\x1b[<0;23;21m"]);
+    let at = cell_of(&tab, FLOATING, (5, 2));
+    let drag = MouseEvent::new_left_motion_event(at);
+    let next = MouseEvent::new_left_motion_event(cell_of(&tab, FLOATING, (6, 2)));
+    for (pressed, moved, expected) in [
+        (offset((7, 13)), None, "\x1b[<0;24;23m"),
+        // Nothing is known but the cell.
+        (None, None, "\x1b[<0;23;21m"),
+        (offset((7, 13)), Some((drag, false)), "\x1b[<0;22;18m"),
+        (offset((7, 13)), Some((next, true)), "\x1b[<0;26;18m"),
+    ] {
+        send(&mut tab, MouseEvent::new_left_press_event(at), pressed);
+        match moved {
+            Some((event, true)) => send(&mut tab, event, offset((2, 2))),
+            Some((event, false)) => tab
+                .pixel_motion(&event, CLIENT, None, None, offset((2, 2)))
+                .unwrap(),
+            None => {},
+        }
+        written(&writes);
+        tab.release_terminal_mouse(CLIENT, crate::tab::MouseButton::Left)
+            .unwrap();
+        assert_eq!(reported(&writes, FLOATING), [expected]);
+    }
 }
 
 #[test]

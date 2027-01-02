@@ -1,4 +1,4 @@
-use crate::emulation::{screen_buffer::ScreenBuffer, terminal::TerminalState};
+use crate::emulation::{damage::Damage, screen_buffer::ScreenBuffer, terminal::TerminalState};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use yinz_types::structured_render::{PaneAssociation, PaneRect, PANE_FOCUSED, PANE_WANTS_MOUSE};
@@ -111,12 +111,18 @@ pub(crate) type HiddenCells = (Range<usize>, Range<usize>);
 /// Local selection ownership across asynchronous server resize repaints.
 /// The wire format has no stable line identity or soft-wrap metadata. Copy keeps
 /// its original bytes; highlights move only on a unique, unit-aligned match.
+/// Until a drag ends, Copy follows the output. Afterwards it has the text that was
+/// highlighted then, and the highlight goes once the cells under it show anything else.
 #[derive(Default)]
 pub(crate) struct LocalSelection {
     dragging: bool,
     drag_source: Option<SelectionPane>,
     range: Option<Selection>,
     captured: Option<CapturedSelection>,
+    /// The text when the drag ended, or that a grid which is gone left behind.
+    released: Option<String>,
+    /// Copy has the text only while it is highlighted, see [`Self::tie_copy_to_highlight`].
+    only_highlighted: bool,
     pending: Option<(usize, usize)>,
     finalized: Option<FinalizedSelection>,
     /// Copy leaves these out, because nobody can see what is there.
@@ -211,6 +217,8 @@ struct CapturedSelection {
     /// The scene's panes without its popups, which come and go (toasts, menus) without
     /// moving any pane. `pane_index` indexes this list.
     panes: Vec<yinz_types::structured_render::PaneRect>,
+    /// `panes` with the flags of the last frame that kept the location, if that has changed them.
+    reflagged: Option<Vec<PaneRect>>,
     pane_index: Option<usize>,
     mappable: bool,
     location: Option<VerifiedLocation>,
@@ -343,17 +351,7 @@ impl LocalSelection {
     /// frame can bring a highlight back.
     pub(crate) fn retain_text(&mut self, text: String) {
         *self = Self {
-            captured: Some(CapturedSelection {
-                text,
-                pattern: Vec::new(),
-                before: 0,
-                selected: 0,
-                reverse: false,
-                panes: Vec::new(),
-                pane_index: None,
-                mappable: false,
-                location: None,
-            }),
+            released: Some(text),
             hidden: std::mem::take(&mut self.hidden),
             ..Self::default()
         };
@@ -370,9 +368,34 @@ impl LocalSelection {
         self.dragging
     }
 
-    pub(crate) fn cancel_drag(&mut self) {
-        self.dragging = false;
+    /// End a drag whose release does not count. Its text stays for Copy.
+    pub(crate) fn cancel_drag(&mut self, state: &TerminalState) {
+        self.end_drag(state);
         self.drag_source = None;
+    }
+
+    /// Keep the text of the drag for Copy, if one goes on. Returns whether it did.
+    fn end_drag(&mut self, state: &TerminalState) -> bool {
+        let dragging = std::mem::take(&mut self.dragging);
+        if dragging && self.range.is_some_and(|range| !range.is_empty()) {
+            self.released = self.text(state.screen());
+        }
+        dragging
+    }
+
+    /// Drop the highlight once the changed rows show something else there than Copy has.
+    pub(crate) fn check_highlight(&mut self, buffer: &ScreenBuffer, damage: &Damage) {
+        // A selection that went through a resize checks its own place.
+        let (None, Some(text), Some(range)) = (&self.captured, &self.released, self.range) else {
+            return;
+        };
+        let affected = match damage {
+            Damage::Everything => true,
+            Damage::Rows(rows) => rows.iter().any(|row| range.rows().contains(row)),
+        };
+        if affected && range.text_outside(buffer, &self.hidden) != *text {
+            self.range = None;
+        }
     }
 
     pub(crate) fn extend(&mut self, row: usize, col: usize) {
@@ -383,7 +406,7 @@ impl LocalSelection {
     }
 
     pub(crate) fn finalize_selection(&mut self, state: &TerminalState) {
-        if !std::mem::take(&mut self.dragging) {
+        if !self.end_drag(state) {
             return;
         }
         self.finalized = None;
@@ -501,20 +524,44 @@ impl LocalSelection {
         saved.valid().then_some(saved)
     }
 
+    /// The session got a press, which may select text there. From now on Copy has this selection
+    /// only while it is highlighted, so that it never copies text that nothing on screen shows.
+    /// The text itself stays, because a resize can bring the highlight back.
+    pub(crate) fn tie_copy_to_highlight(&mut self) {
+        self.only_highlighted = true;
+    }
+
+    /// The text that Copy has once the grid of this selection is gone, and the highlight with it.
+    pub(crate) fn text_without_highlight(&self, buffer: &ScreenBuffer) -> Option<String> {
+        // A press that never moved selected nothing, which Copy must not write.
+        if self.only_highlighted || self.range.is_some_and(|range| range.is_empty()) {
+            return None;
+        }
+        self.text(buffer)
+    }
+
     pub(crate) fn text(&self, buffer: &ScreenBuffer) -> Option<String> {
+        if self.only_highlighted && self.range.is_none_or(|range| range.is_empty()) {
+            return None;
+        }
         self.captured
             .as_ref()
             .map(|capture| capture.text.clone())
+            .or_else(|| self.released.clone())
             .or_else(|| {
                 self.range
                     .map(|range| range.text_outside(buffer, &self.hidden))
             })
     }
 
-    /// What the current frame hides. Text that was captured before stays.
+    /// What the current frame hides. Text that was kept for Copy before stays, without a
+    /// highlight if this hides or uncovers some of it.
     #[cfg(any(test, target_os = "linux"))]
-    pub(crate) fn hide(&mut self, hidden: Vec<HiddenCells>) {
-        self.hidden = hidden;
+    pub(crate) fn hide(&mut self, buffer: &ScreenBuffer, hidden: Vec<HiddenCells>) {
+        if self.hidden != hidden {
+            self.hidden = hidden;
+            self.check_highlight(buffer, &Damage::Everything);
+        }
     }
 
     pub(crate) fn resizing(
@@ -601,13 +648,27 @@ impl LocalSelection {
                 if self.pending == Some(size) {
                     self.pending = None;
                 }
-            } else if self.range.is_some()
-                && !capture.valid_location(state, &applied.damage, |pane| *pane)
-            {
-                self.range = None;
-                capture.location = None;
+            } else if self.range.is_some() {
+                if capture.valid_location(state, &applied.damage, source_geometry) {
+                    // The next resize tells the panes apart by their flags, which can be these
+                    // or the original ones again.
+                    let reflagged: Vec<_> = capture
+                        .panes
+                        .iter()
+                        .zip(scene_panes(state))
+                        .map(|(pane, now)| PaneRect {
+                            flags: now.flags,
+                            ..*pane
+                        })
+                        .collect();
+                    capture.reflagged = (reflagged != capture.panes).then_some(reflagged);
+                } else {
+                    self.range = None;
+                    capture.location = None;
+                }
             }
         }
+        self.check_highlight(state.screen(), &applied.damage);
         // Losing the pane even for one accepted frame breaks the drag's provenance.
         // Keep the local highlight and ordinary copy behavior through release.
         if applied.cleared || self.drag_source.is_some_and(|pane| !pane.matches(state)) {
@@ -655,6 +716,7 @@ impl CapturedSelection {
             selected: 0,
             reverse: range.anchor > range.head,
             panes: scene_panes(state).copied().collect(),
+            reflagged: None,
             pane_index,
             mappable: false,
             location: None,
@@ -770,12 +832,24 @@ impl CapturedSelection {
         &self,
         state: &crate::emulation::terminal::TerminalState,
     ) -> Option<(Selection, VerifiedLocation)> {
+        self.locate_among(&self.panes, state).or_else(|| {
+            let reflagged = self.reflagged.as_ref()?;
+            self.locate_among(reflagged, state)
+        })
+    }
+
+    /// Find the selection again if `captured` are the same panes as the ones in `state`.
+    fn locate_among(
+        &self,
+        captured: &[PaneRect],
+        state: &crate::emulation::terminal::TerminalState,
+    ) -> Option<(Selection, VerifiedLocation)> {
         if !self.mappable {
             return None;
         }
         let region = Region::of(state, self.pane_index)?;
         let panes: &Vec<_> = &scene_panes(state).copied().collect();
-        if self.panes.len() != panes.len() {
+        if captured.len() != panes.len() {
             return None;
         }
         let signature = |pane: &yinz_types::structured_render::PaneRect| {
@@ -784,9 +858,8 @@ impl CapturedSelection {
         if let Some(index) = self.pane_index {
             // No wire pane IDs: require a unique structural role as well as
             // unchanged topology, never choose among indistinguishable panes.
-            let role = signature(&self.panes[index]);
-            if self
-                .panes
+            let role = signature(&captured[index]);
+            if captured
                 .iter()
                 .filter(|pane| signature(pane) == role)
                 .count()
@@ -796,11 +869,11 @@ impl CapturedSelection {
                 return None;
             }
         }
-        for (old, new) in self.panes.iter().zip(panes) {
+        for (old, new) in captured.iter().zip(panes) {
             if signature(old) != signature(new) {
                 return None;
             }
-            for (other_old, other_new) in self.panes.iter().zip(panes) {
+            for (other_old, other_new) in captured.iter().zip(panes) {
                 if (old.x.cmp(&other_old.x), old.y.cmp(&other_old.y))
                     != (new.x.cmp(&other_new.x), new.y.cmp(&other_new.y))
                 {

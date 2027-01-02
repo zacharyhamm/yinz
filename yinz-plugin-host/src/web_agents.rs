@@ -1998,9 +1998,7 @@ fn file_identity(
 
 impl CheckoutIdentity {
     pub(super) fn open(cwd: &std::path::Path) -> std::result::Result<Self, String> {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(cwd)
+        let output = yinz_runtime::envs::git_command(cwd)
             .args(["rev-parse", "--absolute-git-dir"])
             .output()
             .map_err(|e| format!("Identify checkout: {e}"))?;

@@ -121,6 +121,46 @@ fn recovery_waits_for_the_current_routers_drain_marker_before_disconnect() {
     assert!(recovery.attempt.is_none());
 }
 
+/// The quit request went into a link that was already dead, so nobody will answer it.
+#[test]
+fn a_connection_lost_after_a_quit_request_ends_the_client_instead_of_reconnecting() {
+    let os = crate::test_support::FakeClientOsApi::new();
+    let paths = crate::test_support::test_paths();
+    let mut recovery = Recovery::new(
+        "host".into(),
+        CommandIsExecuting::new(),
+        &Default::default(),
+        &Default::default(),
+    );
+    recovery.rendered = true;
+    let now = Instant::now();
+    assert!(
+        recovery.control.request_quit(),
+        "a connected server is asked to end the attachment"
+    );
+    recovery.control.lost(0, "link lost".into());
+    // The server's answer can still be queued ahead of the end of the stream.
+    assert!(recovery.poll(&os, &paths, "work", now).unwrap().is_none());
+    assert!(!recovery.interrupted());
+    recovery.control.reader_drained(0);
+    assert!(recovery
+        .poll(&os, &paths, "work", now)
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("Interrupted"));
+    assert!(recovery.interrupted());
+    assert!(recovery.next_retry.is_none());
+}
+
+#[test]
+fn a_quit_request_while_disconnected_cancels_the_reconnection() {
+    let control = RecoveryControl::new(CommandIsExecuting::new());
+    control.lost(0, "link lost".into());
+    assert!(!control.request_quit());
+    assert!(control.cancelled.load(Ordering::Acquire));
+}
+
 #[test]
 fn replay_contains_capabilities_and_current_size_but_never_keyboard_input() {
     let control = RecoveryControl::new(CommandIsExecuting::new());

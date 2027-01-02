@@ -1259,22 +1259,29 @@ pub(crate) fn uninstall(files: &Files) -> Result<()> {
         println!("removed {removed} events from {}", path.display());
     }
 
-    // The script is one file for the whole machine: a project uninstall leaves it to the
-    // user-level install that still points at it.
-    if files.project.is_some()
-        && !files
-            .installed_events(&read_settings(&files.user_settings)?)
-            .is_empty()
-    {
-        println!(
-            "kept {} - {} still uses it",
-            files.script.display(),
-            files.user_settings.display()
-        );
+    // The script is one file for the whole machine, and nothing records which projects have an
+    // install. So a project uninstall leaves it to the user and to the other projects.
+    if files.project.is_some() {
+        if files.script.exists() {
+            println!(
+                "kept {} - other installs can still use it. An uninstall without --project \
+                 removes it",
+                files.script.display()
+            );
+        }
         return Ok(());
     }
     match std::fs::remove_file(&files.script) {
-        Ok(()) => println!("removed {}", files.script.display()),
+        Ok(()) => {
+            println!("removed {}", files.script.display());
+            if matches!(files.agent, HookAgent::Claude | HookAgent::Agy) {
+                println!(
+                    "{} hooks that were installed with --project no longer work. In each such \
+                     project, run `install --project` or `uninstall --project`",
+                    files.name()
+                );
+            }
+        },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
         Err(error) => {
             return Err(error).with_context(|| format!("cannot remove {}", files.script.display()))

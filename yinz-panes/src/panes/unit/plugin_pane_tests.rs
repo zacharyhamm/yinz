@@ -860,6 +860,31 @@ fn plugin_reload_releases_saved_alternate_screen_and_resets_parsers() {
 }
 
 #[test]
+fn an_interrupted_kitty_upload_in_a_plugin_pane_hides_no_output() {
+    for interrupted in [
+        "\x1b_Ga=t,f=100,i=9,m=1;AAAA\x1b\\\x1b_Gm=1;AA",
+        "\x1b_Ga=t;AA",
+    ] {
+        let mut pane = test_plugin_pane_with_cell_size(
+            10,
+            10,
+            Offset::default(),
+            Some(SizeInPixels {
+                width: 10,
+                height: 20,
+            }),
+        );
+        let client = ClientId::new(1);
+        pane.handle_plugin_bytes(client, interrupted.into());
+        pane.handle_plugin_bytes(client, b"\x1b[Hshown".to_vec());
+        let screen = pane.grids[&client].dump_screen(false);
+        assert_eq!(screen.trim(), "shown", "{interrupted:?}");
+        pane.handle_plugin_bytes(client, image_frame(42, 2, &tiny_png()));
+        assert_eq!(kitty_chunks(&mut pane, client).len(), 1, "{interrupted:?}");
+    }
+}
+
+#[test]
 fn one_shot_image_survives_delayed_geometry() {
     for (width, height) in [(10, 20), (23, 43)] {
         for delayed in [false, true] {

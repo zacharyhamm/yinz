@@ -19,6 +19,7 @@ mod command_is_executing;
 mod host_transport;
 mod input_handler;
 mod nested_reannounce;
+mod quit_deadline;
 mod render_budget;
 mod router;
 pub mod screensaver;
@@ -962,6 +963,11 @@ fn run_client(
     // other. See `InputControlSender`.
     let (send_input_control, receive_input_control) = crate::input_handler::input_control_channel();
 
+    let teardown = ClientTeardown::new(
+        full_screen_ws.rows,
+        !explicitly_disable_kitty_keyboard_protocol,
+    );
+
     if os_input.should_install_panic_hook() {
         std::panic::set_hook({
             use yinz_runtime::errors::handle_panic;
@@ -971,9 +977,14 @@ fn run_client(
             Box::new(move |info| {
                 // A paused host terminal must not keep a panicking client from tearing down.
                 crate::terminal_escapes::abandon_stalled_output();
-                crate::terminal_escapes::restore_for_panic(os_input.as_ref(), || {
-                    handle_panic(info, Some(&send_client_instructions), &log_file);
-                });
+                // `handle_panic` ends the process for the thread of this name, which runs the
+                // client loop. From any other, the loop hears of it and restores the rest.
+                let exiting = thread::current().name() == Some("main");
+                crate::terminal_escapes::restore_for_panic(
+                    os_input.as_ref(),
+                    exiting.then_some(&teardown),
+                    || handle_panic(info, Some(&send_client_instructions), &log_file),
+                );
             })
         });
     }
@@ -1011,6 +1022,17 @@ fn run_client(
                 pixel_size_queries.request();
             }
         });
+        let quit_deadline = Arc::new(quit_deadline::QuitDeadline::spawn({
+            let os_input = os_input.clone();
+            move || {
+                teardown.tear_down(
+                    &*os_input,
+                    "Yinz did not close in time after a quit signal. The session may still be running."
+                        .to_owned(),
+                    INTERRUPTED_EXIT_STATUS,
+                )
+            }
+        })?);
         let listener = os_input.start_signal_listener(
             Box::new({
                 let report_size = report_size.clone();
@@ -1019,11 +1041,16 @@ fn run_client(
             Box::new({
                 let os_api = os_input.clone();
                 let signal_quit_supported = signal_quit_supported.clone();
+                let quit_deadline = quit_deadline.clone();
                 move || {
-                    if let Some(control) = os_api.remote_recovery()
-                        && !control.stamp().1
+                    // Before anything that can block.
+                    if !quit_deadline.signal() {
+                        return;
+                    }
+                    if os_api
+                        .remote_recovery()
+                        .is_some_and(|control| !control.request_quit())
                     {
-                        control.cancel();
                         return;
                     }
                     // A paused terminal must not keep the client from quitting.
@@ -1061,7 +1088,7 @@ fn run_client(
         // The query thread ends with the last sender of its requests, which this holds.
         drop(report_size);
         match listener {
-            Ok(listener) => Ok((listener, query_thread, stop_stdin)),
+            Ok(listener) => Ok((listener, query_thread, stop_stdin, quit_deadline)),
             Err(error) => {
                 crate::terminal_escapes::abandon_stalled_output();
                 query_thread
@@ -1073,7 +1100,7 @@ fn run_client(
             },
         }
     })();
-    let (signal_listener, query_thread, stop_stdin) = match signal_workers {
+    let (signal_listener, query_thread, stop_stdin, quit_deadline) = match signal_workers {
         Ok(workers) => workers,
         Err(error) => {
             crate::terminal_escapes::abandon_stalled_output();
@@ -1179,11 +1206,6 @@ fn run_client(
         render_budget.clone(),
         initial_messages,
     ));
-
-    let teardown = ClientTeardown::new(
-        full_screen_ws.rows,
-        !explicitly_disable_kitty_keyboard_protocol,
-    );
 
     // Alacritty answers no DECRPM probe for mode 2026, so its DCS-flavoured synchronised output
     // is recognised from TERM alone and never reaches the server the way a probe reply does. The
@@ -1299,6 +1321,9 @@ fn run_client(
     if let Some(router) = router_thread {
         remote_recovery::join(router);
     }
+
+    // Every wait on the server and the workers is over, so a quit signal no longer needs a limit.
+    quit_deadline.finish();
 
     if nested_reannounce.host_contacted() {
         say_bye(&*os_input);

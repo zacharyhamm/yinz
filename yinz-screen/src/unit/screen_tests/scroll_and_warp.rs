@@ -5551,7 +5551,7 @@ fn agent_theme_history_travels_through_pane_and_tab_warps() {
 }
 
 #[test]
-fn warp_snapshot_invalid_cursor_falls_back_before_transfer() {
+fn warp_snapshot_survives_a_shrink_that_the_program_did_not_redraw() {
     use crate::screen::warp_ops::capture_terminal_for_warp;
     let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
     new_tab(&mut screen, 1, TabId::new(0));
@@ -5571,10 +5571,10 @@ fn warp_snapshot_invalid_cursor_falls_back_before_transfer() {
     pane.set_geom(geom);
 
     let (state, warning) = capture_terminal_for_warp(pane.as_ref(), Screen::WARP_CONTENTS_BUDGET);
-    assert!(state.is_none());
-    let warning = warning.unwrap();
-    assert!(warning.contains("terminal_1"));
-    assert!(warning.contains("cursor"));
+    assert!(warning.is_none(), "{warning:?}");
+    let state: serde_json::Value = serde_json::from_str(&state.unwrap()).unwrap();
+    assert_eq!(state["cursor"]["x"], 40);
+    assert_eq!(state["cursor"]["y"], 9);
 }
 
 #[test]

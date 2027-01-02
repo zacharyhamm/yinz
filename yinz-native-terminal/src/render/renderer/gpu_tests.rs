@@ -2636,6 +2636,7 @@ fn cursor_trail_blends_gradient_in_cursor_color_and_clears_when_settled() {
             CursorSnapshot {
                 row: 2,
                 col: 1,
+                cols: 1,
                 visible: true,
                 shape: CursorShape::Block,
                 color: cursor_rgb,
@@ -2649,6 +2650,7 @@ fn cursor_trail_blends_gradient_in_cursor_color_and_clears_when_settled() {
             CursorSnapshot {
                 row: 2,
                 col: 20,
+                cols: 1,
                 visible: true,
                 shape: CursorShape::Block,
                 color: cursor_rgb,
@@ -2982,6 +2984,7 @@ fn opacity_modes_apply_alpha_per_layer() {
                 CursorSnapshot {
                     row: 2,
                     col,
+                    cols: 1,
                     visible: true,
                     shape: CursorShape::Block,
                     color: [0, 200, 250],

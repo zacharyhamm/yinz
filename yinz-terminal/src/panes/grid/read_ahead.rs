@@ -120,6 +120,15 @@ impl Grid {
                     boundary.finish_kitty_command();
                     self.handle_kitty_apc(&command);
                 },
+                Piece::Abandoned(bytes) => {
+                    self.abandon_kitty_apc();
+                    parser.advance(self, bytes.as_slice());
+                    boundary.advance(bytes.as_slice());
+                },
+                Piece::Oversized(control) => {
+                    boundary.finish_kitty_command();
+                    self.reject_oversized_kitty_apc(&control);
+                },
             }
         }
     }

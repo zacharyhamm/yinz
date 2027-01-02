@@ -254,12 +254,13 @@ impl BuildFixture {
 fn a_build_that_died_with_its_session_ends_the_update_for_every_later_one() {
     let mut fixture = BuildFixture::abandoned();
     fs::write(fixture.build().join("checkout/output"), "built").unwrap();
-    let checkout = settle_discovery(&mut fixture.store).unwrap().unwrap();
-    assert_eq!(checkout, fixture.build().join("checkout"));
+    settle_discovery(&mut fixture.store).unwrap();
+    let checkout = fixture.build().join("checkout");
     assert!(fixture.build().join("abandoned").exists());
-    remove_abandoned(&checkout);
+    assert!(checkout.exists(), "removed once the store is unlocked");
+    discard_source_build(&fixture.store.directory);
     assert!(!checkout.exists());
-    remove_abandoned(&checkout);
+    discard_source_build(&fixture.store.directory);
     assert_eq!(fixture.store.journal.phase, Phase::Failed);
     let reason = fixture.store.journal.failed_update_reason().unwrap();
     assert!(reason.contains("session ended"), "{reason}");
@@ -371,4 +372,153 @@ fn an_update_in_discovery_is_settled_only_once_its_session_is_gone() {
         let journal: Journal = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(journal.phase, expected);
     }
+}
+
+/// Everything of a build that is large. The rest tells what happened.
+impl BuildFixture {
+    fn built(self) -> Self {
+        fs::create_dir_all(self.build().join("checkout/target/release")).unwrap();
+        fs::write(self.build().join("checkout/target/release/yinz"), "built").unwrap();
+        fs::create_dir(self.store.directory.join("source-artifacts")).unwrap();
+        fs::write(
+            self.store.directory.join("source-artifacts/yinz.tar.gz"),
+            "packaged",
+        )
+        .unwrap();
+        self
+    }
+
+    fn with_receipt(self) -> Self {
+        journal::atomic_json(
+            &self.build().join("result.json"),
+            &serde_json::json!({"success": false, "error": "compiler failed"}),
+        )
+        .unwrap();
+        self
+    }
+}
+
+fn recorded_phase(update: &Path) -> Phase {
+    let journal: Journal =
+        serde_json::from_slice(&fs::read(update.join("journal.json")).unwrap()).unwrap();
+    journal.phase
+}
+
+fn assert_build_kept(update: &Path) {
+    assert!(update.join("source/checkout/target/release/yinz").exists());
+    assert!(update.join("source-artifacts/yinz.tar.gz").exists());
+}
+
+fn assert_build_removed(update: &Path) {
+    assert!(!update.join("source/checkout").exists());
+    assert!(!update.join("source-artifacts").exists());
+    for kept in ["source/build.log", "source/build.json", "journal.json"] {
+        assert!(update.join(kept).is_file(), "{kept}");
+    }
+}
+
+#[test]
+fn a_failed_source_update_removes_its_build_and_keeps_its_log() {
+    let paths = yinz_runtime::RuntimePaths::from_process().unwrap();
+    // No server answers at the fixture's socket, which fails this update after its build did.
+    let failed = BuildFixture::new("exit 1").built().with_receipt();
+    let update = failed.store.directory.clone();
+    run_store(&paths, failed.store).unwrap_err();
+    assert_eq!(recorded_phase(&update), Phase::Failed);
+    assert_build_removed(&update);
+    assert!(update.join("source/result.json").is_file());
+
+    // The session ended after the build had failed.
+    let ended = BuildFixture::abandoned().built().with_receipt();
+    let update = ended.store.directory.clone();
+    let (socket, operation) = (
+        ended.store.journal.source_socket.clone(),
+        ended.store.journal.operation.clone(),
+    );
+    drop(ended.store);
+    settle(&socket, &ended._root.path().join("data"), &operation).unwrap();
+    assert_eq!(recorded_phase(&update), Phase::Failed);
+    assert_build_removed(&update);
+}
+
+#[test]
+fn a_source_update_that_can_resume_keeps_its_build() {
+    let paths = yinz_runtime::RuntimePaths::from_process().unwrap();
+    let fixture = BuildFixture::new("exit 1").built();
+    let update = fixture.store.directory.clone();
+    run_store(&paths, fixture.store).unwrap_err();
+    assert_eq!(recorded_phase(&update), Phase::Discover);
+    assert_build_kept(&update);
+}
+
+/// Earlier versions kept the builds of failed updates, and a process can die before it removes
+/// them.
+#[test]
+fn the_next_update_removes_the_builds_that_earlier_ones_left() {
+    let paths = yinz_runtime::RuntimePaths::from_process().unwrap();
+    let mut fixture = BuildFixture::new("exit 1").built();
+    let data = fixture._root.path().join("data");
+    fixture.store.phase(Phase::Failed).unwrap();
+    let ended = fixture.store.directory.clone();
+    drop(fixture.store);
+
+    // Another session's update can still resume, and a third one's build still runs.
+    let other = |name: &str, phase| {
+        let socket = fixture._root.path().join(name);
+        let operation = uuid::Uuid::new_v4().to_string();
+        let mut store = Store::open_with_source(&socket, &data, &operation, true).unwrap();
+        for directory in ["source/checkout/target/release", "source-artifacts"] {
+            fs::create_dir_all(store.directory.join(directory)).unwrap();
+        }
+        for file in [
+            "source/checkout/target/release/yinz",
+            "source-artifacts/yinz.tar.gz",
+        ] {
+            fs::write(store.directory.join(file), "built").unwrap();
+        }
+        store.phase(phase).unwrap();
+        store.directory.clone()
+    };
+    let resumable = other("resumable", Phase::RecoveryRequired);
+    let running = other("running", Phase::Failed);
+    let lock = fs::File::create(running.join("source/worker.lock")).unwrap();
+    lock.lock().unwrap();
+
+    run_with_channel(
+        &paths,
+        &fixture._root.path().join("next"),
+        &data,
+        &uuid::Uuid::new_v4().to_string(),
+        false,
+        Default::default(),
+    )
+    .unwrap_err();
+    assert_build_removed(&ended);
+    assert_build_kept(&resumable);
+    assert_build_kept(&running);
+}
+
+/// The worker publishes its result before it exits.
+#[test]
+fn a_finished_build_is_removed_only_once_its_worker_has_exited() {
+    let mut fixture = BuildFixture::new("exit 1").built().with_receipt();
+    fixture.store.phase(Phase::Failed).unwrap();
+    let update = &fixture.store.directory;
+    let lock = fs::File::create(fixture.build().join("worker.lock")).unwrap();
+    lock.lock().unwrap();
+    let error = source_build::discard_ended(update, Duration::ZERO).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("is still running"),
+        "{error:#}"
+    );
+    assert_build_kept(update);
+    assert!(!fixture.build().join("abandoned").exists());
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| drop(lock));
+        source_build::discard_ended(update, Duration::from_secs(60)).unwrap();
+    });
+    assert_build_removed(update);
+    // The pane can run its worker again, which then builds nothing.
+    assert!(fixture.build().join("abandoned").exists());
 }

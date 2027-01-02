@@ -1591,6 +1591,7 @@ fn dispatch_action(
             apply_only_to_active_tab,
             // `validate_action_layout` refused an unresolved layout above.
             unresolved_layout: _,
+            layout_source: _,
         } => {
             let cwd = None;
             let shell = default_shell.clone();

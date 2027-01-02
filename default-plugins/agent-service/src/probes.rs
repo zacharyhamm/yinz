@@ -5,7 +5,7 @@ use agent_proto::{
     projects::{Probed, Repository},
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 use yinz_plugin_protocol::TypedReply;
 use yinz_tile::prelude::*;
@@ -73,6 +73,15 @@ struct Pending {
     stage: Stage,
 }
 
+impl Pending {
+    /// Whether this probe still counts against [`MAX_STARTED`]. Providers have until the
+    /// deadline and Git gets as long again. Nothing ends a Git command that hangs, so after
+    /// that it must not hold up the other checkouts.
+    fn is_running(&self, now: Instant) -> bool {
+        now < self.deadline + CHAIN_TIMEOUT
+    }
+}
+
 /// Which repository each pane's checkout is in.
 ///
 /// While the state is settling its pane view can be missing although the panes are alive. Nothing
@@ -82,6 +91,8 @@ pub struct Probes {
     repositories: Probed,
     pending: BTreeMap<Location, Pending>,
     backoff: BTreeMap<Location, Duration>,
+    /// Known checkouts to read again, longest waiting first. None is pending or backing off.
+    refresh_queue: VecDeque<Location>,
     providers: Vec<ProjectProvider>,
     last_id: u64,
     remote_cursor: usize,
@@ -101,6 +112,7 @@ impl Probes {
     pub(crate) fn invalidate(&mut self) {
         self.pending.clear();
         self.backoff.clear();
+        self.refresh_queue.clear();
         self.repositories.clear();
     }
 
@@ -112,6 +124,7 @@ impl Probes {
         {
             self.pending.remove(&at);
             self.backoff.remove(&at);
+            self.refresh_queue.retain(|queued| *queued != at);
             self.repositories.remove(&at);
         }
     }
@@ -120,7 +133,8 @@ impl Probes {
         &self.repositories
     }
 
-    /// Forget checkouts no pane is in, then probe the local ones nothing is known about.
+    /// Forget checkouts no pane is in, then probe the local ones nothing is known about and go
+    /// on with an unfinished refresh.
     pub fn resolve(&mut self, state: &State, now: Instant) -> Vec<ProbeStep> {
         if state.is_settling() {
             return Vec::new();
@@ -129,7 +143,8 @@ impl Probes {
         self.repositories.retain(|at, _| live.contains(at));
         self.pending.retain(|at, _| live.contains(at));
         self.backoff.retain(|at, _| live.contains(at));
-        self.start_due(state, now, false)
+        self.refresh_queue.retain(|at| live.contains(at));
+        self.start_due(state, now)
     }
 
     /// Local answers belong to the providers that gave them. Remote ones came from Git alone.
@@ -144,17 +159,28 @@ impl Probes {
         self.repositories.retain(|at, _| at.host.is_some());
         self.pending.clear();
         self.backoff.clear();
+        self.refresh_queue.clear();
         self.resolve(state, now)
     }
 
     /// Read known checkouts again: nothing reports a `git checkout` in a folder already probed.
-    /// The known repository stays until its new result arrives.
+    /// The known repository stays until its new result arrives. Checkouts over the limit wait for
+    /// a later [`Self::resolve`].
     pub fn refresh(&mut self, state: &State, host: &mut impl Host, now: Instant) -> Vec<ProbeStep> {
         if state.is_settling() {
             self.refresh_due = true;
             return Vec::new();
         }
-        let steps = self.start_due(state, now, true);
+        for at in local_locations(state) {
+            if self.repositories.contains_key(&at)
+                && !self.pending.contains_key(&at)
+                && !self.backoff.contains_key(&at)
+                && !self.refresh_queue.contains(&at)
+            {
+                self.refresh_queue.push_back(at);
+            }
+        }
+        let steps = self.start_due(state, now);
         self.refresh_remote(state, host);
         steps
     }
@@ -186,33 +212,23 @@ impl Probes {
         steps
     }
 
-    fn start_due(&mut self, state: &State, now: Instant, known_too: bool) -> Vec<ProbeStep> {
-        let agents: BTreeSet<_> = state
-            .snapshot()
-            .panes
-            .iter()
-            .flatten()
-            .filter(|pane| state.kind(pane).is_some())
-            .filter_map(|pane| pane.checkout_location())
-            .collect();
-        let others = state
-            .all_panes()
-            .filter_map(|pane| pane.checkout_location())
-            .filter(|at| !agents.contains(at));
-        let mut seen = BTreeSet::new();
-        let due: Vec<_> = agents
-            .iter()
-            .cloned()
-            .chain(others)
+    /// Start up to [`MAX_STARTED`] unknown checkouts, then queued ones while fewer than that run.
+    fn start_due(&mut self, state: &State, now: Instant) -> Vec<ProbeStep> {
+        let mut due: Vec<_> = local_locations(state)
+            .into_iter()
             .filter(|at| {
-                at.host.is_none()
-                    && (known_too || !self.repositories.contains_key(at))
+                !self.repositories.contains_key(at)
                     && !self.pending.contains_key(at)
                     && !self.backoff.contains_key(at)
-                    && seen.insert(at.clone())
             })
             .take(MAX_STARTED)
             .collect();
+        let running = self.pending.values().filter(|p| p.is_running(now)).count();
+        let free = MAX_STARTED.saturating_sub(running + due.len());
+        due.extend(
+            self.refresh_queue
+                .drain(..free.min(self.refresh_queue.len())),
+        );
         due.into_iter()
             .flat_map(|at| {
                 self.last_id += 1;
@@ -456,6 +472,28 @@ fn live_locations(state: &State) -> BTreeSet<Location> {
     state
         .all_panes()
         .filter_map(|pane| pane.checkout_location())
+        .collect()
+}
+
+/// Every local checkout once, those with an agent first.
+fn local_locations(state: &State) -> Vec<Location> {
+    let agents: BTreeSet<_> = state
+        .snapshot()
+        .panes
+        .iter()
+        .flatten()
+        .filter(|pane| state.kind(pane).is_some())
+        .filter_map(|pane| pane.checkout_location())
+        .collect();
+    let mut seen = BTreeSet::new();
+    agents
+        .into_iter()
+        .chain(
+            state
+                .all_panes()
+                .filter_map(|pane| pane.checkout_location()),
+        )
+        .filter(|at| at.host.is_none() && seen.insert(at.clone()))
         .collect()
 }
 

@@ -145,6 +145,11 @@ Hold `Shift` and drag to select text locally, even when a program handles
 the mouse. Copy with `Ctrl+Shift+C` and paste with `Ctrl+Shift+V`. On macOS
 use `Command+C` and `Command+V`.
 
+Once you release the button, output does not change what you copy. When
+other text appears in the highlighted cells, the highlight goes away, but you
+can still copy the text you selected. That ends when you press the left button
+in the session without `Shift`, type or paste.
+
 On Linux, keyboard paste always reads the regular clipboard. For
 middle-click paste from PRIMARY, see [clipboard settings](../native-terminal.md#links-and-clipboard).
 
@@ -153,8 +158,10 @@ in clipboard history.
 
 In a native window, `Ctrl`-click to open a link. In either client,
 right-click and choose **Copy URL** or **Open URL**. Links open on the
-client machine, even for a remote pane. Yinz recognizes OSC 8 links and
-URLs in visible text. Check the address if a program split it across lines.
+client machine, even for a remote pane. For a remote pane the menu doesn't
+open `file:` links, which name files on the other machine. Yinz recognizes
+OSC 8 links and URLs in visible text. Check the address if a program split it
+across lines.
 
 ## What programs can display
 

@@ -529,6 +529,135 @@ async fn a_redirect_loop_fails_at_the_redirect_cap() {
     );
 }
 
+/// A plugin sets a proxy so that the request does not go direct. One that cannot be used fails the
+/// request before anything reaches the target, and its credentials stay out of the error, which
+/// is also what gets logged.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unusable_proxy_fails_the_request_instead_of_going_direct() {
+    for proxy in [
+        "socks5://user:hunter 2@127.0.0.1:1",
+        " socks5://user:hunter2@127.0.0.1:1",
+        "socks5://user:hunter2@",
+        "/hunter2",
+        "*",
+        "",
+    ] {
+        let (url, mut received) = serve_capture().await;
+        let error = buffered_web_request(
+            url,
+            HttpVerb::Get,
+            credentialed_headers(),
+            vec![],
+            web_http_client().unwrap(),
+            Some(proxy.to_owned()),
+        )
+        .await
+        .expect_err(proxy);
+        assert_eq!(error.to_string(), "invalid web request proxy", "{proxy:?}");
+        assert!(received.try_recv().is_err(), "{proxy:?} went direct");
+
+        let (url, mut received) = serve_capture().await;
+        let (events, jobs) = run_proxied_stream(url, Some(proxy.to_owned())).await;
+        assert_eq!(
+            events,
+            vec![Event::WebRequestResult(
+                400,
+                BTreeMap::new(),
+                b"invalid web request proxy".to_vec(),
+                BTreeMap::new(),
+            )],
+            "{proxy:?}"
+        );
+        assert_eq!(
+            jobs,
+            vec![BackgroundJob::WebRequestStreamFinished(
+                stream_key(),
+                GENERATION,
+                Some("invalid web request proxy".to_owned())
+            )],
+            "{proxy:?}"
+        );
+        assert!(received.try_recv().is_err(), "{proxy:?} went direct");
+    }
+}
+
+/// curl's detailed message quotes the whole proxy URL when it refuses one that parsed. isahc reports
+/// only curl's error code, and this fails if an update starts passing that message on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_that_curl_refuses_keeps_its_credentials_out_of_the_error() {
+    for proxy in [
+        "gopher://user:hunter2@127.0.0.1:1",
+        "socks5://user:hunter2@127.0.0.1:99999",
+    ] {
+        let error = buffered_web_request(
+            "http://target.invalid/".to_owned(),
+            HttpVerb::Get,
+            BTreeMap::new(),
+            vec![],
+            web_http_client().unwrap(),
+            Some(proxy.to_owned()),
+        )
+        .await
+        .expect_err(proxy);
+        for text in [
+            format!("{error}"),
+            format!("{error:#}"),
+            format!("{error:?}"),
+        ] {
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+    }
+}
+
+/// Every hop of a redirected request goes to the proxy, not only the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_valid_proxy_carries_the_request_and_its_redirects() {
+    let (proxy, redirected_request) = serve_redirect("302 Found", "/final".to_owned()).await;
+    let (status, _, body) = buffered_web_request(
+        "http://target.invalid/".to_owned(),
+        HttpVerb::Get,
+        BTreeMap::new(),
+        vec![],
+        web_http_client().unwrap(),
+        Some(proxy.replace("http://", "http://user:hunter2@")),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!((status, body.as_slice()), (200, &b"redirected"[..]));
+    let request = String::from_utf8(redirected_request.await.unwrap()).unwrap();
+    assert!(
+        request.starts_with("GET http://target.invalid/final "),
+        "{request}"
+    );
+    assert!(
+        header_line(&request, "proxy-authorization").is_some(),
+        "{request}"
+    );
+}
+
+/// curl reads `no_proxy` from the server's environment and drops even an explicit proxy for the hosts
+/// it lists. The variable is process-wide, so the proxied request runs in a child that has it set.
+#[test]
+fn a_plugin_proxy_wins_over_no_proxy_in_the_environment() {
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let test = format!("{module}::a_valid_proxy_carries_the_request_and_its_redirects");
+    for excluded in ["*", ".invalid"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env("no_proxy", excluded)
+            .env("NO_PROXY", excluded)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "no_proxy={excluded}: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[tokio::test]
 async fn buffered_web_bodies_stop_at_the_limit() {
     let (mut reader, sender, _reader_is_waiting) = ControlledReader::new();
@@ -720,6 +849,13 @@ fn stream_key() -> StreamKey {
 }
 
 async fn run_stream(url: String) -> (Vec<Event>, Vec<BackgroundJob>) {
+    run_proxied_stream(url, None).await
+}
+
+async fn run_proxied_stream(
+    url: String,
+    proxy: Option<String>,
+) -> (Vec<Event>, Vec<BackgroundJob>) {
     let (senders, plugin_rx, job_rx) = test_senders();
     streamed_web_request(
         stream_key(),
@@ -732,7 +868,7 @@ async fn run_stream(url: String) -> (Vec<Event>, Vec<BackgroundJob>) {
         vec![],
         BTreeMap::new(),
         web_http_client().unwrap(),
-        None,
+        proxy,
         None,
     )
     .await;

@@ -889,10 +889,12 @@ fn the_text_behind_an_app_is_not_selected() {
         desk.release(LEFT);
         assert_eq!(text(&desk).unwrap(), format!("{row}\n{beside}\n{beside}"));
     }
-    // What was selected before the app came is hidden too, and comes back with the text.
+    // The text that the app uncovers was not selected, so nothing highlights it.
+    assert!(desk.window.app.has_local_selection());
     desk.app.withdraw();
     desk.window.receive();
-    assert_eq!(text(&desk).unwrap(), format!("{row}\n{row}\n{row}"));
+    assert_eq!(text(&desk).unwrap(), format!("{row}\n{beside}\n{beside}"));
+    assert!(!desk.window.app.has_local_selection());
 }
 
 #[test]

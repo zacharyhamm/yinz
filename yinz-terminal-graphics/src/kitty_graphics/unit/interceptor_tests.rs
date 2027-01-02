@@ -75,12 +75,14 @@ fn feed(
         let byte = input[index];
         index += 1;
         match interceptor.advance(byte) {
-            InterceptorResult::Forward(fwd) => {
+            InterceptorResult::Forward(fwd) | InterceptorResult::Abandoned(fwd) => {
                 for b in fwd.as_slice() {
                     parser.advance(performer, std::slice::from_ref(b));
                 }
             },
-            InterceptorResult::Swallow | InterceptorResult::CaptureStarted => {},
+            InterceptorResult::Swallow
+            | InterceptorResult::CaptureStarted
+            | InterceptorResult::Oversized(_) => {},
             InterceptorResult::Captured(cmd) => captured.push(cmd),
         }
     }
@@ -96,12 +98,14 @@ fn feed_byte_at_a_time(
 ) {
     for byte in input {
         match interceptor.advance(*byte) {
-            InterceptorResult::Forward(fwd) => {
+            InterceptorResult::Forward(fwd) | InterceptorResult::Abandoned(fwd) => {
                 for b in fwd.as_slice() {
                     parser.advance(performer, std::slice::from_ref(b));
                 }
             },
-            InterceptorResult::Swallow | InterceptorResult::CaptureStarted => {},
+            InterceptorResult::Swallow
+            | InterceptorResult::CaptureStarted
+            | InterceptorResult::Oversized(_) => {},
             InterceptorResult::Captured(cmd) => captured.push(cmd),
         }
     }
@@ -360,11 +364,44 @@ fn lone_trailing_esc_is_held_across_calls() {
     );
 }
 
+/// Spec: "All graphics escape codes are of the form `<ESC>_G<control data>;<payload><ESC>\\`", with
+/// a base64 payload. An ESC that does not end the command begins what the next program prints.
 #[test]
-fn esc_inside_payload_stays_in_capture_buffer() {
-    let (captured, performer) = run_through_interceptor(b"\x1b_Ga\x1bb\x1b\\Z", usize::MAX);
-    assert_eq!(captured, vec![b"a\x1bb".to_vec()]);
-    assert_eq!(performer.events, vec!["print('Z')".to_string()]);
+fn an_escape_inside_a_payload_abandons_the_command() {
+    for (input, captured, forwarded) in [
+        (
+            b"\x1b_Ga=T;AAAA\x1b[31mhi".as_slice(),
+            vec![],
+            b"\x1b[31mhi".as_slice(),
+        ),
+        (b"\x1b_Ga\x1bb\x1b\\Z", vec![], b"\x1bb\x1b\\Z"),
+        // A command directly after the interrupted one, and after another ESC.
+        (b"\x1b_Ga\x1b_Gb\x1b\\Z", vec![b"b".to_vec()], b"Z"),
+        (b"\x1b_Ga\x1b\x1b_Gb\x1b\\Z", vec![b"b".to_vec()], b"\x1bZ"),
+        // An APC of another kind.
+        (b"\x1b_Ga\x1b_Xb\x1b\\Z", vec![], b"\x1b_Xb\x1b\\Z"),
+    ] {
+        for chunk_size in 1..=input.len() {
+            let expected = (captured.clone(), run_bare(forwarded));
+            let context = format!("{input:?} at chunk size {chunk_size}");
+            assert_eq!(
+                run_through_interceptor(input, chunk_size),
+                expected,
+                "{context}"
+            );
+            assert_eq!(run_byte_at_a_time(input, chunk_size), expected, "{context}");
+        }
+    }
+}
+
+#[test]
+fn an_escape_ends_an_oversized_sequence() {
+    let mut input = b"\x1b_G".to_vec();
+    input.extend(std::iter::repeat_n(b'j', MAX_CAPTURE_LEN + 1));
+    input.extend_from_slice(b"\x1b[31mOK");
+    let (captured, performer) = run_through_interceptor(&input, usize::MAX);
+    assert!(captured.is_empty());
+    assert_eq!(performer, run_bare(b"\x1b[31mOK"));
 }
 
 #[test]
@@ -405,11 +442,14 @@ fn esc_esc_underscore_sequences_replay_correctly() {
     assert_eq!(performer, run_bare(b"\x1bA"));
 }
 
-/// What driving the interceptor produced: forwarded bytes, then each captured payload.
-#[derive(Debug, PartialEq)]
+/// What driving the interceptor produced: forwarded bytes, each captured payload, the control
+/// data of each oversized command, and how much was forwarded before each abandoned one.
+#[derive(Debug, Default, PartialEq)]
 struct Driven {
     forwarded: Vec<u8>,
     captured: Vec<Vec<u8>>,
+    oversized: Vec<Vec<u8>>,
+    abandoned_at: Vec<usize>,
 }
 
 impl Driven {
@@ -418,16 +458,18 @@ impl Driven {
             InterceptorResult::Forward(bytes) => self.forwarded.extend_from_slice(bytes.as_slice()),
             InterceptorResult::Swallow | InterceptorResult::CaptureStarted => {},
             InterceptorResult::Captured(payload) => self.captured.push(payload),
+            InterceptorResult::Oversized(control) => self.oversized.push(control),
+            InterceptorResult::Abandoned(bytes) => {
+                self.abandoned_at.push(self.forwarded.len());
+                self.forwarded.extend_from_slice(bytes.as_slice());
+            },
         }
     }
 }
 
 fn drive_per_byte(reads: &[&[u8]]) -> (Driven, bool) {
     let mut interceptor = KittyApcInterceptor::new();
-    let mut driven = Driven {
-        forwarded: vec![],
-        captured: vec![],
-    };
+    let mut driven = Driven::default();
     for &byte in reads.concat().iter() {
         driven.record(interceptor.advance(byte));
     }
@@ -437,17 +479,16 @@ fn drive_per_byte(reads: &[&[u8]]) -> (Driven, bool) {
 /// The way both pane kinds drive it: through `split`, with ground-state and payload runs in bulk.
 fn drive_in_runs(reads: &[&[u8]]) -> (Driven, bool) {
     let mut interceptor = KittyApcInterceptor::new();
-    let mut driven = Driven {
-        forwarded: vec![],
-        captured: vec![],
-    };
+    let mut driven = Driven::default();
     for read in reads {
         for piece in interceptor.split(read) {
             match piece {
                 Piece::Run(run) => driven.forwarded.extend_from_slice(run),
-                Piece::Forward(bytes) => driven.forwarded.extend_from_slice(bytes.as_slice()),
+                Piece::Forward(bytes) => driven.record(InterceptorResult::Forward(bytes)),
                 Piece::CaptureStarted => {},
-                Piece::Captured(payload) => driven.captured.push(payload),
+                Piece::Captured(payload) => driven.record(InterceptorResult::Captured(payload)),
+                Piece::Oversized(control) => driven.record(InterceptorResult::Oversized(control)),
+                Piece::Abandoned(bytes) => driven.record(InterceptorResult::Abandoned(bytes)),
             }
         }
     }
@@ -492,8 +533,8 @@ mod capture_run_props {
 #[test]
 fn bulk_capture_overflows_on_the_same_byte_as_per_byte_capture() {
     for payload_len in [MAX_CAPTURE_LEN - 1, MAX_CAPTURE_LEN, MAX_CAPTURE_LEN + 1] {
-        let mut stream = b"\x1b_G".to_vec();
-        stream.extend(std::iter::repeat_n(b'A', payload_len));
+        let mut stream = b"\x1b_Gi=7;".to_vec();
+        stream.extend(std::iter::repeat_n(b'A', payload_len - b"i=7;".len()));
         stream.extend_from_slice(b"\x1b\\after");
         // Split mid-payload so the overflow can fall between two runs.
         let (first, second) = stream.split_at(MAX_CAPTURE_LEN / 2);
@@ -505,16 +546,24 @@ fn bulk_capture_overflows_on_the_same_byte_as_per_byte_capture() {
             usize::from(payload_len <= MAX_CAPTURE_LEN),
             "payload_len {payload_len}"
         );
+        let whole = [stream.as_slice()];
+        assert_eq!(bulk, drive_in_runs(&whole).0, "payload_len {payload_len}");
+        let oversized = vec![b"i=7;".to_vec(); usize::from(payload_len > MAX_CAPTURE_LEN)];
+        assert_eq!(bulk.oversized, oversized, "payload_len {payload_len}");
     }
 }
 
 #[test]
 fn bulk_capture_recovers_from_overflow_on_every_terminator() {
-    for terminator in [b"\x1b\\".as_slice(), b"\x9c", b"\x18", b"\x1a"] {
+    for (terminator, forwarded) in [
+        (b"\x1b\\".as_slice(), b"".as_slice()),
+        (b"\x9c", b""),
+        (b"\x18", b"\x18"),
+        (b"\x1a", b"\x1a"),
+        (b"\x1b[m", b"\x1b[m"),
+    ] {
         let mut stream = b"\x1b_G".to_vec();
-        stream.extend(std::iter::repeat_n(b'A', MAX_CAPTURE_LEN));
-        // The buffered ESC is the byte that overflows, on the next call to advance.
-        stream.extend_from_slice(b"\x1bB");
+        stream.extend(std::iter::repeat_n(b'A', MAX_CAPTURE_LEN + 1));
         let split = stream.len() - 1;
         stream.extend_from_slice(terminator);
         stream.extend_from_slice(b"after\x1b_Gnext\x1b\\tail");
@@ -523,11 +572,9 @@ fn bulk_capture_recovers_from_overflow_on_every_terminator() {
         assert!(ground);
         assert_eq!(bulk, drive_per_byte(&reads).0);
         assert_eq!(bulk.captured, vec![b"next".to_vec()]);
-        let mut expected = vec![];
-        if matches!(terminator, [0x18] | [0x1a]) {
-            expected.extend_from_slice(terminator);
-        }
-        expected.extend_from_slice(b"aftertail");
-        assert_eq!(bulk.forwarded, expected);
+        let is_abandoned = !forwarded.is_empty();
+        assert_eq!(bulk.abandoned_at.len(), usize::from(is_abandoned));
+        assert_eq!(bulk.oversized.len(), usize::from(!is_abandoned));
+        assert_eq!(bulk.forwarded, [forwarded, b"aftertail"].concat());
     }
 }

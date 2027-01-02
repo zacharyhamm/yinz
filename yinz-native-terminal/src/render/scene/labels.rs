@@ -634,7 +634,7 @@ fn push_cells(
             0
         };
         let origin = ((col as u32 * metrics.width) as i32, origin_y);
-        push_glyphs(out, cache, entry, origin, metrics, spill);
+        push_glyphs(out, cache, cells, col, origin, metrics, spill);
     }
 }
 

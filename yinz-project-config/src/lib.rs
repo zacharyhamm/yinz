@@ -127,10 +127,7 @@ fn valid_branch(branch: &str) -> bool {
 
 #[cfg(not(target_family = "wasm"))]
 pub fn root(directory: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    use std::process::Command;
-    let git = Command::new("git")
-        .arg("-C")
-        .arg(directory)
+    let git = yinz_runtime::envs::git_command(directory)
         .args(["worktree", "list", "--porcelain", "-z"])
         .output()
         .map_err(|e| e.to_string())?;
@@ -226,9 +223,7 @@ pub fn access_root(
         }
         parse(source)?;
         use std::io::Write;
-        let git = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
+        let git = yinz_runtime::envs::git_command(root)
             .args(["rev-parse", "--absolute-git-dir"])
             .output()
             .map_err(|e| format!("Cannot resolve Git metadata: {e}"))?;

@@ -27,6 +27,7 @@ fn snapshot(row: usize, col: usize, shape: CursorShape) -> CursorSnapshot {
     CursorSnapshot {
         row,
         col,
+        cols: 1,
         visible: true,
         shape,
         color: CURSOR_COLOR,
@@ -422,6 +423,7 @@ fn hidden_cursor_suppresses_sampling_preserves_color_and_expires_after_grace() {
         CursorSnapshot {
             row: 30,
             col: 100,
+            cols: 1,
             visible: false,
             shape: CursorShape::Block,
             color: [255, 0, 0],

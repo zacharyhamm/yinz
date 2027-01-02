@@ -25,6 +25,8 @@ Yinz builds each target once in a server pane and transfers verified artifacts
 to participants. Closing the pane cancels compilation. Successful builds close
 it automatically. Check **Yinz update status** or the server's
 `<data-dir>/updates/<operation>/source/build.log` for progress or failure.
+A finished update, failed or not, keeps this log and removes its snapshot and
+builds once compilation has stopped. The next update retries any failed cleanup.
 
 To package the current checkout without installing, run
 `cargo x source-build <target>`. The archive is `dist/yinz-<target>.tar.gz`.

@@ -1,6 +1,7 @@
+use crate::emulation::color::Srgb;
 use crate::emulation::screen_buffer::Occupancy;
 use crate::render::atlas::{GlyphCache, Lookup};
-use crate::render::scene::runs::region_of;
+use crate::render::scene::runs::{clipped, push_run_glyph, region_of};
 use crate::render::scene::CellPaint;
 use crate::render::scene::GlyphQuad;
 use crate::render::scene::Rect;
@@ -12,12 +13,18 @@ use yinz_types::structured_render::GeometryRecord;
 pub(super) fn push_glyphs(
     out: &mut RowScene,
     cache: &mut GlyphCache,
-    entry: &RowCell,
+    cells: &[RowCell],
+    col: usize,
     (origin_x, origin_y): (i32, i32),
     metrics: CellMetrics,
     spill: u32,
 ) {
-    let (cell, occupancy, paint) = (entry.cell, entry.occupancy, &entry.paint);
+    let RowCell {
+        cell,
+        occupancy,
+        ref paint,
+        ..
+    } = cells[col];
     let baseline = origin_y + metrics.baseline as i32;
     let budget = if occupancy == Occupancy::WideHead {
         (cell.width as u32).clamp(2, 3)
@@ -30,24 +37,53 @@ pub(super) fn push_glyphs(
     }
     match cache.glyph_with_room(paint.style, character, budget, spill) {
         Lookup::Rendered(rendered) => {
-            let entry = rendered.entry;
-            let quad = GlyphQuad {
-                x: origin_x + entry.left,
-                y: baseline - entry.top,
-                entry,
-                color: match rendered.content {
-                    GlyphContent::Mask => paint.foreground,
-                    GlyphContent::Color => paint.tint,
-                },
-            };
-            match rendered.content {
-                GlyphContent::Mask => out.glyphs.push(quad),
-                GlyphContent::Color if !paint.hidden => out.color_glyphs.push(quad),
-                GlyphContent::Color => {},
+            let x = origin_x + rendered.entry.left;
+            let y = baseline - rendered.entry.top;
+            let (mut entry, mut reach) = (rendered.entry, budget + spill);
+            if paint.hidden && spill > 0 {
+                // A cursor or a selection on the blank would show concealed or blinked-out text.
+                let right = origin_x + (budget * metrics.width) as i32;
+                let Some((_, own)) = clipped(entry, x, x, right) else {
+                    return;
+                };
+                (entry, reach) = (own, budget);
+            }
+            let end = (col + reach as usize).min(cells.len());
+            let covered = &cells[col..end];
+            let one_ink = covered
+                .iter()
+                .all(|over| ink_over(&cells[col], over) == paint.foreground);
+            if one_ink || rendered.content == GlyphContent::Color {
+                push_run_glyph(out, x, y, entry, rendered.content, paint);
+                return;
+            }
+            for (index, over) in covered.iter().enumerate() {
+                let cell_left = origin_x + (index as u32 * metrics.width) as i32;
+                // What reaches out of the cells belongs to the outer ones.
+                let left = if index == 0 { x } else { cell_left };
+                let right = if index + 1 == covered.len() {
+                    x + entry.width as i32
+                } else {
+                    cell_left + metrics.width as i32
+                };
+                if let Some((x, entry)) = clipped(entry, x, left, right) {
+                    let color = ink_over(&cells[col], over);
+                    out.glyphs.push(GlyphQuad { x, y, entry, color });
+                }
             }
         },
         Lookup::Blank => {},
         Lookup::Missing => push_tofu(out, paint, origin_x, origin_y, metrics, budget),
+    }
+}
+
+/// The color of a cell's glyph where it lies over `over`, which is the cell itself or one beside it.
+/// A blank has its own text color, which does not matter to a glyph that spreads into it.
+fn ink_over(cell: &RowCell, over: &RowCell) -> Srgb {
+    if over.highlighted {
+        over.paint.foreground
+    } else {
+        cell.ink
     }
 }
 

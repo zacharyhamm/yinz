@@ -49,10 +49,71 @@ fn command_discovery_hook_receives_current_session_identity() {
         "original command",
         "printf '%s|%s|%s' \"$YINZ\" \"$YINZ_SESSION_NAME\" \"$RESURRECT_COMMAND\"",
         &"renamed-session".into(),
+        AMPLE_TIMEOUT,
     )
     .unwrap();
-    assert_eq!(result, "0|renamed-session|original command");
+    assert_eq!(
+        result.as_deref(),
+        Some("0|renamed-session|original command")
+    );
     assert_eq!(std::env::var_os("YINZ_SESSION_NAME"), original);
+}
+
+/// The hook reads and prints one line of text, so only a command it rewrites is split into words.
+#[test]
+fn command_discovery_hook_keeps_the_arguments_of_a_command_it_leaves_alone() {
+    let command = ["wrap", "vim", "release  notes.md"].map(str::to_owned);
+    let filtered = |script| {
+        let mut hook = Some(script);
+        let filtered = apply_post_command_hook(
+            command.to_vec(),
+            &mut hook,
+            &"session".into(),
+            AMPLE_TIMEOUT,
+        );
+        assert_eq!(hook, Some(script), "the hook still filters the next pane");
+        filtered
+    };
+    assert_eq!(filtered("echo $RESURRECT_COMMAND"), command);
+    assert_eq!(filtered("echo ignored; echo broken >&2; exit 1"), command);
+    assert_eq!(
+        filtered("echo $RESURRECT_COMMAND | sed 's/^wrap //'"),
+        ["vim", "release", "notes.md"]
+    );
+}
+
+#[test]
+fn a_command_discovery_hook_that_hangs_is_killed_with_its_children_and_not_run_again() {
+    use nix::{sys::stat::Mode, unistd::mkfifo};
+    use std::io::Read;
+
+    let folder = tempfile::tempdir().unwrap();
+    let fifo = folder.path().join("held");
+    mkfifo(&fifo, Mode::S_IRWXU).unwrap();
+    // A fifo's reader and writer wait for each other to open it. This handle is both.
+    let own_writer = File::options().read(true).write(true).open(&fifo).unwrap();
+    let mut held = File::open(&fifo).unwrap();
+    // The shell and `sleep` both inherit the fifo.
+    let script = format!("exec 3>'{}'; sleep 120 & wait", fifo.display());
+    let mut hook = Some(script.as_str());
+    let command = ["vim", "release notes.md"].map(str::to_owned).to_vec();
+
+    let filtered = apply_post_command_hook(
+        command.clone(),
+        &mut hook,
+        &"session".into(),
+        Duration::from_secs(1),
+    );
+
+    assert_eq!(filtered, command);
+    assert_eq!(hook, None, "the other panes do not wait for it again");
+    drop(own_writer);
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || closed_tx.send(held.read_to_end(&mut Vec::new())));
+    closed_rx
+        .recv_timeout(yinz_test_support::default_timeout())
+        .expect("the hook or its child is still running")
+        .unwrap();
 }
 
 fn codex_command(with_env: bool) -> RunCommand {

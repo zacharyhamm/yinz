@@ -250,6 +250,18 @@ fn build_in_real_pane(mode: &str) {
         assert!(fs::read_to_string(directory.join("build.log"))
             .unwrap()
             .contains("COMPILER-FAILED"));
+        // The pane stays, and its worker has exited, so the update can remove what it built.
+        let update = directory.parent().unwrap();
+        let operation = update.file_name().unwrap().to_str().unwrap();
+        let mut store = Store::open(&fixture.socket(), &fixture.data, operation).unwrap();
+        store.journal.source_build = true;
+        store
+            .phase(crate::live_update::journal::Phase::Failed)
+            .unwrap();
+        drop(store);
+        source_build::discard_ended(update, TIMEOUT).unwrap();
+        assert!(!snapshot.exists());
+        assert!(directory.join("build.log").is_file());
     } else {
         let error = result.unwrap_err();
         assert!(

@@ -22,6 +22,7 @@ use yinz_agent_runtime::codex::bridge_options;
 use yinz_agent_runtime::registry;
 use yinz_agent_runtime::report::route_env_from_process;
 use yinz_agent_runtime::AgentEnvironment;
+use yinz_runtime::envs::git_command;
 use yinz_runtime::errors::prelude::*;
 
 // Both peers are trusted local Codex processes, and Codex's own UI accepts the daemon's
@@ -1380,9 +1381,8 @@ fn launch_inner(
 
 /// Resolve the selected linked worktree and primary checkout through Git metadata.
 fn worktree_roots(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
-    let output = Command::new("git")
+    let output = git_command(cwd)
         .args(["rev-parse", "--path-format=absolute", "--show-toplevel"])
-        .current_dir(cwd)
         .output()
         .ok()?;
     if !output.status.success() {
@@ -1391,9 +1391,8 @@ fn worktree_roots(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
     let root = Path::new(String::from_utf8(output.stdout).ok()?.strip_suffix('\n')?)
         .canonicalize()
         .ok()?;
-    let output = Command::new("git")
+    let output = git_command(cwd)
         .args(["worktree", "list", "--porcelain", "-z"])
-        .current_dir(cwd)
         .output()
         .ok()?;
     if !output.status.success() {

@@ -22,6 +22,12 @@ pub struct ForwardBytes {
 }
 
 impl ForwardBytes {
+    fn none() -> Self {
+        ForwardBytes {
+            bytes: [0; 3],
+            len: 0,
+        }
+    }
     fn one(b0: u8) -> Self {
         ForwardBytes {
             bytes: [b0, 0, 0],
@@ -51,6 +57,12 @@ pub enum InterceptorResult {
     /// `ESC _ G` is complete: flush preceding terminal bytes before capturing the payload.
     CaptureStarted,
     Captured(Vec<u8>),
+    /// The command that was being captured ends without its terminator. A chunked upload that it
+    /// belongs to can not be completed, so it has to be dropped before the next command. The
+    /// terminal bytes come from whatever interrupted the command, and can be empty.
+    Abandoned(ForwardBytes),
+    /// A terminated command longer than `MAX_CAPTURE_LEN`, reduced to its control data.
+    Oversized(Vec<u8>),
 }
 
 /// A step of [`KittyApcInterceptor::split`]: what `advance` would have produced, with runs the
@@ -63,6 +75,10 @@ pub enum Piece<'a> {
     /// `ESC _ G` is complete: flush preceding terminal bytes before capturing the payload.
     CaptureStarted,
     Captured(Vec<u8>),
+    /// See [`InterceptorResult::Abandoned`].
+    Abandoned(ForwardBytes),
+    /// See [`InterceptorResult::Oversized`].
+    Oversized(Vec<u8>),
 }
 
 /// The interceptor driven over one read, in bulk where it can be. See
@@ -115,6 +131,8 @@ impl<'a> Iterator for Split<'_, 'a> {
                 InterceptorResult::Swallow => {},
                 InterceptorResult::CaptureStarted => return Some(Piece::CaptureStarted),
                 InterceptorResult::Captured(command) => return Some(Piece::Captured(command)),
+                InterceptorResult::Abandoned(bytes) => return Some(Piece::Abandoned(bytes)),
+                InterceptorResult::Oversized(control) => return Some(Piece::Oversized(control)),
             }
         }
         None
@@ -230,20 +248,16 @@ impl KittyApcInterceptor {
             },
             State::Capturing => self.advance_capturing(byte),
             State::CapturingEsc => match byte {
-                0x5c => {
-                    self.state = State::Ground;
-                    if self.overflowed {
-                        self.overflowed = false;
-                        self.buffer.clear();
-                        InterceptorResult::Swallow
-                    } else {
-                        InterceptorResult::Captured(std::mem::take(&mut self.buffer))
-                    }
-                },
+                0x5c => self.finish_capture(),
+                // The payload is base64, so this ESC starts a new sequence, as it does in every
+                // other APC. Otherwise a program killed during an upload hides all later output.
                 b => {
-                    self.push_capture_byte(0x1b);
-                    self.state = State::Capturing;
-                    self.advance_capturing(b)
+                    self.reset();
+                    self.state = State::Esc;
+                    match self.advance(b) {
+                        InterceptorResult::Forward(bytes) => InterceptorResult::Abandoned(bytes),
+                        _ => InterceptorResult::Abandoned(ForwardBytes::none()),
+                    }
                 },
             },
         }
@@ -254,51 +268,39 @@ impl KittyApcInterceptor {
                 self.state = State::CapturingEsc;
                 InterceptorResult::Swallow
             },
-            0x9c => {
-                self.state = State::Ground;
-                if self.overflowed {
-                    self.overflowed = false;
-                    self.buffer.clear();
-                    InterceptorResult::Swallow
-                } else {
-                    InterceptorResult::Captured(std::mem::take(&mut self.buffer))
-                }
-            },
+            0x9c => self.finish_capture(),
             0x18 | 0x1a => {
-                self.state = State::Ground;
-                self.buffer.clear();
-                self.overflowed = false;
-                InterceptorResult::Forward(ForwardBytes::one(byte))
+                self.reset();
+                InterceptorResult::Abandoned(ForwardBytes::one(byte))
             },
             b => {
-                self.push_capture_byte(b);
+                self.push_capture_bytes(&[b]);
                 InterceptorResult::Swallow
             },
         }
     }
-    /// `push_capture_byte` for each byte of `run`, which overflows on byte
-    /// `MAX_CAPTURE_LEN + 1` and ignores everything after an overflow.
-    fn push_capture_bytes(&mut self, run: &[u8]) {
-        if self.overflowed || run.is_empty() {
-            return;
+    fn finish_capture(&mut self) -> InterceptorResult {
+        self.state = State::Ground;
+        let command = std::mem::take(&mut self.buffer);
+        if std::mem::take(&mut self.overflowed) {
+            InterceptorResult::Oversized(command)
+        } else {
+            InterceptorResult::Captured(command)
         }
-        if self.buffer.len() + run.len() > MAX_CAPTURE_LEN {
-            self.overflowed = true;
-            self.buffer.clear();
-            return;
-        }
-        self.buffer.extend_from_slice(run);
     }
-    fn push_capture_byte(&mut self, byte: u8) {
+    /// Overflows on byte `MAX_CAPTURE_LEN + 1`. From then on only the control data is kept, with
+    /// the `;` behind it, and everything up to the end of the command is ignored.
+    fn push_capture_bytes(&mut self, run: &[u8]) {
         if self.overflowed {
             return;
         }
-        if self.buffer.len() == MAX_CAPTURE_LEN {
+        let room = MAX_CAPTURE_LEN - self.buffer.len();
+        self.buffer.extend_from_slice(&run[..run.len().min(room)]);
+        if run.len() > room {
             self.overflowed = true;
-            self.buffer.clear();
-            return;
+            let control_end = memchr::memchr(b';', &self.buffer).map_or(0, |index| index + 1);
+            self.buffer.truncate(control_end);
         }
-        self.buffer.push(byte);
     }
 }
 

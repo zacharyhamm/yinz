@@ -462,7 +462,8 @@ pub enum Hooks {
         #[clap(long)]
         dry_run: bool,
     },
-    /// Remove the hook entries and the script.
+    /// Remove the hook entries. Without `--project`, also remove the script that
+    /// every project install shares.
     Uninstall {
         #[clap(long, value_name = "AGENT_OR_PLUGIN", help = format!("{HOOK_AGENT_HELP} Project operations default to Claude."))]
         agent: Option<String>,
@@ -528,8 +529,9 @@ pub enum PtyHosts {
         /// supervisor on the local one.
         ///
         /// If a session is still attached to the pane, the broker first asks
-        /// whether that session is there, which can take 15 seconds. The pane is
-        /// adopted if there is no answer.
+        /// whether that session is there, which can take 15 seconds, or a few
+        /// minutes if output is stuck on its link. The pane is adopted if there
+        /// is no answer.
         #[clap(long)]
         host: Option<String>,
         /// Session to adopt the pane into. Defaults to the current session.
@@ -1987,6 +1989,7 @@ pub enum CliAction {
     /// Dumps the viewport and optionally scrollback of a pane to a file or STDOUT
     DumpScreen {
         /// File path to dump the pane content to. If omitted, prints to STDOUT.
+        /// With --remote, the file is written on the remote host.
         #[clap(long, value_parser)]
         path: Option<PathBuf>,
 

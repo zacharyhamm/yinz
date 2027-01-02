@@ -6198,7 +6198,7 @@ impl App {
                 && !animated
                 && preedit.is_none()
                 && self.drawn_prediction.is_none()
-                && !self.has_selection()
+                && !self.has_local_selection()
                 && !self.state.geometry().panes.iter().any(|pane| pane.popup()),
         }
     }
@@ -6718,6 +6718,9 @@ impl App {
                 } else if middle_paste {
                     self.paste_from(self.middle_click_target)?;
                 } else if self.mouse_mode {
+                    if left_press {
+                        self.tie_copy_to_highlight();
+                    }
                     // Grid transitions identify one button. Motion still reports all held buttons.
                     let held = self.buttons;
                     if !pressed

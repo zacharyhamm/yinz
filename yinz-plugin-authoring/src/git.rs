@@ -59,14 +59,7 @@ fn git(directory: Option<&Path>, args: &[&str], cancel: &AtomicBool) -> Result<S
         .env("DISPLAY", "yinz-noninteractive")
         .args(args);
     // Repository environment overrides must not redirect our writes to a user's checkout.
-    for variable in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    ] {
+    for variable in yinz_runtime::envs::GIT_REPOSITORY_ENV_KEYS {
         command.env_remove(variable);
     }
     if let Some(directory) = directory {

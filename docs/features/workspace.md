@@ -118,7 +118,9 @@ You can also [move panes and tabs between sessions](sessions.md#move-running-wor
   copy a URL or duplicate an agent. If a program takes the click, try
   the frame. By default Yinz keeps the menu available over agents.
 - **Follow a path.** `Alt`-click a highlighted path like `./src/main.rs:42`
-  to open the file at that line. Directories open in a file browser.
+  in a local pane to open the file at that line, or right-click it and choose
+  **Open**. Directories open in a file browser. Paths in remote panes aren't
+  highlighted.
   For a web address, choose **Open URL** to open it on the client machine.
 
 ### Find a file

@@ -246,3 +246,49 @@ fn tab_group_toggle_preserves_floating_fullscreen() {
         assert_eq!(floating_pane_geom(&tab, floating), original_geom);
     }
 }
+
+/// The tab shrinks a fullscreen pane to lay itself out and grows it back. The program hears of no
+/// new size, so it would not draw its screen again or put its cursor back.
+#[test]
+fn tab_group_toggle_keeps_the_cursor_of_a_fullscreen_program() {
+    let size = Size {
+        cols: 100,
+        rows: 30,
+    };
+    let mut tab = create_new_tab(size, false);
+    let client = ClientId::new(1);
+    let terminal = TerminalId::new(1);
+    tab.set_tab_group_count(2).unwrap();
+    let (layout, plugin) = bar_layout(2, false);
+    tab.override_layout(
+        layout,
+        vec![],
+        None,
+        None,
+        vec![],
+        vec![],
+        HashMap::from([(plugin, vec![PluginId::new(1)])]),
+        true,
+        true,
+        client,
+        None,
+    )
+    .unwrap();
+    split_horizontally(&mut tab, PaneId::Terminal(TerminalId::new(2)));
+    tab.focus_pane_with_id(PaneId::Terminal(terminal), false, false, client)
+        .unwrap();
+    tab.toggle_active_pane_no_ui_fullscreen(client);
+    tab.handle_pty_bytes(terminal, b"\x1b[?1049h\x1b[28;5H".to_vec())
+        .unwrap();
+    let cursor = |tab: &Tab| {
+        tab.get_pane_with_id(PaneId::Terminal(terminal))
+            .unwrap()
+            .cursor_coordinates(Some(client))
+    };
+    assert_eq!(cursor(&tab), Some((4, 27, true)));
+    for enabled in [false, true] {
+        tab.update_tab_groups(enabled).unwrap();
+        assert_eq!(tab.get_viewport().y, if enabled { 2 } else { 1 });
+        assert_eq!(cursor(&tab), Some((4, 27, true)));
+    }
+}

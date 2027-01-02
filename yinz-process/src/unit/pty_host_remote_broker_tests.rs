@@ -1072,6 +1072,9 @@ fn a_connection_that_just_ends_is_not_a_terminate() {
     );
 }
 
+/// Instead of `WIRE_WRITE_TIMEOUT`, for the tests that wait for a write to fail.
+const SHORT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[test]
 fn stalled_output_and_control_writes_close_the_wire_and_wake_its_reader() {
     use nix::sys::socket::{setsockopt, sockopt::SndBuf};
@@ -1088,15 +1091,19 @@ fn stalled_output_and_control_writes_close_the_wire_and_wake_its_reader() {
         let writing = thread::spawn(move || {
             let started = Instant::now();
             let result = if output {
-                send_output(&wire, &vec![b'x'; MAX_STREAM_PAYLOAD * 4])
-            } else {
-                send(
+                send_output(
                     &wire,
-                    &BrokerToServerMsg::AgentReport {
-                        kind: "codex".to_owned(),
-                        json: "x".repeat(MAX_STREAM_PAYLOAD * 4),
-                    },
+                    &vec![b'x'; MAX_STREAM_PAYLOAD * 4],
+                    SHORT_WRITE_TIMEOUT,
                 )
+            } else {
+                let report = BrokerToServerMsg::AgentReport {
+                    kind: "codex".to_owned(),
+                    json: "x".repeat(MAX_STREAM_PAYLOAD * 4),
+                };
+                write_wire(&wire, SHORT_WRITE_TIMEOUT, |writer| {
+                    protocol::write_control(writer, &report)
+                })
             };
             let elapsed = started.elapsed();
             // A failed partial frame must never be followed by another frame.
@@ -1110,7 +1117,7 @@ fn stalled_output_and_control_writes_close_the_wire_and_wake_its_reader() {
         writing.join().unwrap();
         let (result, elapsed, next) = done.unwrap();
         assert!(result.is_err());
-        assert!(elapsed < WIRE_WRITE_TIMEOUT + Duration::from_secs(2));
+        assert!(elapsed < SHORT_WRITE_TIMEOUT + Duration::from_secs(2));
         assert!(next.is_err());
         assert_eq!(read.unwrap().unwrap(), 0);
         reading.join().unwrap();
@@ -1133,6 +1140,96 @@ fn a_frame_rejected_before_writing_keeps_the_wire_open() {
     send(&wire, &BrokerToServerMsg::Released).unwrap();
     let frame = protocol::read_frame(&mut peer).unwrap().unwrap();
     assert!(matches!(frame, protocol::Frame::Control(_)));
+}
+
+#[test]
+fn output_to_a_slow_but_steady_reader_keeps_the_wire_open() {
+    use std::time::Duration;
+
+    const FRAMES: usize = 5;
+    // The default send buffer, as on an accepted connection: Linux calls a full one writable only
+    // after most of it has drained, which takes this reader about four seconds.
+    let (mut peer, socket) = UnixStream::pair().unwrap();
+    let reading = thread::spawn(move || {
+        // About 40 KB/s. Scheduling can only slow it down, which the limits leave ample room for.
+        let mut buf = [0; 4096];
+        while peer.read(&mut buf).is_ok_and(|n| n > 0) {
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let wire: Wire = Arc::new(Mutex::new(socket));
+    for frame in 0..FRAMES {
+        send_output(&wire, &[b'x'; MAX_STREAM_PAYLOAD], WIRE_WRITE_TIMEOUT)
+            .unwrap_or_else(|error| panic!("frame {frame} broke a healthy wire: {error:#}"));
+    }
+    wire.lock()
+        .unwrap()
+        .shutdown(std::net::Shutdown::Both)
+        .unwrap();
+    reading.join().unwrap();
+}
+
+/// Three busy panes on a 128 kbit/s link, where `sshd` comes back for more of each every 25
+/// seconds: see `WIRE_WRITE_TIMEOUT`.
+#[test]
+fn output_to_a_reader_that_shares_a_slow_link_keeps_the_wire_open() {
+    use std::time::Duration;
+
+    // Times over `SPEED_UP`, which leaves more than three seconds for a late reader.
+    const SPEED_UP: u32 = 10;
+    const BURST: usize = 128 * 1024;
+    // The send buffer takes the first three, and each burst two more.
+    const FRAMES: usize = 7;
+    let (mut peer, socket) = UnixStream::pair().unwrap();
+    let reading = thread::spawn(move || {
+        let mut buf = vec![0; BURST];
+        loop {
+            thread::sleep(Duration::from_secs(25) / SPEED_UP);
+            if peer.read_exact(&mut buf).is_err() {
+                break;
+            }
+        }
+    });
+    let wire: Wire = Arc::new(Mutex::new(socket));
+    for frame in 0..FRAMES {
+        send_output(
+            &wire,
+            &[b'x'; MAX_STREAM_PAYLOAD],
+            WIRE_WRITE_TIMEOUT / SPEED_UP,
+        )
+        .unwrap_or_else(|error| panic!("frame {frame} broke a healthy wire: {error:#}"));
+    }
+    wire.lock()
+        .unwrap()
+        .shutdown(std::net::Shutdown::Both)
+        .unwrap();
+    reading.join().unwrap();
+}
+
+/// Linux does not report a full socket as writable until most of it has drained.
+#[test]
+fn a_full_wire_takes_more_as_soon_as_its_peer_has_read_some() {
+    use nix::sys::socket::{send as send_now, MsgFlags};
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+
+    const CHUNK: usize = 32 * 1024;
+    let (mut peer, socket) = UnixStream::pair().unwrap();
+    while send_now(socket.as_raw_fd(), &[b'x'; CHUNK], MsgFlags::MSG_DONTWAIT).is_ok() {}
+    let reading = thread::spawn(move || {
+        // Lets the writer find the wire full. If it comes later than this, it has room at once.
+        thread::sleep(Duration::from_millis(300));
+        let read = peer.read(&mut [0; CHUNK]).unwrap();
+        (peer, read)
+    });
+    let sent = send_output(
+        &Arc::new(Mutex::new(socket)),
+        b"more",
+        yinz_test_support::default_timeout(),
+    );
+    let (_peer, read) = reading.join().unwrap();
+    assert!(read > 0);
+    sent.expect("a peer that had read some counted as stalled");
 }
 
 #[test]
@@ -1165,6 +1262,7 @@ fn partial_progress_does_not_extend_a_remote_frames_write_deadline() {
         let result = send_output(
             &Arc::new(Mutex::new(socket)),
             &vec![b'x'; MAX_STREAM_PAYLOAD],
+            SHORT_WRITE_TIMEOUT,
         );
         done_tx.send((result, started.elapsed())).unwrap();
     });
@@ -1176,7 +1274,7 @@ fn partial_progress_does_not_extend_a_remote_frames_write_deadline() {
     let (result, elapsed) = done.unwrap();
     assert!(received > 4096, "the peer never made partial progress");
     assert!(result.is_err(), "slow progress renewed the write deadline");
-    assert!(elapsed < WIRE_WRITE_TIMEOUT + Duration::from_secs(2));
+    assert!(elapsed < SHORT_WRITE_TIMEOUT + Duration::from_secs(2));
 }
 
 #[test]
@@ -1199,7 +1297,7 @@ fn stalled_remote_output_detaches_keeps_draining_and_replays_on_resume() {
     let registry = Arc::new(PaneRegistry::new());
     registry.insert(session.clone());
     let old_generation = session.attach(Arc::new(Mutex::new(socket)), None);
-    start_output_pump(session.clone()).unwrap();
+    start_output_pump_with_timeout(session.clone(), SHORT_WRITE_TIMEOUT).unwrap();
     let bytes = vec![b'x'; MAX_STREAM_PAYLOAD * 8];
     let output = bytes.clone();
     let producing = thread::spawn(move || {
@@ -1218,7 +1316,7 @@ fn stalled_remote_output_detaches_keeps_draining_and_replays_on_resume() {
     let resuming = thread::spawn(move || {
         let wire = Arc::new(Mutex::new(socket));
         let (session, generation) = claim_pane(&registry, &wire, "token", None)?;
-        catch_up_and_attach(&session, &wire, 0, generation)?;
+        catch_up_and_attach(&session, &wire, 0, generation, WIRE_WRITE_TIMEOUT)?;
         anyhow::Ok((session, generation))
     });
     assert_eq!(
@@ -1275,8 +1373,9 @@ fn an_overrun_during_catch_up_reports_the_gap_before_the_surviving_output() {
     assert!(session.append_output(&initial).is_none());
     let generation = session.try_begin_attach(&wire, None).unwrap();
     let broker_session = session.clone();
-    let broker =
-        std::thread::spawn(move || catch_up_and_attach(&broker_session, &wire, 0, generation));
+    let broker = std::thread::spawn(move || {
+        catch_up_and_attach(&broker_session, &wire, 0, generation, WIRE_WRITE_TIMEOUT)
+    });
 
     let resumed = protocol::read_frame(&mut ours).unwrap().unwrap();
     assert_eq!(
@@ -1833,6 +1932,7 @@ mod silent_link_loss {
         registry: Arc<PaneRegistry>,
         session: Arc<PaneSession>,
         slave: std::fs::File,
+        replay_timeout: Duration,
         _control_peer: UnixStream,
     }
 
@@ -1853,6 +1953,7 @@ mod silent_link_loss {
                 registry,
                 session,
                 slave: pty.slave.into(),
+                replay_timeout: WIRE_WRITE_TIMEOUT,
                 _control_peer: control_peer,
             }
         }
@@ -1880,12 +1981,14 @@ mod silent_link_loss {
                 .set_read_timeout(Some(yinz_test_support::default_timeout()))
                 .unwrap();
             let registry = self.registry.clone();
+            let replay_timeout = self.replay_timeout;
             let served = thread::spawn(move || {
-                serve_connection(
+                serve_connection_with_timeout(
                     theirs,
                     std::path::Path::new("/nonexistent"),
                     &registry,
                     None,
+                    replay_timeout,
                 )
             });
             let mut peer = Peer {
@@ -2334,7 +2437,8 @@ mod silent_link_loss {
 
     #[test]
     fn a_session_that_stops_reading_the_replay_loses_the_pane() {
-        let broker = Broker::lost_by_the_laptop();
+        let mut broker = Broker::lost_by_the_laptop();
+        broker.replay_timeout = SHORT_WRITE_TIMEOUT;
         let (stalled, answer) = broker.ask(resume_request(Some("desktop")));
         assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
         let _ = stalled.served.join().unwrap();

@@ -3375,6 +3375,8 @@ impl TryFrom<yinz_types::input::actions::Action>
                 retain_existing_plugin_panes,
                 apply_only_to_active_tab,
                 unresolved_layout,
+                // Only the process that read the configuration writes it.
+                layout_source: _,
             } => ActionType::OverrideLayout(OverrideLayoutAction {
                 tabs: tabs
                     .into_iter()
@@ -4568,6 +4570,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
                             cwd: unresolved.cwd.map(PathBuf::from),
                         }
                     }),
+                    layout_source: None,
                 })
             },
             ActionType::QueryTabNames(_) => Ok(yinz_types::input::actions::Action::QueryTabNames),

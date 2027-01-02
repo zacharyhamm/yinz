@@ -962,6 +962,11 @@ fn feed_kitty_bytes(
             InterceptorResult::Captured(cmd) => {
                 grid.handle_kitty_apc(&cmd);
             },
+            InterceptorResult::Abandoned(forwarded) => {
+                grid.abandon_kitty_apc();
+                vte_parser.advance(grid, forwarded.as_slice());
+            },
+            InterceptorResult::Oversized(control) => grid.reject_oversized_kitty_apc(&control),
         }
     }
 }
@@ -1408,6 +1413,7 @@ fn xtgettcap_dcs_payload_is_bounded_and_recovers() {
     assert_dcs_payload_is_bounded(b"\x1bP+q", BufferedDcs::Xtgettcap);
 }
 
+mod alternate_resize;
 mod app_replay;
 mod application_baseline;
 mod bounded_scrollback;
@@ -1435,6 +1441,7 @@ mod redraw_scrollback;
 mod resize_after_clear;
 mod row_shifts;
 mod scroll_region_and_forwarding;
+mod scrolled_serialization;
 mod search;
 mod sixel_and_ui;
 mod synchronized_output;

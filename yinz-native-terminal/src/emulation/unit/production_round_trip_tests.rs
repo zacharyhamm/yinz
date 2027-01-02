@@ -528,6 +528,9 @@ mod scene {
                         self.grids[pane].handle_kitty_apc(&command);
                     },
                     InterceptorResult::Swallow | InterceptorResult::CaptureStarted => {},
+                    InterceptorResult::Abandoned(_) | InterceptorResult::Oversized(_) => {
+                        unreachable!("every graphics command here is complete")
+                    },
                 }
             }
         }

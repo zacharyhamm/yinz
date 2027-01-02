@@ -191,6 +191,7 @@ fn an_unresolved_override_is_written_with_every_field() {
             retain_existing_plugin_panes: true,
             apply_only_to_active_tab: true,
             unresolved_layout: Some(unresolved),
+            layout_source: None,
         }] = bound.as_slice()
         else {
             panic!("{bound:?}");
@@ -211,6 +212,55 @@ fn an_unresolved_override_is_written_with_every_field() {
         assert_eq!(dir.parse(&sent).keybinds, config.keybinds, "{sent}");
         dir.write("layouts/compact.kdl", BROKEN);
         std::fs::remove_file(&absolute).unwrap();
+    }
+}
+
+/// A loaded override is written as the line that it was read from. Its tabs do not say which
+/// layout they came from, nor that the layout's own tab name hides one given with the action.
+#[test]
+fn a_loaded_override_is_written_as_its_line() {
+    let dir = Dir::new();
+    dir.write("layouts/dev.kdl", TAB_LAYOUT);
+    dir.write("layouts/default.kdl", TAB_LAYOUT);
+    let absolute = dir.path("absolute.kdl");
+    std::fs::write(&absolute, TAB_LAYOUT).unwrap();
+    let every_field = |layout: &str| {
+        format!(
+            "layout {layout:?}; name \"n\"; cwd \"/tmp\"; retain_existing_terminal_panes true; \
+             retain_existing_plugin_panes true; apply_only_to_active_tab true"
+        )
+    };
+    for (line, default_layout) in [
+        (every_field("dev"), None),
+        (every_field(absolute.to_str().unwrap()), None),
+        ("layout \"dev\"".to_owned(), None),
+        // No `layout`: the default one, which the line keeps following.
+        ("name \"n\"; cwd \"/tmp\"".to_owned(), None),
+        ("name \"n\"".to_owned(), Some("dev")),
+        // Without a child this would be the bare override, which opens nothing.
+        ("apply_only_to_active_tab false".to_owned(), Some("dev")),
+    ] {
+        let mut text = bound_to(&format!("OverrideLayout {{ {line}; }}"));
+        if let Some(name) = default_layout {
+            text.insert_str(0, &format!("default_layout {name:?}\n"));
+        }
+        let config = dir.parse(&text);
+        assert!(is_loaded(&key(&config, 'd').unwrap()), "{line}");
+        let written = config.to_string(false).unwrap();
+        for part in line.split("; ") {
+            assert_eq!(written.matches(part).count(), 2, "{part}: {written}");
+        }
+        let named = written.matches(" layout \"").count();
+        assert_eq!(named, if line.contains("layout \"") { 2 } else { 0 });
+        for text in [
+            written,
+            config.to_transfer_string(Some(&dir.layouts())).unwrap(),
+        ] {
+            let again = dir.parse(&text);
+            assert_eq!(again.keybinds, config.keybinds, "{text}");
+            assert_eq!(again.context_menu, config.context_menu, "{text}");
+        }
+        editor::document(&config).unwrap();
     }
 }
 
@@ -407,10 +457,13 @@ fn a_transfer_keeps_what_was_loaded_and_what_was_not() {
     }
     // Loaded from the session's folder before an option named another one. `compact` must not
     // become the builtin layout.
-    for name in ["dev", "compact"] {
+    for (action, name) in ["NewTab", "OverrideLayout"]
+        .into_iter()
+        .flat_map(|action| [(action, "dev"), (action, "compact")])
+    {
         let dir = Dir::new();
         dir.write(&format!("layouts/{name}.kdl"), TAB_LAYOUT);
-        let action = format!("NewTab {{ layout {name:?}; }}");
+        let action = format!("{action} {{ layout {name:?}; }}");
         let mut config = dir.parse(&bound_to(&action));
         config.options.layout_dir = Some(dir.path("other"));
         assert!(is_loaded(&key(&config, 'd').unwrap()));
@@ -418,6 +471,42 @@ fn a_transfer_keeps_what_was_loaded_and_what_was_not() {
         let received = dir.parse(&sent);
         assert_eq!(received.keybinds, config.keybinds, "{sent}");
         assert_eq!(received.context_menu, config.context_menu, "{sent}");
+    }
+}
+
+/// The receiver knows only the options that came out of every layer. An override read in an
+/// earlier one names the default layout or the folder of that layer.
+#[test]
+fn a_transfer_keeps_an_override_loaded_before_a_later_layer() {
+    for (line, before, after) in [
+        (r#"name "n""#, r#"default_layout "dev""#, "default_layout"),
+        (r#"layout "dev""#, "layout_dir", "layout_dir"),
+    ] {
+        let dir = Dir::new();
+        dir.write("other/dev.kdl", TAB_LAYOUT);
+        dir.write("layouts/dev.kdl", "layout { pane; pane; }");
+        dir.write("layouts/work.kdl", "layout { pane; pane; }");
+        std::fs::create_dir(dir.path("empty")).unwrap();
+        let before = if before == "layout_dir" {
+            dir.configured()
+        } else {
+            dir.write("layouts/dev.kdl", TAB_LAYOUT);
+            format!("{before}\n")
+        };
+        let action = format!("OverrideLayout {{ {line}; }}");
+        let config = dir.parse(&format!("{before}{}", bound_to(&action)));
+        let later = match after {
+            "layout_dir" => format!("layout_dir {:?}", dir.path("empty")),
+            _ => "default_layout \"work\"".to_owned(),
+        };
+        let config = Config::from_kdl_in(&later, Some(config), Some(&dir.layouts())).unwrap();
+        assert!(is_loaded(&key(&config, 'd').unwrap()), "{line}");
+        let sent = config.to_transfer_string(Some(&dir.layouts())).unwrap();
+        let received = dir.parse(&sent);
+        for actions in [key(&received, 'd').unwrap(), item(&received)] {
+            assert!(is_loaded(&actions), "{sent}");
+        }
+        assert_eq!(received.options, config.options, "{sent}");
     }
 }
 
@@ -438,25 +527,22 @@ fn a_transfer_keeps_the_source_when_the_optional_swap_is_a_directory() {
 
 #[test]
 fn a_transfer_does_not_take_another_layout_of_the_same_name() {
-    let dir = Dir::new();
-    dir.write(
-        "layouts/dev.kdl",
-        "layout { tab name=\"wrong\" { pane; }; }",
-    );
-    dir.write("other/dev.kdl", TAB_LAYOUT);
-    let text = format!(
-        "{}{}",
-        dir.configured(),
-        bound_to(r#"NewTab { layout "dev"; }"#)
-    );
-    let config = dir.parse(&text);
-    assert!(is_loaded(&key(&config, 'd').unwrap()));
-    dir.remove("other/dev.kdl");
-    let sent = config.to_transfer_string(Some(&dir.layouts())).unwrap();
-    assert!(
-        is_unresolved(&key(&dir.parse(&sent), 'd').unwrap()),
-        "{sent}"
-    );
+    for action in NAMED {
+        let dir = Dir::new();
+        dir.write(
+            "layouts/dev.kdl",
+            "layout { tab name=\"wrong\" { pane; }; }",
+        );
+        dir.write("other/dev.kdl", TAB_LAYOUT);
+        let config = dir.parse(&format!("{}{}", dir.configured(), bound_to(action)));
+        assert!(is_loaded(&key(&config, 'd').unwrap()));
+        dir.remove("other/dev.kdl");
+        let sent = config.to_transfer_string(Some(&dir.layouts())).unwrap();
+        assert!(
+            is_unresolved(&key(&dir.parse(&sent), 'd').unwrap()),
+            "{sent}"
+        );
+    }
 }
 
 #[test]
@@ -464,12 +550,14 @@ fn only_a_transfer_notes_how_a_layout_was_read() {
     let dir = Dir::new();
     dir.write("layouts/dev.kdl", TAB_LAYOUT);
     let layouts = dir.layouts();
-    let loaded = dir.parse(&bound_to(r#"NewTab { layout "dev"; }"#));
-    // No option names another folder, so the reader finds the layout by itself.
-    assert_eq!(
-        loaded.to_transfer_string(Some(&layouts)).unwrap(),
-        loaded.to_string(false).unwrap()
-    );
+    for action in NAMED {
+        let loaded = dir.parse(&bound_to(action));
+        // No option names another folder, so the reader finds the layout by itself.
+        assert_eq!(
+            loaded.to_transfer_string(Some(&layouts)).unwrap(),
+            loaded.to_string(false).unwrap()
+        );
+    }
     let unresolved = dir.parse(&bound_to(r#"NewTab { layout "gone"; }"#));
     assert!(unresolved
         .to_transfer_string(Some(&layouts))

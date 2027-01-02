@@ -355,6 +355,7 @@ fn override_layout(tabs: Vec<Swaps>) -> Action {
         retain_existing_plugin_panes: false,
         apply_only_to_active_tab: true,
         unresolved_layout: None,
+        layout_source: None,
     }
 }
 
@@ -387,6 +388,34 @@ pub(super) fn action_events(action: &Action) -> [Event; 4] {
             ..Default::default()
         }),
     ]
+}
+
+/// Where a loaded override came from is a host path. No codec may carry it.
+#[test]
+fn a_plugin_never_receives_the_source_of_a_loaded_override() {
+    use yinz_types::input::actions::LayoutSource;
+    let bare = override_layout(vec![(None, None)]);
+    let mut loaded = bare.clone();
+    let Action::OverrideLayout { layout_source, .. } = &mut loaded else {
+        unreachable!()
+    };
+    *layout_source = Some(LayoutSource {
+        reference: Default::default(),
+        is_default: false,
+    });
+    for (loaded, bare) in [
+        (loaded.clone(), bare.clone()),
+        (confirmed(loaded), confirmed(bare)),
+    ] {
+        for (event, expected) in action_events(&loaded).iter().zip(&action_events(&bare)) {
+            assert_ne!(event, expected);
+            assert_eq!(
+                encode_event(event).unwrap(),
+                encode_event(expected).unwrap()
+            );
+            crate::postcard::tests::events::round_trip(event, expected).unwrap();
+        }
+    }
 }
 
 /// Actions that plain JSON cannot carry, each with the action that plugins receive.

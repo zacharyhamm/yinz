@@ -3998,6 +3998,7 @@ fn cursor_trail_setting_toggle_preserves_retained_rows_and_paces_until_settled()
         CursorSnapshot {
             row: 0,
             col: 1,
+            cols: 1,
             visible: true,
             shape: CursorShape::Block,
             color,
@@ -4011,6 +4012,7 @@ fn cursor_trail_setting_toggle_preserves_retained_rows_and_paces_until_settled()
         CursorSnapshot {
             row: 3,
             col: 18,
+            cols: 1,
             visible: true,
             shape: CursorShape::Block,
             color,
@@ -4300,6 +4302,7 @@ fn cursor_trail_cleared_frame_resets_without_cross_screen_streak() {
         CursorSnapshot {
             row,
             col,
+            cols: 1,
             visible: true,
             shape: CursorShape::Block,
             color,
@@ -4321,6 +4324,7 @@ fn cursor_trail_cleared_frame_resets_without_cross_screen_streak() {
         CursorSnapshot {
             row,
             col,
+            cols: 1,
             visible: true,
             shape: CursorShape::Block,
             color,
@@ -4347,6 +4351,7 @@ fn cursor_trail_cleared_frame_resets_without_cross_screen_streak() {
         CursorSnapshot {
             row,
             col,
+            cols: 1,
             visible: true,
             shape: CursorShape::Block,
             color,
@@ -13751,7 +13756,7 @@ mod deferred_paste {
                 assert_eq!(app.selected_text().as_deref(), Some("source content"));
             }
             app.paste().unwrap();
-            assert!(!app.has_selection());
+            assert!(!app.has_local_selection());
         }
     }
 

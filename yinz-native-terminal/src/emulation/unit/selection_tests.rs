@@ -61,17 +61,17 @@ fn hidden_cells_are_copied_as_blanks() {
     let range = Selection::at(0, 1).extended_to(2, 7);
     let mut local = selected(&state, range);
     // The wide character is only half hidden, and cannot be copied in part.
-    local.hide(vec![(1..3, 3..6)]);
+    local.hide(state.screen(), vec![(1..3, 3..6)]);
     let text = "bcdefgh\nab    gh\nabc   gh";
     assert_eq!(local.text(state.screen()).as_deref(), Some(text));
     // A resize keeps the text of the old frame, with what was hidden there.
     local.resizing(&state, 3, 12);
-    local.hide(Vec::new());
+    local.hide(state.screen(), Vec::new());
     assert_eq!(local.text(state.screen()).as_deref(), Some(text));
     local.start(&state, 0, 0);
     local.extend(0, 1);
     assert_eq!(local.text(state.screen()).as_deref(), Some("ab"));
-    local.hide(vec![(0..1, 0..1)]);
+    local.hide(state.screen(), vec![(0..1, 0..1)]);
     local
         .apply_frame(&mut state, &wrapped_frame(3, 12, "other"))
         .unwrap();
@@ -371,6 +371,283 @@ fn unchanged_grid_does_not_freeze_an_ordinary_selection() {
         .unwrap();
     assert_eq!(local.text(state.screen()).as_deref(), Some("new!"));
     assert!(local.captured.is_none());
+}
+
+/// A selection whose drag ended.
+fn released(state: &TerminalState, range: Selection) -> LocalSelection {
+    let mut local = selected(state, range);
+    local.finalize_selection(state);
+    local
+}
+
+#[test]
+fn a_released_selection_keeps_its_text_and_highlights_nothing_else() {
+    use yinz_types::structured_render::{FrameBuilder, ShiftEntry, ShiftRecord};
+    let range = Selection::at(1, 2).extended_to(1, 5);
+    let paint = |p: &mut Painter| {
+        p.text(0, 0, "first");
+        p.text(1, 0, "> old! <");
+        p.text(2, 0, "last");
+    };
+    for update in [
+        "rewritten",
+        "scrolled",
+        "cleared",
+        "a repaint of other text",
+        "the same text",
+        "another row",
+        "beside it",
+    ] {
+        let mut state = Painter::state(3, 10, paint);
+        let mut local = released(&state, range);
+        let frame = match update {
+            "rewritten" => Painter::frame(3, 10, |p| p.text(1, 2, "new!")),
+            "scrolled" => {
+                let mut builder = FrameBuilder::new(10, 3, 1);
+                builder.push_shifts(&ShiftRecord {
+                    entries: vec![ShiftEntry {
+                        x: 0,
+                        y: 0,
+                        cols: 10,
+                        rows: 3,
+                        lines: 1,
+                    }],
+                });
+                builder.finish()
+            },
+            "cleared" => {
+                let mut builder = FrameBuilder::new(10, 3, 1);
+                builder.set_clear(true);
+                builder.finish()
+            },
+            "a repaint of other text" => wrapped_frame(3, 10, "0123456789abcdefghij"),
+            "the same text" => Painter::frame(3, 10, |p| {
+                p.full_repaint();
+                paint(p);
+            }),
+            "another row" => Painter::frame(3, 10, |p| p.text(2, 0, "more")),
+            _ => Painter::frame(3, 10, |p| p.text(1, 0, "*")),
+        };
+        local.apply_frame(&mut state, &frame).unwrap();
+        let kept = ["the same text", "another row", "beside it"].contains(&update);
+        assert_eq!(local.range(), kept.then_some(range), "{update}");
+        assert_eq!(local.text(state.screen()).as_deref(), Some("old!"));
+        // A highlight that is gone does not come back by itself.
+        let again = Painter::frame(3, 10, |p| {
+            p.full_repaint();
+            paint(p);
+        });
+        local.apply_frame(&mut state, &again).unwrap();
+        assert_eq!(local.range(), kept.then_some(range), "{update}");
+        assert_eq!(local.text(state.screen()).as_deref(), Some("old!"));
+        local.clear();
+        assert_eq!(local.text(state.screen()), None);
+    }
+}
+
+/// Copy must not follow the output once no drag is going on, however it ended.
+#[test]
+fn a_cancelled_drag_keeps_its_text() {
+    let mut state = Painter::state(3, 80, |p| p.text(0, 0, "old!"));
+    let mut local = selected(&state, Selection::at(0, 0).extended_to(0, 3));
+    local.cancel_drag(&state);
+    local
+        .apply_frame(&mut state, &wrapped_frame(3, 80, "new!"))
+        .unwrap();
+    assert_eq!(local.text(state.screen()).as_deref(), Some("old!"));
+    assert_eq!(local.range(), None);
+    // A later cancel has no drag to end.
+    local.cancel_drag(&state);
+    assert_eq!(local.text(state.screen()).as_deref(), Some("old!"));
+}
+
+#[test]
+fn what_hides_cells_later_changes_only_the_highlight_of_a_released_selection() {
+    let state = screen(|p| p.text(0, 0, "abcdefgh"));
+    let range = Selection::at(0, 1).extended_to(0, 4);
+    for (before, after, text) in [
+        (vec![], vec![(0..1, 2..4)], "bcde"),
+        (vec![(0..1, 2..4)], vec![], "b  e"),
+    ] {
+        let mut local = selected(&state, range);
+        local.hide(state.screen(), before.clone());
+        local.finalize_selection(&state);
+        local.hide(state.screen(), before);
+        assert_eq!(local.range(), Some(range));
+        // Cells that are not selected make no difference.
+        let mut elsewhere = local.hidden.clone();
+        elsewhere.push((1..2, 0..9));
+        local.hide(state.screen(), elsewhere);
+        assert_eq!(local.range(), Some(range));
+        local.hide(state.screen(), after);
+        assert_eq!(local.range(), None);
+        assert_eq!(local.text(state.screen()).as_deref(), Some(text));
+    }
+}
+
+#[test]
+fn a_released_selection_across_panes_is_highlighted_while_its_text_stays() {
+    use yinz_types::structured_render::{GeometryRecord, PaneRect, PANE_FOCUSED, PANE_SELECTABLE};
+    let panes = |focused: usize| GeometryRecord {
+        panes: (0..2)
+            .map(|index| PaneRect {
+                x: index * 5,
+                cols: 5,
+                rows: 3,
+                flags: PANE_SELECTABLE
+                    | if usize::from(index) == focused {
+                        PANE_FOCUSED
+                    } else {
+                        0
+                    },
+                ..Default::default()
+            })
+            .collect(),
+    };
+    for range in [
+        Selection::at(0, 3).extended_to(1, 6),
+        Selection::at(0, 1).extended_to(0, 3),
+    ] {
+        let mut state = Painter::state(3, 10, |p| {
+            p.text(0, 0, "leftaright");
+            p.text(1, 0, "LEFTARIGHT");
+            p.geometry(&panes(0));
+        });
+        let mut local = released(&state, range);
+        let text = range.text(state.screen());
+        let focus = Painter::frame(3, 10, |p| {
+            p.text(2, 0, "output");
+            p.geometry(&panes(1));
+        });
+        local.apply_frame(&mut state, &focus).unwrap();
+        assert_eq!(local.range(), Some(range));
+        assert_eq!(local.text(state.screen()).as_ref(), Some(&text));
+        let output = Painter::frame(3, 10, |p| p.text(0, 3, "!"));
+        local.apply_frame(&mut state, &output).unwrap();
+        assert_eq!(local.range(), None);
+        assert_eq!(local.text(state.screen()).as_ref(), Some(&text));
+    }
+}
+
+#[test]
+fn a_resize_keeps_the_text_of_a_released_selection() {
+    let text = format!("{}ABCD suffix", "x".repeat(70));
+    let range = Selection::at(0, 70).extended_to(0, 73);
+    for requested in [false, true] {
+        for rewritten in [false, true] {
+            let mut state = TerminalState::new(3, 80);
+            state.apply_frame(&wrapped_frame(3, 80, &text)).unwrap();
+            let mut local = released(&state, range);
+            let now = if rewritten {
+                text.replace("ABCD", "WXYZ")
+            } else {
+                text.clone()
+            };
+            local
+                .apply_frame(&mut state, &wrapped_frame(3, 80, &now))
+                .unwrap();
+            if requested {
+                local.resizing(&state, 3, 60);
+            }
+            local
+                .apply_frame(&mut state, &wrapped_frame(3, 60, &now))
+                .unwrap();
+            let moved = Selection::at(1, 10).extended_to(1, 13);
+            assert_eq!(local.range(), (!rewritten).then_some(moved));
+            assert_eq!(local.text(state.screen()).as_deref(), Some("ABCD"));
+        }
+    }
+}
+
+/// A press in the session while a resize has no place for the highlight does not lose the text,
+/// which is there again together with the highlight.
+#[test]
+fn a_press_in_the_session_ties_copy_to_the_highlight_through_a_resize() {
+    let text = format!("{}ABCD suffix", "x".repeat(70));
+    let range = Selection::at(0, 70).extended_to(0, 73);
+    let mut state = TerminalState::new(3, 80);
+    state.apply_frame(&wrapped_frame(3, 80, &text)).unwrap();
+    let mut local = released(&state, range);
+    let other = wrapped_frame(3, 50, "other");
+    local.apply_frame(&mut state, &other).unwrap();
+    assert_eq!(local.range(), None);
+    assert_eq!(local.text(state.screen()).as_deref(), Some("ABCD"));
+    local.tie_copy_to_highlight();
+    assert_eq!(local.text(state.screen()), None);
+    let back = wrapped_frame(3, 60, &text);
+    local.apply_frame(&mut state, &back).unwrap();
+    let moved = Selection::at(1, 10).extended_to(1, 13);
+    assert_eq!(local.range(), Some(moved));
+    assert_eq!(local.text(state.screen()).as_deref(), Some("ABCD"));
+    // A new selection does not inherit this.
+    local.retain_text("kept".into());
+    assert_eq!(local.text(state.screen()).as_deref(), Some("kept"));
+}
+
+/// The press that ties Copy to the highlight can itself move the focus to another pane.
+#[test]
+fn a_focus_change_keeps_a_reanchored_highlight_and_its_text() {
+    use yinz_types::structured_render::{
+        GeometryRecord, PaneRect, PANE_FOCUSED, PANE_SELECTABLE, PANE_WANTS_MOUSE,
+    };
+    let panes = |cols: [u16; 2], flags: [u8; 2]| GeometryRecord {
+        panes: (0..2)
+            .map(|index| PaneRect {
+                x: [0, cols[0]][index],
+                cols: cols[index],
+                rows: 3,
+                flags: PANE_SELECTABLE | flags[index],
+                ..Default::default()
+            })
+            .collect(),
+    };
+    let resized = |cols: u16, col: usize, flags: [u8; 2]| {
+        Painter::frame(3, usize::from(cols) * 2, |p| {
+            p.full_repaint();
+            p.text(0, col, "ABCD");
+            p.geometry(&panes([cols; 2], flags));
+        })
+    };
+    let before = [PANE_FOCUSED, 0];
+    for after in [[0, PANE_FOCUSED], [PANE_FOCUSED | PANE_WANTS_MOUSE, 0]] {
+        let mut state = Painter::state(3, 80, |p| {
+            p.text(0, 9, "ABCD");
+            p.geometry(&panes([40; 2], before));
+        });
+        let mut local = released(&state, Selection::at(0, 9).extended_to(0, 12));
+        local
+            .apply_frame(&mut state, &resized(30, 10, before))
+            .unwrap();
+        let moved = Some(Selection::at(0, 10).extended_to(0, 13));
+        assert_eq!(local.range(), moved);
+
+        local.tie_copy_to_highlight();
+        let input = Painter::frame(3, 60, |p| p.geometry(&panes([30; 2], after)));
+        local.apply_frame(&mut state, &input).unwrap();
+        assert_eq!(local.range(), moved, "{after:?}");
+        assert_eq!(local.text(state.screen()).as_deref(), Some("ABCD"));
+
+        // The next resize finds the pane with the flags it has now.
+        local
+            .apply_frame(&mut state, &resized(35, 12, after))
+            .unwrap();
+        let moved = Some(Selection::at(0, 12).extended_to(0, 15));
+        assert_eq!(local.range(), moved, "{after:?}");
+        assert_eq!(local.text(state.screen()).as_deref(), Some("ABCD"));
+
+        let bounds = Painter::frame(3, 70, |p| p.geometry(&panes([34, 36], after)));
+        local.apply_frame(&mut state, &bounds).unwrap();
+        assert_eq!(local.range(), None, "{after:?}");
+        assert_eq!(local.text(state.screen()), None);
+
+        // The focus can also return while there is no highlight.
+        local
+            .apply_frame(&mut state, &resized(30, 10, before))
+            .unwrap();
+        let moved = Some(Selection::at(0, 10).extended_to(0, 13));
+        assert_eq!(local.range(), moved, "{after:?}");
+        assert_eq!(local.text(state.screen()).as_deref(), Some("ABCD"));
+    }
 }
 
 #[test]

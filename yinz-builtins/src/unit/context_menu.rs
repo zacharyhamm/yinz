@@ -3,6 +3,7 @@ use serde_json::json;
 use yinz_plugin_sdk::{
     testing::{parent, Harness},
     types::{
+        command::PaneTarget,
         data::{ContextMenuLink, PaneInfo},
         input::{actions::Action, layout::RunPluginOrAlias},
         internal_ids::{ClientId, ContextMenuItemId, PluginId, TerminalId},
@@ -32,6 +33,228 @@ fn agent_pane() -> PaneInfo {
         .unwrap(),
     );
     pane
+}
+
+fn expect_environment(menu: &mut Harness<ContextMenu>, environment: serde_json::Value) {
+    menu.expect_raw(json!({"ChangeHostFolder": "/"}), Ok(json!(null)));
+    menu.expect_raw(json!("GetSessionEnvironmentVariables"), Ok(environment));
+}
+
+/// A menu for client 2 that has loaded and found `xdg-open`.
+fn loaded_menu(environment: serde_json::Value) -> Harness<ContextMenu> {
+    let mut menu = Harness::start(ContextMenu::default(), parent()).unwrap();
+    menu.expect(
+        PluginCommand::Subscribe(
+            [
+                EventType::ContextMenuRequested,
+                EventType::ContextMenuItemSelected,
+                EventType::RunCommandResult,
+            ]
+            .into(),
+        ),
+        TypedReply::Unit(()),
+    )
+    .unwrap();
+    expect_environment(&mut menu, environment);
+    for executable in ["xdg-open", "open"] {
+        menu.expect_raw(
+            json!({"RunCommand": [
+                [executable, "--help"], {}, "", {"probe": executable}, 64, null
+            ]}),
+            Ok(json!(null)),
+        );
+    }
+    menu.load(client(), BTreeMap::new(), false).unwrap();
+    let context = BTreeMap::from([("probe".into(), "xdg-open".into())]);
+    let probed = Event::RunCommandResult(Some(0), vec![], vec![], context);
+    menu.update(client(), probed).unwrap();
+    menu
+}
+
+fn client() -> Actor {
+    Actor {
+        id: 2,
+        generation: None,
+    }
+}
+
+/// A right-click on `matched`, highlighted by a plugin in a pane whose folder is `/work`.
+fn link_context(matched: &str) -> ContextMenuContext {
+    ContextMenuContext {
+        link: Some(ContextMenuLink {
+            matched: matched.into(),
+            context: BTreeMap::from([("cwd".into(), "/work".into())]),
+            ..Default::default()
+        }),
+        ..agent_context()
+    }
+}
+
+fn url_item(label: &str, action: &str, url: &str) -> ContextMenuItem {
+    let mut item = ContextMenuItem::new(label, vec![]);
+    item.context = [("action", action), ("url", url)]
+        .map(|(key, value)| (key.into(), value.into()))
+        .into();
+    item
+}
+
+fn selected(action: &str, url: &str, context: &ContextMenuContext) -> Event {
+    Event::ContextMenuItemSelected {
+        label: String::new(),
+        item_context: url_item("", action, url).context,
+        context: Box::new(context.clone()),
+    }
+}
+
+fn expect_pane(menu: &mut Harness<ContextMenu>, pane: Option<PaneInfo>) {
+    menu.expect(
+        PluginCommand::GetPaneInfo(agent_context().pane_id),
+        TypedReply::PaneInfo(pane),
+    )
+    .unwrap();
+}
+
+/// Panes whose paths are not this machine's: connecting, connected, a shell without a launch
+/// target, and one that is gone.
+fn panes_elsewhere() -> Vec<Option<PaneInfo>> {
+    let ssh = PaneTarget::ssh("server").unwrap();
+    let on = |target: &PaneTarget, host: Option<&str>| {
+        let mut pane = PaneInfo::default();
+        pane.process.target = target.clone();
+        pane.process.host = host.map(str::to_owned);
+        Some(pane)
+    };
+    vec![
+        on(&ssh, None),
+        on(&ssh, Some("server")),
+        on(&PaneTarget::Local, Some("server")),
+        None,
+    ]
+}
+
+#[test]
+fn context_menu_opens_highlighted_paths_like_a_click_on_them() {
+    let environment = json!({"HOME": "/home/me", "PROJECT": "/project"});
+    let mut menu = loaded_menu(environment);
+    for (matched, path, line) in [
+        ("./src/main.rs:42", "/work/./src/main.rs", Some(42)),
+        ("src/main.rs:42:7", "/work/src/main.rs", Some(42)),
+        ("~/notes", "/home/me/notes", None),
+        ("$PROJECT/a.rs", "/project/a.rs", None),
+        ("/etc/hosts", "/etc/hosts", None),
+        // A file whose name is a scheme, not a URL.
+        ("file:12", "/work/file", Some(12)),
+    ] {
+        expect_pane(&mut menu, Some(PaneInfo::default()));
+        menu.expect_raw(
+            json!({"FsMetadata": {"path": format!("/host{path}"), "follow_symlinks": true}}),
+            Ok(json!({"is_dir": false, "is_file": true, "is_symlink": false, "len": 4})),
+        );
+        menu.expect_raw(
+            json!({"OpenFileFloating": [
+                {"path": path, "line_number": line, "cwd": null}, null, {}
+            ]}),
+            Ok(json!(null)),
+        );
+        let event = selected("open_link", matched, &link_context(matched));
+        menu.update(client(), event).unwrap();
+        menu.verify().unwrap();
+    }
+}
+
+#[test]
+fn context_menu_browses_highlighted_directories() {
+    let mut menu = loaded_menu(json!({}));
+    expect_pane(&mut menu, Some(PaneInfo::default()));
+    menu.expect_raw(
+        json!({"FsMetadata": {"path": "/host/work/src", "follow_symlinks": true}}),
+        Ok(json!({"is_dir": true, "is_file": false, "is_symlink": false, "len": 4})),
+    );
+    menu.expect(
+        crate::open_path::browse("/work/src".into()),
+        TypedReply::Unit(()),
+    )
+    .unwrap();
+    let event = selected("open_link", "src", &link_context("src"));
+    menu.update(client(), event).unwrap();
+    menu.verify().unwrap();
+}
+
+#[test]
+fn context_menu_opens_highlighted_urls_with_the_desktop() {
+    let mut menu = loaded_menu(json!({}));
+    for url in ["https://example.test/a", "http://localhost:8080"] {
+        menu.expect_raw(
+            json!({"RunCommand": [["xdg-open", url], {}, "", {}, 64, null]}),
+            Ok(json!(null)),
+        );
+        let event = selected("open_link", url, &link_context(url));
+        menu.update(client(), event).unwrap();
+        menu.verify().unwrap();
+    }
+}
+
+#[test]
+fn context_menu_never_opens_a_remote_path_on_this_machine() {
+    const FILE: &str = "file:///etc/hosts";
+    const WEB: &str = "https://example.test/a";
+    for pane in panes_elsewhere() {
+        let mut menu = loaded_menu(json!({"HOME": "/home/me"}));
+        for (link, url, items) in [
+            (Some("./src/main.rs:42"), None, vec![]),
+            (Some(FILE), None, vec![]),
+            (
+                Some(WEB),
+                None,
+                vec![url_item(&format!("Open {WEB}"), "open_link", WEB)],
+            ),
+            (
+                None,
+                Some(FILE),
+                vec![url_item("Copy URL", "copy_url", FILE)],
+            ),
+            (
+                None,
+                Some(WEB),
+                vec![
+                    url_item("Copy URL", "copy_url", WEB),
+                    url_item("Open URL", "open_url", WEB),
+                ],
+            ),
+        ] {
+            let context = ContextMenuContext {
+                // The link's pane is looked up even if its transport has no reference.
+                pane_ref: None,
+                url: url.map(str::to_owned),
+                ..link.map_or_else(agent_context, link_context)
+            };
+            expect_pane(&mut menu, pane.clone());
+            menu.expect(
+                PluginCommand::SetContextMenu {
+                    request_id: context.request_id,
+                    items,
+                },
+                TypedReply::Unit(()),
+            )
+            .unwrap();
+            let requested = Event::ContextMenuRequested(Box::new(context));
+            menu.update(client(), requested).unwrap();
+            menu.verify().unwrap();
+        }
+
+        // The host can become known while the menu is open.
+        for (action, target) in [
+            ("open_link", "./src/main.rs:42"),
+            ("open_link", "~/a"),
+            ("open_link", FILE),
+            ("open_url", FILE),
+        ] {
+            expect_pane(&mut menu, pane.clone());
+            let event = selected(action, target, &link_context(target));
+            menu.update(client(), event).unwrap();
+            menu.verify().unwrap();
+        }
+    }
 }
 
 #[test]
@@ -226,6 +449,7 @@ fn context_menu_combines_agent_link_and_configured_items_and_opens_the_link() {
         TypedReply::Unit(()),
     )
     .unwrap();
+    expect_environment(&mut menu, json!({}));
     for executable in ["xdg-open", "open"] {
         let context = BTreeMap::from([("probe".into(), executable.into())]);
         menu.expect(run([executable, "--help"], context), TypedReply::Unit(()))
@@ -472,6 +696,7 @@ fn context_menu_load_subscribes_then_probes_link_openers() {
         TypedReply::Unit(()),
     )
     .unwrap();
+    expect_environment(&mut menu, json!({}));
     for executable in ["xdg-open", "open"] {
         menu.expect_raw(
             json!({"RunCommand": [
@@ -602,7 +827,6 @@ fn context_menu_copies_and_opens_the_url_under_the_pointer() {
     for (url, openable) in [(web, true), (editor, false)] {
         let mut menu = Harness::start(ContextMenu::default(), parent()).unwrap();
         let context = ContextMenuContext {
-            pane_ref: None,
             url: Some(url.into()),
             link: Some(ContextMenuLink {
                 matched: "/a".into(),
@@ -621,6 +845,11 @@ fn context_menu_copies_and_opens_the_url_under_the_pointer() {
             ContextMenuItem::separator(),
             close.clone(),
         ]);
+        menu.expect(
+            PluginCommand::GetPaneInfo(context.pane_id),
+            TypedReply::PaneInfo(Some(PaneInfo::default())),
+        )
+        .unwrap();
         menu.expect(
             PluginCommand::SetContextMenu {
                 request_id: context.request_id,

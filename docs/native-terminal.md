@@ -576,7 +576,8 @@ What counts as a hidden window depends on the platform:
 - `cursor_style` accepts `"block"`, `"bar"` or `"underline"`. Use
   `cursor_blink` to override program requests. `cursor_unfocused_hollow`
   defaults to a steady outlined block while unfocused. Hidden cursors
-  remain hidden.
+  remain hidden. On a wide character, every shape except the bar is as wide
+  as the character.
 - Set `cursor_trail false` to disable trails on large jumps.
 - `macos_option_as_alt` accepts `"none"`, `"left"`, `"right"` or `"both"`.
 - A trackpad scrolls by the lines your fingers moved, and a wheel notch by

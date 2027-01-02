@@ -622,6 +622,21 @@ impl Screen {
         self.core.tabs.get(&id).map(|t| t.position())
     }
 
+    /// The tab that takes what a closed tab leaves behind, and a client with nowhere of its own
+    /// to go back to: the first with a pane to focus, or else the first that is loaded.
+    ///
+    /// A tab that is still loading is the last resort. Only a tab that was itself loading closes
+    /// without a loaded one beside it (see `close_tab_by_id`), and `register_client` also puts a
+    /// client on a loading tab when there is nothing else.
+    fn heir_of_closed_tab(&self) -> Option<TabId> {
+        let tabs = || self.core.tabs.values();
+        tabs()
+            .find(|tab| !tab.is_pending() && tab.has_selectable_panes())
+            .or_else(|| tabs().find(|tab| !tab.is_pending()))
+            .or_else(|| tabs().next())
+            .map(Tab::id)
+    }
+
     fn move_clients_from_closed_tab(
         &mut self,
         client_ids_and_mode_infos: Vec<(ClientId, ModeInfo)>,
@@ -639,12 +654,7 @@ impl Screen {
             return Ok(());
         }
         let first_tab_index = self
-            .core
-            .tabs
-            .values()
-            .find(|tab| !tab.is_pending() && tab.has_selectable_panes())
-            .or_else(|| self.core.tabs.values().find(|tab| !tab.is_pending()))
-            .map(|tab| tab.id())
+            .heir_of_closed_tab()
             .context("screen contained no tabs")
             .with_context(err_context)?;
         let mut destination_tab_ids = HashSet::new();
@@ -671,9 +681,6 @@ impl Screen {
                 let Some(tab) = self.core.tabs.get_mut(&candidate) else {
                     continue;
                 };
-                if tab.is_pending() {
-                    continue;
-                }
                 match tab.add_client(client_id, mode_info.clone()) {
                     Ok(()) => {
                         self.update_client_tab_focus(client_id, candidate);
@@ -722,12 +729,7 @@ impl Screen {
     ) -> Result<()> {
         let err_context = || "Failed to move suppressed panes from closed tab";
         let first_tab_index = self
-            .core
-            .tabs
-            .values()
-            .find(|tab| !tab.is_pending() && tab.has_selectable_panes())
-            .or_else(|| self.core.tabs.values().find(|tab| !tab.is_pending()))
-            .map(|tab| tab.id())
+            .heir_of_closed_tab()
             .context("screen contains no tabs")
             .with_context(err_context)?;
         let destination = self
@@ -780,26 +782,8 @@ impl Screen {
         }
         let destination_tab_id = client
             .and_then(|client_id| self.core.active_tab_ids.get(&client_id).copied())
-            .filter(|tab_id| {
-                self.core
-                    .tabs
-                    .get(tab_id)
-                    .is_some_and(|tab| !tab.is_pending())
-            })
-            .or_else(|| {
-                self.core
-                    .tabs
-                    .values()
-                    .find(|tab| !tab.is_pending() && tab.has_selectable_panes())
-                    .map(|tab| tab.id())
-            })
-            .or_else(|| {
-                self.core
-                    .tabs
-                    .values()
-                    .find(|tab| !tab.is_pending())
-                    .map(|tab| tab.id())
-            });
+            .filter(|tab_id| self.core.tabs.contains_key(tab_id))
+            .or_else(|| self.heir_of_closed_tab());
 
         // Collected rather than closed in place: `close_homeless_pane` needs `&mut self` and the
         // destination tab is borrowed from `self` for the length of the loop. The same ordering
@@ -1777,6 +1761,13 @@ impl Screen {
             self.interrupt_grid_gesture(id);
         }
         let mut tab_to_close = self.core.tabs.remove(&tab_id).with_context(err_context)?;
+        // Before anything that can fail: nothing else closes a gap in the positions, and the next
+        // tab would be given one that is already taken.
+        for tab in self.core.tabs.values_mut() {
+            if tab.position() > tab_to_close.position() {
+                tab.set_position(TabPosition::new(tab.position().get() - 1));
+            }
+        }
         // Revoke tab-bound reservations before PTY cleanup can record a generic pane closure.
         // Controller stacks are revalidated against the controller after pane relocation.
         for (terminal, reservation) in &self.core.managed_reservations {
@@ -1915,19 +1906,17 @@ impl Screen {
                 .iter()
                 .map(|(client_id, _)| *client_id)
                 .min();
-            // Reconcile final live membership even if a relocation fails. Scanning
-            // during cleanup would evict cached roots for panes still in transit.
-            let relocated = self
-                .move_clients_from_closed_tab(client_mode_infos_in_closed_tab)
-                .and_then(|()| {
-                    self.move_suppressed_panes_from_closed_tab(
+            // Every step runs even if one fails: a pane that is not handed over is dropped with
+            // its process still running. The error is returned once the session is consistent.
+            let relocated =
+                self.move_clients_from_closed_tab(client_mode_infos_in_closed_tab)
+                    .and(self.move_suppressed_panes_from_closed_tab(
                         suppressed_panes,
                         suppressed_respawns,
-                    )
-                })
-                .map(|()| self.move_overlay_panes_from_closed_tab(overlay_panes, overlay_client));
+                    ));
+            self.move_overlay_panes_from_closed_tab(overlay_panes, overlay_client);
+            // Scanning during cleanup would evict cached roots for panes still in transit.
             self.refresh_agent_worktrees();
-            relocated.with_context(err_context)?;
             // Belt and braces, and it has to come before the visibility pass below.
             // `move_clients_from_closed_tab` only ever hears about the clients
             // `drain_connected_clients` handed it, so a client the closing tab did not count as
@@ -1940,7 +1929,7 @@ impl Screen {
             // and what sizes it: a client re-homed after it was computed would land in a tab whose
             // plugins are still holding the `visible(false)` `Screen::remove_client` gave them when
             // its last client left, and nothing would correct that until the next tab switch.
-            self.reconcile_client_tabs().with_context(err_context)?;
+            let relocated = relocated.and(self.reconcile_client_tabs());
             self.prune_tab_groups();
             let visible_tab_indices: HashSet<TabId> =
                 self.core.active_tab_ids.values().copied().collect();
@@ -1948,9 +1937,6 @@ impl Screen {
                 if visible_tab_indices.contains(&t.id()) {
                     t.set_force_render();
                     t.visible(true).with_context(err_context)?;
-                }
-                if t.position() > tab_to_close.position() {
-                    t.set_position(TabPosition::new(t.position().get() - 1));
                 }
             }
             // Incomplete reflows retry on the frame scheduled below; the clients have already
@@ -1964,7 +1950,8 @@ impl Screen {
             }
             self.log_and_report_session_state()
                 .with_context(err_context)?;
-            self.render().with_context(err_context)
+            self.render().with_context(err_context)?;
+            relocated.with_context(err_context)
         }
     }
 

@@ -90,6 +90,50 @@ fn edit_paths_follow_the_selected_cwd() {
 }
 
 #[test]
+fn dump_screen_writes_relative_paths_in_the_callers_directory() {
+    for (base, path, expected) in [
+        (Some("/caller"), Some("out.txt"), Some("/caller/out.txt")),
+        (Some("/caller"), Some("/abs/out.txt"), Some("/abs/out.txt")),
+        (None, Some("out.txt"), Some("out.txt")),
+        (None, Some("/abs/out.txt"), Some("/abs/out.txt")),
+        (Some("/caller"), None, None),
+        (None, None, None),
+    ] {
+        let mut args = vec!["dump-screen"];
+        args.extend(path.into_iter().flat_map(|path| ["--path", path]));
+        let actions = translate(&args, base.map_or(PathResolution::Session, local));
+        let Action::DumpScreen { file_path, .. } = &actions[0] else {
+            panic!("expected dump action")
+        };
+        assert_eq!(file_path.as_deref(), expected, "{args:?}, base {base:?}");
+    }
+}
+
+#[test]
+fn dump_screen_rejects_paths_it_cannot_send_exactly() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let invalid = || PathBuf::from(std::ffi::OsString::from_vec(b"out-\xff.txt".to_vec()));
+    let dump = |path, paths| {
+        let action = CliAction::DumpScreen {
+            path: Some(path),
+            full: false,
+            pane_id: None,
+            ansi: false,
+        };
+        actions_from_cli(action, paths, None)
+    };
+    for (path, paths) in [
+        (invalid(), local("/caller")),
+        (invalid(), PathResolution::Session),
+        ("out.txt".into(), PathResolution::Local(Box::new(invalid))),
+    ] {
+        let error = dump(path, paths).unwrap_err();
+        assert!(error.contains("UTF-8"), "{error}");
+    }
+}
+
+#[test]
 fn session_edit_keeps_filename_and_relative_cwd_separate() {
     let actions = translate(
         &["edit", "note.md", "--cwd", "work"],

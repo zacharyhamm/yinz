@@ -261,6 +261,7 @@ pub(super) fn rename_tab(
 }
 
 pub(super) fn go_to_tab_with_id(
+    state: &mut EventLoopState,
     screen: &mut Screen,
     tab_id: TabId,
     client_id: Option<ClientId>,
@@ -281,16 +282,14 @@ pub(super) fn go_to_tab_with_id(
         .or_else(|| screen.core.active_tab_ids.keys().next().copied());
 
     if let Some(client_id) = client_id_to_switch {
+        if screen.has_pending_tabs() {
+            // As in `go_to_tab`, a tab that is still loading may take the focus first.
+            state.pending.tab_switches.request(tab_id, client_id);
+            return Ok(());
+        }
         // Navigation uses a 0-based display position.
         screen.navigate_to_tab(tab_position, None, true, client_id)?;
         screen.render()?;
-
-        screen
-            .core
-            .tab_history
-            .entry(client_id)
-            .or_default()
-            .push(tab_id);
     }
     Ok(())
 }

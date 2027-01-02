@@ -91,13 +91,8 @@ impl Worktrees {
 }
 
 async fn resolve_worktree(cwd: &Path) -> Result<PathBuf> {
-    let output = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
+    let output = tokio::process::Command::from(yinz_runtime::envs::git_command(cwd))
         .args(["rev-parse", "--show-toplevel"])
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
         .kill_on_drop(true)
         .output()
         .await

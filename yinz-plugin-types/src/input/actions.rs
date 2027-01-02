@@ -143,6 +143,16 @@ pub struct UnresolvedLayout {
     pub cwd: Option<PathBuf>,
 }
 
+/// Where a loaded [`Action::OverrideLayout`] came from, so that its binding can be written again.
+/// The tabs do not say it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutSource {
+    /// What the action would hold as its `unresolved_layout` had the load failed.
+    pub reference: UnresolvedLayout,
+    /// The configuration names no layout, so `reference` holds the default one.
+    pub is_default: bool,
+}
+
 // As these actions are bound to the default config, please
 // do take care when refactoring - or renaming.
 // They might need to be adjusted in the default config
@@ -657,6 +667,10 @@ pub enum Action {
         /// Set only when the layout could not be loaded. The action is refused when it runs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unresolved_layout: Option<UnresolvedLayout>,
+        /// Set only when the configuration loaded the layout. Plugins and clients never receive
+        /// it.
+        #[serde(skip)]
+        layout_source: Option<LayoutSource>,
     },
     /// Query all tab names
     QueryTabNames,

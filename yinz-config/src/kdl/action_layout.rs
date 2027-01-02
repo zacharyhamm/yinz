@@ -5,6 +5,7 @@
 //! runs.
 use super::action::child;
 use super::*;
+use yinz_types::input::actions::LayoutSource;
 
 /// The children that [`LayoutNotes::Transfer`] adds. They exist only in the text that a live
 /// update or a client resume sends to its replacement.
@@ -17,7 +18,8 @@ pub(crate) enum LayoutNotes<'a> {
     /// As the user writes them.
     None,
     /// With what the reader of a transferred configuration cannot see: that a layout was not
-    /// loaded, and that it came from the session's `layout_dir` although `options` name another.
+    /// loaded, and that it came from elsewhere than where `options` and the session's
+    /// `layout_dir` look.
     Transfer {
         options: &'a Options,
         layout_dir: Option<&'a Path>,
@@ -40,6 +42,30 @@ impl LayoutNotes<'_> {
                 children
                     .nodes_mut()
                     .push(child(FOUND_IN, dir.display().to_string()));
+            }
+            return node;
+        }
+        if let Action::OverrideLayout {
+            layout_source: Some(source),
+            ..
+        } = action
+        {
+            let LayoutSource {
+                reference,
+                is_default,
+            } = source;
+            let children = node.ensure_children();
+            // A later layer can name another default layout or another folder.
+            let default = options.default_layout.as_deref();
+            if *is_default && reference.layout != default.unwrap_or(Path::new("default")) {
+                let layout = reference.layout.display().to_string();
+                children.nodes_mut().push(child("layout", layout));
+            }
+            if let Some(dir) = reference.layout_dir.as_deref()
+                && Some(dir) != options.layout_dir.as_deref().or(layout_dir)
+            {
+                let dir = dir.display().to_string();
+                children.nodes_mut().push(child(FOUND_IN, dir));
             }
             return node;
         }

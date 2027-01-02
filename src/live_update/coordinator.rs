@@ -325,11 +325,13 @@ pub fn run_with_channel(
     source_build: bool,
     channel: ReleaseChannel,
 ) -> Result<()> {
-    run_store(
-        paths,
-        Store::open_with_channel(socket, data_dir, operation, source_build, channel)?,
-    )
-    .map(|_| ())
+    let store = Store::open_with_channel(socket, data_dir, operation, source_build, channel)?;
+    let current = store.directory.clone();
+    std::thread::scope(|scope| {
+        // Large builds take a while to remove, and this update need not wait for that.
+        scope.spawn(|| source_build::discard_earlier(&data_dir.join("updates"), &current));
+        run_store(paths, store).map(|_| ())
+    })
 }
 
 /// End an update that its session did not outlive, before a new one of any kind is asked for.
@@ -345,58 +347,59 @@ pub fn settle(socket: &Path, data_dir: &Path, operation: &str) -> Result<()> {
     {
         return Ok(());
     }
-    let abandoned = match settle_discovery(&mut store) {
-        Ok(abandoned) => abandoned,
-        Err(error) => {
-            // The status of the session's update shows the last one.
-            let reason = format!("{error:#}");
-            if store.journal.errors.last() != Some(&reason) {
-                store.journal.errors.push(reason);
-                store.save()?;
-            }
-            return Err(error);
-        },
-    };
+    if let Err(error) = settle_discovery(&mut store) {
+        // The status of the session's update shows the last one.
+        let reason = format!("{error:#}");
+        if store.journal.errors.last() != Some(&reason) {
+            store.journal.errors.push(reason);
+            store.save()?;
+        }
+        return Err(error);
+    }
+    let directory = store.directory.clone();
     // The next update waits for this lock.
     drop(store);
-    if let Some(checkout) = abandoned {
-        remove_abandoned(&checkout);
-    }
+    discard_source_build(&directory);
     Ok(())
 }
 
 /// End an update in Discover. Its caller has established that the recorded source is dead, or
 /// that none was recorded. Nothing was staged, so the only thing that can be left is the build
-/// of a source update: `Err`, and nothing changed, while that may still run. Returns the checkout
-/// of such a build, which can be removed.
-fn settle_discovery(store: &mut Store) -> Result<Option<PathBuf>> {
+/// of a source update: `Err`, and nothing changed, while that may still run.
+fn settle_discovery(store: &mut Store) -> Result<()> {
     const ENDED: &str = "The session ended before the update staged anything; no installation was \
                          changed";
     let build = store.directory.join("source");
-    let mut stopped = None;
+    // Held until the outcome is recorded.
+    let mut _stopped = None;
     if store.journal.source_build && store.journal.source.is_some() {
         record_source_build_failure(store, &anyhow!(ENDED))?;
         if store.journal.phase == Phase::Discover {
             let proof = source_build::prove_stopped(&build, &store.journal.operation)?;
             proof.abandon()?;
-            stopped = Some(proof);
+            _stopped = Some(proof);
         }
     }
     store.journal.errors.push(ENDED.into());
-    store.phase(Phase::Failed)?;
-    Ok(stopped.map(|_| build.join("checkout")))
+    store.phase(Phase::Failed)
 }
 
-fn remove_abandoned(checkout: &Path) {
-    match std::fs::remove_dir_all(checkout) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-        removed => removed
-            .context("remove the checkout of an abandoned source build")
-            .non_fatal(),
-    }
+/// The outcome of the update stands whether or not this works. The next update tries again.
+fn discard_source_build(directory: &Path) {
+    source_build::discard_ended(directory, Duration::from_secs(5))
+        .context("remove the source build of a finished update")
+        .non_fatal();
 }
 
-pub(super) fn run_store(paths: &yinz_runtime::RuntimePaths, mut store: Store) -> Result<Journal> {
+pub(super) fn run_store(paths: &yinz_runtime::RuntimePaths, store: Store) -> Result<Journal> {
+    let directory = store.directory.clone();
+    let result = drive_store(paths, store);
+    // The store's lock is free again, so the next update does not wait for this.
+    discard_source_build(&directory);
+    result
+}
+
+fn drive_store(paths: &yinz_runtime::RuntimePaths, mut store: Store) -> Result<Journal> {
     if matches!(store.journal.phase, Phase::Complete | Phase::Failed) {
         return Ok(store.journal);
     }
@@ -414,10 +417,7 @@ pub(super) fn run_store(paths: &yinz_runtime::RuntimePaths, mut store: Store) ->
                 source_exited(&store),
                 "the source server is unavailable; no installation was changed"
             );
-            if let Some(checkout) = settle_discovery(&mut store)? {
-                remove_abandoned(&checkout);
-            }
-            return Ok(());
+            return settle_discovery(&mut store);
         }
         if source.is_none() && nothing_released(&store) && source_exited(&store) {
             return abandon_exited_source(paths, &mut store);

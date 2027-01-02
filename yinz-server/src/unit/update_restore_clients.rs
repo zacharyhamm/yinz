@@ -274,6 +274,7 @@ fn a_replacement_keeps_the_layouts_of_bindings_as_the_source_had_them() {
         r#"keybinds { normal {
             bind "Alt a" { OverrideLayout { layout "compact"; name "n"; cwd "/tmp"; }; }
             bind "Alt b" { NewTab { layout "dev"; }; }
+            bind "Alt c" { OverrideLayout { layout "dev"; name "n"; cwd "/tmp"; }; }
         }; }"#,
         None,
         Some(&layouts),
@@ -291,7 +292,7 @@ fn a_replacement_keeps_the_layouts_of_bindings_as_the_source_had_them() {
     assert_eq!(restored.keybinds, source.keybinds);
     std::fs::remove_file(layouts.join("dev.kdl")).unwrap();
     let restored = restore_configuration(&assets, &search).unwrap();
-    assert_eq!(restored.unresolved_layouts().len(), 2);
+    assert_eq!(restored.unresolved_layouts().len(), 3);
 }
 
 #[test]

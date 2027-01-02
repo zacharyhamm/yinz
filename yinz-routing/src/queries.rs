@@ -197,10 +197,9 @@ fn request_current_tab_info_from_screen(
 /// Fill in each terminal pane's command and cwd with one pty request for all of them, so a busy
 /// pty thread costs one deadline rather than one per pane. On a timeout the fields stay empty.
 ///
-/// The deadline grows with the pane count: the pty thread answers every pane in one pass, and a
-/// configured `post_command_discovery_hook` runs a shell per pane with a foreground process. A
-/// fixed deadline would drop the whole listing once enough panes were open, where each pane's
-/// own request used to fit in its own budget.
+/// The deadline grows with the pane count: the pty thread answers every pane in one pass, reading
+/// each one's processes. A fixed deadline would drop the whole listing once enough panes were
+/// open, where each pane's own request used to fit in its own budget.
 fn enrich_panes_with_pty_data(
     pane_entries: &mut [PaneListEntry],
     senders: &ThreadSenders,

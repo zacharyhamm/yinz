@@ -9314,24 +9314,11 @@ plugin_runners { sibling "R"; }"#,
     fn moving_a_received_binding_to_another_key_keeps_its_swap_layouts() {
         let slot = |chord| (InputMode::Normal, key(chord));
         let sources = [
-            (
-                "Ctrl Alt o",
-                r#"NewTab { layout "compact"; }"#,
-                [false, true].as_slice(),
-            ),
-            (
-                "Ctrl Alt p",
-                r#"NewTab { name "x"; }"#,
-                [false, true].as_slice(),
-            ),
-            // Its file form names the layout, which a loaded action does not.
-            (
-                "Ctrl Alt u",
-                r#"OverrideLayout { layout "compact"; }"#,
-                [false].as_slice(),
-            ),
+            ("Ctrl Alt o", r#"NewTab { layout "compact"; }"#),
+            ("Ctrl Alt p", r#"NewTab { name "x"; }"#),
+            ("Ctrl Alt u", r#"OverrideLayout { layout "compact"; }"#),
         ];
-        for (chord, action, saves) in sources {
+        for (chord, action) in sources {
             // Another binding that loads a layout, to be left alone.
             let config = format!(
                 r#"keybinds {{ normal {{
@@ -9339,21 +9326,25 @@ plugin_runners { sibling "R"; }"#,
                     bind "Ctrl Alt i" {{ NewTab {{ layout "strider"; }}; }};
                 }}; }}"#
             );
-            let config = Config::from_kdl(&config, None).unwrap().keybinds;
-            let live = bound(&config, InputMode::Normal, chord).unwrap();
-            let other = bound(&config, InputMode::Normal, "Ctrl Alt i").unwrap();
-            // The form in which an event carries them.
-            let received: Vec<Action> = live
-                .iter()
-                .map(|action| {
-                    let wire = serde_json::to_value(action.for_plugin_event()).unwrap();
-                    serde_json::from_value(wire).unwrap()
-                })
-                .collect();
-            assert_ne!(received, live);
-            for &save in saves {
+            for save in [false, true] {
                 for guarded in [false, true] {
                     let f = Fixture::new(&[CLIENT]);
+                    // A session reads its bindings with its own layout folder.
+                    let layouts = f.dir.path().join("layouts");
+                    let config = Config::from_kdl_in(&config, None, Some(&layouts))
+                        .unwrap()
+                        .keybinds;
+                    let live = bound(&config, InputMode::Normal, chord).unwrap();
+                    let other = bound(&config, InputMode::Normal, "Ctrl Alt i").unwrap();
+                    // The form in which an event carries them.
+                    let received: Vec<Action> = live
+                        .iter()
+                        .map(|action| {
+                            let wire = serde_json::to_value(action.for_plugin_event()).unwrap();
+                            serde_json::from_value(wire).unwrap()
+                        })
+                        .collect();
+                    assert_ne!(received, live);
                     let bind = |chord, actions: &Vec<Action>| {
                         let (mode, key) = slot(chord);
                         (mode, key, actions.clone())

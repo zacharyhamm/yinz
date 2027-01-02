@@ -21,6 +21,7 @@ use yinz_types::internal_ids::SessionName;
 pub const ENTER_ALTERNATE_SCREEN: &str = "\u{1b}[?1049h";
 pub const EXIT_ALTERNATE_SCREEN: &str = "\u{1b}[?1049l";
 pub const ENABLE_BRACKETED_PASTE: &str = "\u{1b}[?2004h";
+pub const DISABLE_BRACKETED_PASTE: &str = "\u{1b}[?2004l";
 /// Ask the host to report focus changes as `CSI I` / `CSI O` (DECSET 1004),
 /// so panes that track focus can be told about the host's.
 pub const ENABLE_FOCUS_REPORTING: &str = "\u{1b}[?1004h";
@@ -76,9 +77,19 @@ pub const END_SYNCHRONIZED_OUTPUT: &str = "\u{1b}[?2026l";
 // Bits: 1 = CSI may be open, 2 = DCS may be open. Stdout serializes writers.
 static OPEN_SYNC_OUTPUT: AtomicU8 = AtomicU8::new(0);
 
-/// Set by the first thread to tear the terminal down during startup, so a second one does not
+/// Set by the first thread to tear the terminal down and exit, so a second one does not
 /// write a competing ribbon and message over it.
-static STARTUP_EXIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static EXIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// Returns to the first caller only. Any other waits here for the process to go away, so the
+/// first owns the terminal, the message and the exit status.
+fn claim_exit() {
+    if EXIT_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        loop {
+            std::thread::park();
+        }
+    }
+}
 
 /// Color parameters for an SGR foreground (38) or background (48) sequence.
 pub(crate) fn color_code(color: PaletteColor) -> String {
@@ -159,10 +170,26 @@ pub fn claim_terminal<O>(
 
 /// A lost controlling terminal can make restoration fail in the panic hook.
 /// Report only after leaving raw mode. Panicking here would abort the client.
+///
+/// `exiting` is the teardown to complete when `report` ends the process. Without it, this only
+/// stops input reports and leaves the rest to the client loop, which the report reaches.
 pub(crate) fn restore_for_panic(
     tty: &(impl TtyControl + StdioAccess + ?Sized),
+    exiting: Option<&ClientTeardown>,
     report: impl FnOnce(),
 ) {
+    if let Some(teardown) = exiting {
+        let mut input_restored = false;
+        teardown.restore_with(
+            &mut *tty.get_stdout_writer_for_teardown(),
+            || input_restored = tty.unset_raw_mode().is_ok(),
+            None,
+        );
+        if input_restored {
+            report();
+        }
+        return;
+    }
     let mut stdout = tty.get_stdout_writer();
     stdout
         .write_all(DISABLE_VISIBILITY_REPORTS.as_bytes())
@@ -511,8 +538,9 @@ impl ClientTeardown {
             ""
         };
         format!(
-            "{}{}{}{}{}{}",
+            "{}{}{}{}{}{}{}",
             kitty_exit,
+            DISABLE_BRACKETED_PASTE,
             DISABLE_HOST_THEME_NOTIFY,
             DISABLE_FOCUS_REPORTING,
             EXIT_ALTERNATE_SCREEN,
@@ -557,15 +585,9 @@ impl ClientTeardown {
     /// Interrupting startup is not an error, so it exits with the shell's usual 128 + SIGINT
     /// rather than 1.
     pub fn exit_during_startup(teardown: Option<Self>, message: String, exit_status: i32) -> ! {
-        if STARTUP_EXIT_IN_PROGRESS.swap(true, Ordering::SeqCst) {
-            // Someone got here first. A Ctrl-C during startup is delivered to the whole process
-            // group, so the startup signal guard and the server child's non-zero exit arrive
-            // together; the first one to arrive owns the terminal, the message and the exit
-            // status, and the second waits here for the process to go away.
-            loop {
-                std::thread::park();
-            }
-        }
+        // A Ctrl-C during startup is delivered to the whole process group, so the startup signal
+        // guard and the server child's non-zero exit arrive together.
+        claim_exit();
         log::error!("{}", message);
         match teardown {
             Some(teardown) => teardown.restore_startup(Some(&message)),
@@ -659,11 +681,17 @@ impl ClientTeardown {
         message: String,
         exit_status: i32,
     ) -> ! {
+        // A fatal instruction and an expired quit deadline can arrive together.
+        claim_exit();
         if exit_status == 0 {
             log::info!("{}", message);
         } else {
             log::error!("{}", message);
         }
+        // A writer stalled on the host gives stdout up only once it is told to.
+        abandon_stalled_output();
+        // Held until the process is gone, so no frame follows the restoration.
+        let _terminal = os_input.get_stdout_writer_for_teardown();
         self.restore(os_input, &message);
         std::process::exit(exit_status);
     }

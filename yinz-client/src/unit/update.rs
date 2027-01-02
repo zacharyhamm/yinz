@@ -203,6 +203,7 @@ fn resume_keeps_the_layouts_of_bindings_as_the_client_had_them() {
             bind "Alt a" { OverrideLayout { layout "compact"; name "n"; cwd "/tmp"; }; }
             bind "Alt b" { NewTab { layout "gone"; }; }
             bind "Alt c" { NewTab { layout "dev"; }; }
+            bind "Alt d" { OverrideLayout { layout "dev"; name "n"; cwd "/tmp"; }; }
         }; }"#,
         None,
         Some(&layouts),
@@ -239,7 +240,7 @@ fn resume_keeps_the_layouts_of_bindings_as_the_client_had_them() {
     let bytes = serde_json::to_vec(&resume).unwrap();
     std::fs::remove_file(layouts.join("dev.kdl")).unwrap();
     let restored = Resume::decode(&bytes, &search).unwrap();
-    assert_eq!(restored.config.unresolved_layouts().len(), 3);
+    assert_eq!(restored.config.unresolved_layouts().len(), 4);
 }
 
 #[test]

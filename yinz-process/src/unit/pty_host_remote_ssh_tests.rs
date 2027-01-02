@@ -1078,9 +1078,15 @@ fn a_broker_that_can_check_a_holder_is_asked() {
             holder: HolderCheck::Free,
         }),
     );
+    let asked_over = ours.try_clone().unwrap();
     assert_eq!(
         check_holder_over(ours, "build-box", "tok").unwrap(),
         HolderCheck::Free
+    );
+    assert_eq!(
+        asked_over.read_timeout().unwrap(),
+        Some(crate::pty_host::remote::broker::HOLDER_CHECK_TIMEOUT),
+        "the broker can take longer than the handshake, if the pane's wire is busy"
     );
     assert_eq!(
         served.join().unwrap(),

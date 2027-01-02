@@ -5092,3 +5092,296 @@ fn only_a_left_release_can_finish_a_left_drag() {
         assert!(!tab.selecting_with_mouse_in_pane.contains_key(&client));
     }
 }
+
+/// A tab with the nested-session prompt open in its left pane and the focus in its right one.
+struct PromptBesideFocus {
+    tab: Tab,
+    choices: Receiver<(crate::screen::ScreenInstruction, ErrorContext)>,
+    writes: Receiver<(PtyWriteInstruction, ErrorContext)>,
+}
+
+impl PromptBesideFocus {
+    const CLIENT: ClientId = TEST_TAB_CLIENT;
+    const PROMPT: PaneId = PaneId::Terminal(TerminalId::new(1));
+    const FOCUSED: PaneId = PaneId::Terminal(TerminalId::new(2));
+
+    fn new() -> Self {
+        let (writer, writes) = channels::unbounded();
+        let mut tab = create_new_tab_with_mock_pty_writer(
+            Size {
+                cols: 120,
+                rows: 20,
+            },
+            ModeInfo::default(),
+            SenderWithContext::new(writer),
+        );
+        let (screen, choices) = channels::unbounded();
+        tab.senders.to_screen = Some(SenderWithContext::new(screen));
+        tab.vertical_split(Self::FOCUSED, None, None, Self::CLIENT, None, None)
+            .unwrap();
+        tab.set_guest_modal_on_pane(Self::PROMPT, &[Self::CLIENT]);
+        assert_eq!(tab.get_active_pane_id(Self::CLIENT), Some(Self::FOCUSED));
+        Self {
+            tab,
+            choices,
+            writes,
+        }
+    }
+
+    fn send(&mut self, event: MouseEvent) {
+        self.tab.handle_mouse_event(&event, Self::CLIENT).unwrap();
+    }
+
+    fn cell(&self, id: PaneId, line: usize) -> Position {
+        let pane = self.tab.get_pane_with_id(id).unwrap();
+        Position::new(
+            (pane.get_content_y() + line) as i32,
+            (pane.get_content_x() + 5) as u16,
+        )
+    }
+
+    fn choices(&self) -> usize {
+        self.choices
+            .try_iter()
+            .filter(|(instruction, _)| {
+                matches!(
+                    instruction,
+                    crate::screen::ScreenInstruction::GuestModalChoice { .. }
+                )
+            })
+            .count()
+    }
+
+    fn reports(&self, id: PaneId) -> Vec<String> {
+        self.writes
+            .try_iter()
+            .filter_map(|(write, _)| match write {
+                PtyWriteInstruction::Write(bytes, to, _) if PaneId::Terminal(to) == id => {
+                    Some(String::from_utf8(bytes).unwrap())
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Click through the prompt for a row that is one of its options.
+    fn option(&mut self) -> Position {
+        let rows = self
+            .tab
+            .get_pane_with_id(Self::PROMPT)
+            .unwrap()
+            .get_content_rows();
+        let cells: Vec<_> = (0..rows).map(|row| self.cell(Self::PROMPT, row)).collect();
+        cells
+            .into_iter()
+            .find(|at| {
+                self.send(MouseEvent::new_left_press_event(*at));
+                self.send(MouseEvent::new_left_release_event(*at));
+                self.choices() == 1
+            })
+            .expect("a click on an option chooses it")
+    }
+}
+
+#[test]
+fn a_border_drag_released_over_the_nested_session_prompt_ends() {
+    let mut test = PromptBesideFocus::new();
+    let option = test.option();
+    let before = test.tab.get_pane_with_id(PromptBesideFocus::FOCUSED);
+    let before = before.unwrap().current_geom();
+    test.send(MouseEvent::new_left_press_with_ctrl_event(Position::new(
+        5, 60,
+    )));
+    assert!(test.tab.owns_layout_drag(PromptBesideFocus::CLIENT));
+    // On the option's row, which leaves the prompt wide enough to draw.
+    let released = Position::new(option.line() as i32, 50);
+    test.send(MouseEvent::new_left_motion_event(released));
+    test.send(MouseEvent::new_left_release_event(released));
+    assert!(!test.tab.owns_layout_drag(PromptBesideFocus::CLIENT));
+    assert!(!test.tab.layout_drag_owned_by_other(ClientId::new(2)));
+    let after = test.tab.get_pane_with_id(PromptBesideFocus::FOCUSED);
+    assert!(after.unwrap().current_geom().x < before.x);
+    assert_eq!(test.choices(), 0);
+    // The prompt is as it was for the next click.
+    test.option();
+}
+
+#[test]
+fn a_floating_pane_dropped_over_the_nested_session_prompt_stays_there() {
+    let mut test = PromptBesideFocus::new();
+    let option = test.option();
+    let floating = PaneId::Terminal(TerminalId::new(3));
+    test.tab
+        .toggle_floating_panes(Some(PromptBesideFocus::CLIENT), None, None)
+        .unwrap();
+    test.tab
+        .new_pane(
+            floating,
+            None,
+            None,
+            false,
+            true,
+            NewPanePlacement::Floating(Some(FloatingPaneCoordinates {
+                x: Some(PercentOrFixed::Fixed(70)),
+                y: Some(PercentOrFixed::Fixed(1)),
+                width: Some(PercentOrFixed::Fixed(20)),
+                height: Some(PercentOrFixed::Fixed(5)),
+                ..Default::default()
+            })),
+            Some(PromptBesideFocus::CLIENT),
+            None,
+        )
+        .unwrap();
+    test.send(MouseEvent::new_left_press_event(Position::new(1, 75)));
+    assert!(test.tab.floating_panes.pane_is_being_moved_with_mouse());
+    test.send(MouseEvent::new_left_release_event(option));
+    assert!(!test.tab.floating_panes.pane_is_being_moved_with_mouse());
+    let geom = test.tab.get_pane_with_id(floating).unwrap().current_geom();
+    assert!(geom.x < 60, "{geom:?}");
+    assert_eq!(test.choices(), 0);
+}
+
+#[test]
+fn a_selection_released_over_the_nested_session_prompt_ends() {
+    let mut test = PromptBesideFocus::new();
+    let option = test.option();
+    let start = test.cell(PromptBesideFocus::FOCUSED, 1);
+    test.send(MouseEvent::new_left_press_event(start));
+    assert!(test.tab.is_dragging_selection(PromptBesideFocus::CLIENT));
+    test.send(MouseEvent::new_left_motion_event(option));
+    test.send(MouseEvent::new_left_release_event(option));
+    assert!(!test.tab.is_dragging_selection(PromptBesideFocus::CLIENT));
+    assert_eq!(test.choices(), 0);
+}
+
+/// A release that misses the program's cells is reported where the pointer was last on them. At
+/// the cell of the press it would undo the drag, or click what the user dragged away from.
+#[test]
+fn a_press_held_by_a_program_is_released_at_the_last_cell_in_its_pane() {
+    let (press, motion, release) = ("\x1b[<0;6;2M", "\x1b[<32;16;3M", "\x1b[<0;16;3m");
+    for (mode, expected) in [
+        ("\x1b[?1002;1006h", vec![press, motion, release]),
+        // It asked for no motion, but the pointer moved all the same.
+        ("\x1b[?1000;1006h", vec![press, release]),
+    ] {
+        for over in ["prompt", "other pane", "own frame"] {
+            let mut test = PromptBesideFocus::new();
+            let option = test.option();
+            if over != "prompt" {
+                test.tab
+                    .clear_all_guest_modals_on_pane(PromptBesideFocus::PROMPT);
+            }
+            test.tab
+                .handle_pty_bytes(TerminalId::new(2), mode.into())
+                .unwrap();
+            let start = test.cell(PromptBesideFocus::FOCUSED, 1);
+            let mut last = test.cell(PromptBesideFocus::FOCUSED, 2);
+            last.change_column(last.column() + 10);
+            let mut end = option;
+            if over == "own frame" {
+                end = last;
+                end.change_line(0);
+            }
+            test.reports(PromptBesideFocus::FOCUSED);
+            test.send(MouseEvent::new_left_press_event(start));
+            test.send(MouseEvent::new_left_motion_event(last));
+            test.send(MouseEvent::new_left_motion_event(end));
+            test.send(MouseEvent::new_left_release_event(end));
+            assert_eq!(
+                test.reports(PromptBesideFocus::FOCUSED),
+                expected,
+                "{mode:?}, {over}"
+            );
+            assert_eq!(test.choices(), 0, "{mode:?}, {over}");
+        }
+    }
+}
+
+/// A press that only moves the focus leaves no drag behind, and its release is still not the
+/// prompt's.
+#[test]
+fn a_focusing_press_released_over_the_nested_session_prompt_chooses_nothing() {
+    let mut test = PromptBesideFocus::new();
+    let option = test.option();
+    let (client, other) = (PromptBesideFocus::CLIENT, PromptBesideFocus::FOCUSED);
+    test.tab
+        .focus_pane_with_id(PromptBesideFocus::PROMPT, false, false, client)
+        .unwrap();
+    test.send(MouseEvent::new_left_press_event(test.cell(other, 1)));
+    assert_eq!(test.tab.get_active_pane_id(client), Some(other));
+    let release = MouseEvent::new_left_release_event(option);
+    assert!(!test.tab.is_dragging(client));
+    assert_eq!(test.tab.grid_gesture_pane(client, &release), None);
+    test.send(MouseEvent::new_left_motion_event(option));
+    test.send(release);
+    assert_eq!(test.choices(), 0);
+    test.option();
+}
+
+/// With Alt the release is the host's, and the program hears of it before the prompt sees it.
+#[test]
+fn an_alt_release_of_a_program_press_over_the_nested_session_prompt_chooses_nothing() {
+    let mut test = PromptBesideFocus::new();
+    let option = test.option();
+    let other = PromptBesideFocus::FOCUSED;
+    test.tab
+        .handle_pty_bytes(TerminalId::new(2), b"\x1b[?1002;1006h".to_vec())
+        .unwrap();
+    test.reports(other);
+    test.send(MouseEvent::new_left_press_event(test.cell(other, 1)));
+    let mut release = MouseEvent::new_left_release_event(option);
+    release.alt = true;
+    test.send(release);
+    assert_eq!(test.reports(other), ["\x1b[<0;6;2M", "\x1b[<0;6;2m"]);
+    assert_eq!(test.choices(), 0);
+    test.option();
+}
+
+/// The prompt's own press counts once, and only until another button or an interruption.
+#[test]
+fn a_press_on_the_nested_session_prompt_chooses_only_with_its_own_release() {
+    let mut test = PromptBesideFocus::new();
+    let option = test.option();
+    let client = PromptBesideFocus::CLIENT;
+    let beside = test.cell(PromptBesideFocus::FOCUSED, 1);
+    for end in ["elsewhere", "right press", "interrupted"] {
+        test.send(MouseEvent::new_left_press_event(option));
+        match end {
+            "elsewhere" => test.send(MouseEvent::new_left_release_event(beside)),
+            "right press" => test.send(MouseEvent::new_right_press_event(option)),
+            _ => test.tab.interrupt_left_gesture(client),
+        }
+        test.send(MouseEvent::new_left_release_event(option));
+        assert_eq!(test.choices(), 0, "{end}");
+    }
+    // Motion between the two changes nothing.
+    test.send(MouseEvent::new_left_press_event(option));
+    test.send(MouseEvent::new_left_motion_event(option));
+    test.send(MouseEvent::new_left_release_event(option));
+    assert_eq!(test.choices(), 1);
+}
+
+/// A prompt can open under a held button, whose release then answers nothing.
+#[test]
+fn a_press_from_before_the_nested_session_prompt_chooses_nothing() {
+    for mouse_mode in ["", "\x1b[?1002;1006h"] {
+        let mut test = PromptBesideFocus::new();
+        let option = test.option();
+        let (client, pane) = (PromptBesideFocus::CLIENT, PromptBesideFocus::PROMPT);
+        test.tab.clear_all_guest_modals_on_pane(pane);
+        test.tab
+            .focus_pane_with_id(pane, false, false, client)
+            .unwrap();
+        test.tab
+            .handle_pty_bytes(TerminalId::new(1), mouse_mode.into())
+            .unwrap();
+        test.send(MouseEvent::new_left_press_event(option));
+        let release = MouseEvent::new_left_release_event(option);
+        assert_eq!(test.tab.grid_gesture_pane(client, &release), Some(pane));
+        test.tab.set_guest_modal_on_pane(pane, &[client]);
+        test.send(release);
+        assert_eq!(test.tab.grid_gesture_pane(client, &release), None);
+        assert_eq!(test.choices(), 0, "{mouse_mode:?}");
+        test.option();
+    }
+}

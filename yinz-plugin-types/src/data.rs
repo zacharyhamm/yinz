@@ -3671,7 +3671,10 @@ pub enum PluginCommand {
         Option<String>,           // stream_id: Some(_) => stream the response body back as
         // WebRequestStreamChunk events under this id
         Option<String>, // proxy: Some(_) => send this request through the given
-                        // proxy URL (e.g. "socks5://host:port") instead of direct
+                        // proxy URL (e.g. "socks5://host:port") instead of direct,
+                        // even if no_proxy in the server's environment lists the host.
+                        // An invalid URL, including an empty string, fails the request
+                        // with a 400 WebRequestResult. It is never sent direct
     ),
     CancelWebRequest(String),   // String -> stream_id
     RenameSession(SessionName), // String -> new session name

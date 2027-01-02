@@ -727,6 +727,28 @@ fn a_jump_moves_with_the_text_when_the_grid_gets_taller() {
     );
 }
 
+#[test]
+fn a_match_on_the_alternate_screen_stays_followed_through_a_resize() {
+    let mut session = Session::new();
+    session.feed("\x1b[?1049h\x1b[2;1Hneedle\x1b[8;1H");
+    session.search("needle");
+    session.term().search_up();
+    session.draw();
+    let frame = session.frame(A);
+    assert!(session.shown(A).contains(&"needle".to_owned()));
+    // The cursor must fit the smaller grid, but the text stays in its rows.
+    for density in [None, Some(DENSITY)] {
+        session.pane.set_density(density);
+        session.draw();
+        assert!(
+            session.shown(A).contains(&"needle".to_owned()),
+            "{:?}",
+            session.shown(A)
+        );
+    }
+    assert_eq!(session.frame(A), frame);
+}
+
 impl Session {
     /// Commands of three rows each, `$ cN`, `oN` and `pN`, and a last prompt with the cursor in
     /// the last row. The grid starts at `p7`.

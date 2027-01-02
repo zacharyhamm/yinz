@@ -1325,7 +1325,7 @@ impl Config {
 
     /// The configuration for a process that replaces this one. Like `to_string(false)`, and it
     /// also records what the reader cannot see: that the layout of an action was not loaded, and
-    /// that it was found in the session's `layout_dir` although the options name another one.
+    /// that it came from elsewhere than where the final options and the session look.
     pub fn to_transfer_string(&self, layout_dir: Option<&Path>) -> Result<String, ConfigError> {
         let snapshot = self.attachment_snapshot()?;
         let config = snapshot.as_ref().unwrap_or(self);

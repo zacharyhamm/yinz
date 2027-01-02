@@ -259,6 +259,9 @@ impl Grid {
         // or dispatch a truncated DCS payload. Discard the unfinished input.
         *parser = vte::Parser::new();
         if reset_interceptor {
+            if interceptor.partial_capture().is_some() {
+                self.abandon_kitty_apc();
+            }
             interceptor.reset();
         }
         self.ui_component_bytes = None;

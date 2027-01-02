@@ -475,3 +475,155 @@ with open(sys.argv[1], "a+") as lock:
         await Deno.remove(dir, { recursive: true });
     }
 });
+
+Deno.test("cleanup keeps the target branch checked out in a linked worktree", async () => {
+    const dir = await Deno.realPath(await Deno.makeTempDir());
+    const { c } = context(dir);
+    try {
+        for (const target of ["main", "trunk"]) {
+            const repo = `${dir}/${target}-repo`, tree = `${dir}/${target}`;
+            c.globalArgs.repoPath = repo;
+            await fixture(c, repo);
+            await git(c, repo, "switch", "-q", "-c", "work");
+            if (target !== "main") await git(c, repo, "branch", target);
+            await git(c, repo, "worktree", "add", "-q", tree, target);
+            await git(
+                c,
+                repo,
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "merged",
+                `${dir}/${target}-merged`,
+            );
+            // Held by no other branch, so deleting the target would lose it.
+            const only = await commit(c, tree, "only", "1");
+            for (const dryRun of [true, false]) {
+                const result = await pruneMerged(
+                    target === "main" ? { dryRun } : {
+                        dryRun,
+                        targetBranch: target,
+                    },
+                    c,
+                );
+                const e = find(result, target);
+                equal(e.action, "kept");
+                equal(e.reasons, ["target-branch"]);
+                assert(render(result).includes("target-branch"));
+                equal(
+                    find(result, "merged").action,
+                    dryRun ? "would-remove" : "removed",
+                );
+                assert(await exists(tree));
+                equal(
+                    await git(c, repo, "rev-parse", `refs/heads/${target}`),
+                    only,
+                );
+            }
+        }
+    } finally {
+        await Deno.remove(dir, { recursive: true });
+    }
+});
+
+const refs = (c: Context, repo: string) =>
+    git(c, repo, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/");
+const alias = (c: Context, repo: string, name: string, to: string) =>
+    git(c, repo, "symbolic-ref", `refs/heads/${name}`, `refs/heads/${to}`);
+
+Deno.test("cleanup keeps the branch behind a symbolic target", async () => {
+    const dir = await Deno.realPath(await Deno.makeTempDir());
+    const { c } = context(dir);
+    try {
+        for (const linked of [true, false]) {
+            const repo = `${dir}/repo-${linked}`,
+                tree = `${dir}/tree-${linked}`;
+            c.globalArgs.repoPath = repo;
+            await fixture(c, repo);
+            await alias(c, repo, "master", "main");
+            const only = await commit(c, repo, "only", "1");
+            await git(c, repo, "switch", "-q", "-c", "work", "HEAD~1");
+            await git(c, repo, "branch", "merged");
+            if (linked) {
+                await git(c, repo, "worktree", "add", "-q", tree, "master");
+            }
+            for (const dryRun of [true, false]) {
+                const result = await pruneMerged(
+                    { targetBranch: "master", dryRun },
+                    c,
+                );
+                equal(
+                    result.entries.filter((e) => e.branch === "main")
+                        .map((e) => [e.action, e.reasons]),
+                    linked ? [["kept", ["target-branch"]]] : [],
+                );
+                equal(
+                    find(result, "merged").action,
+                    dryRun ? "would-remove" : "removed",
+                );
+            }
+            equal(await refs(c, repo), "main\nmaster\nwork");
+            equal(await git(c, repo, "rev-parse", "refs/heads/main"), only);
+            equal(await exists(tree), linked);
+        }
+    } finally {
+        await Deno.remove(dir, { recursive: true });
+    }
+});
+
+Deno.test("cleanup keeps symbolic branches and the branches they point to", async () => {
+    const dir = await Deno.realPath(await Deno.makeTempDir());
+    const { c } = context(dir);
+    try {
+        // Git lists a checkout of an alias under the branch it points to.
+        for (const checkout of ["none", "linked", "primary"]) {
+            const repo = `${dir}/${checkout}`, tree = `${dir}/${checkout}-tree`;
+            c.globalArgs.repoPath = repo;
+            await fixture(c, repo);
+            await git(c, repo, "branch", "feature");
+            await git(c, repo, "branch", "merged");
+            await alias(c, repo, "alias", "main");
+            await alias(c, repo, "nested", "alias");
+            await alias(c, repo, "other", "feature");
+            if (checkout === "primary") {
+                await git(c, repo, "symbolic-ref", "HEAD", "refs/heads/alias");
+            }
+            if (checkout === "linked") {
+                await git(c, repo, "switch", "-q", "-c", "work");
+                await git(c, repo, "worktree", "add", "-q", tree, "alias");
+                await git(
+                    c,
+                    repo,
+                    "worktree",
+                    "add",
+                    "-q",
+                    tree + "2",
+                    "other",
+                );
+            }
+            const result = await pruneMerged({}, c);
+            for (const name of ["alias", "nested", "other", "feature"]) {
+                equal(find(result, name).action, "kept");
+                equal(find(result, name).reasons, ["symbolic-ref"]);
+            }
+            equal(find(result, "merged").action, "removed");
+            assert(render(result).includes("symbolic-ref"));
+            equal(
+                (await refs(c, repo)).split("\n").filter((b) => b !== "work"),
+                ["alias", "feature", "main", "nested", "other"],
+            );
+            // No checkout is left on a missing branch.
+            for (
+                const path of checkout === "linked"
+                    ? [repo, tree, tree + "2"]
+                    : [repo]
+            ) {
+                equal(await git(c, path, "status", "--porcelain"), "");
+                await git(c, path, "rev-parse", "--verify", "HEAD");
+            }
+        }
+    } finally {
+        await Deno.remove(dir, { recursive: true });
+    }
+});

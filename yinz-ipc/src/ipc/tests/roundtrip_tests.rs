@@ -3574,6 +3574,7 @@ fn test_client_messages() {
             retain_existing_plugin_panes: false,
             apply_only_to_active_tab: false,
             unresolved_layout: None,
+            layout_source: None,
         },
         terminal_id: Some(yinz_types::internal_ids::TerminalId::new(1)),
         client_id: Some(ClientId::new(100)),
@@ -6188,6 +6189,7 @@ fn override_layout_positions_survive_ipc_round_trip() {
         retain_existing_plugin_panes: true,
         apply_only_to_active_tab: false,
         unresolved_layout: None,
+        layout_source: None,
     };
     let ipc: IpcAction = action.try_into().unwrap();
     let ipc: Action = IpcAction::decode(ipc.encode_to_vec().as_slice())
@@ -6201,6 +6203,7 @@ fn override_layout_positions_survive_ipc_round_trip() {
             retain_existing_plugin_panes: true,
             apply_only_to_active_tab: false,
             unresolved_layout: None,
+            layout_source: None,
         } => assert_eq!(decoded_tabs, tabs),
         other => panic!("unexpected override action: {other:?}"),
     }
@@ -6224,6 +6227,7 @@ fn an_unresolved_override_layout_survives_ipc_and_reads_as_bare_without_the_fiel
         retain_existing_plugin_panes: false,
         apply_only_to_active_tab: true,
         unresolved_layout,
+        layout_source: None,
     };
     let action = override_layout(Some(UnresolvedLayout {
         layout_dir: None,

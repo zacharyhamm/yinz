@@ -1,5 +1,3 @@
-use crate::os_input_output::SignalEvent;
-
 use nix::sys::termios;
 use signal_hook::consts::signal::*;
 use signal_hook::iterator::Signals;
@@ -11,36 +9,12 @@ use std::os::fd::AsFd;
 use std::path::Path;
 use {yinz_ipc::ipc::IpcReceiverWithContext, yinz_ipc::ipc::IpcSenderWithContext};
 
-/// Blocking signal iterator that maps Unix signals to `SignalEvent` variants.
-/// Used by `start_signal_listener()` on a dedicated thread.
-pub(crate) struct BlockingSignalIterator {
-    signals: Signals,
+pub(crate) fn resize_signals() -> io::Result<Signals> {
+    Signals::new([SIGWINCH])
 }
 
-impl BlockingSignalIterator {
-    pub fn new() -> io::Result<Self> {
-        let signals = Signals::new([SIGWINCH, SIGTERM, SIGINT, SIGQUIT, SIGHUP])?;
-        Ok(Self { signals })
-    }
-
-    pub fn handle(&self) -> signal_hook::iterator::Handle {
-        self.signals.handle()
-    }
-}
-
-impl Iterator for BlockingSignalIterator {
-    type Item = SignalEvent;
-
-    fn next(&mut self) -> Option<SignalEvent> {
-        for signal in self.signals.forever() {
-            match signal {
-                SIGWINCH => return Some(SignalEvent::Resize),
-                SIGTERM | SIGINT | SIGQUIT | SIGHUP => return Some(SignalEvent::Quit),
-                _ => {},
-            }
-        }
-        None
-    }
+pub(crate) fn quit_signals() -> io::Result<Signals> {
+    Signals::new([SIGTERM, SIGINT, SIGQUIT, SIGHUP])
 }
 
 /// Set up client IPC channels from a connected socket.

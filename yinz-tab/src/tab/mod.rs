@@ -30,6 +30,7 @@ use crate::plugins::PluginId;
 use crate::ui::damage::CellRect;
 
 use copy_command::CopyCommand;
+use mouse_handler::TerminalMousePress;
 pub use mouse_handler::{
     MouseButton, MouseEffect, MouseHandler, PaneResizeState, ResizeDragTarget,
 };
@@ -519,7 +520,11 @@ pub struct Tab {
     /// the `selecting_with_mouse_in_pane` accessor, which only test-support builds compile.
     selecting_with_mouse_in_pane: HashMap<ClientId, PaneId>,
     pane_being_resized_with_mouse: Option<PaneResizeState>,
-    terminal_mouse_presses: HashMap<(ClientId, MouseButton), (PaneId, MouseEvent)>,
+    /// The button presses that programs hold, each where its program last saw the pointer.
+    terminal_mouse_presses: HashMap<(ClientId, MouseButton), TerminalMousePress>,
+    /// The pane whose nested-session prompt took each client's left press. Only the release of
+    /// such a press can choose an option there.
+    guest_modal_presses: HashMap<ClientId, PaneId>,
     move_or_seam_owner: Option<ClientId>,
     /// The tab's OSC 8 hyperlinks. Created here and handed to every pane's `Grid`, which writes
     /// a link as it parses one (`grid/osc.rs`, `grid.rs`, `grid/migration.rs`); read by
@@ -806,6 +811,7 @@ impl Tab {
             selecting_with_mouse_in_pane: HashMap::new(),
             pane_being_resized_with_mouse: None,
             terminal_mouse_presses: HashMap::new(),
+            guest_modal_presses: HashMap::new(),
             move_or_seam_owner: None,
             link_handler: Rc::new(RefCell::new(LinkHandler::new())),
             clipboard_provider,
@@ -4593,87 +4599,51 @@ impl Tab {
         Ok(())
     }
     pub fn toggle_pane_borderless(&mut self, pane_id: &PaneId) -> Result<()> {
-        if let Some(pane) = self.floating_panes.get_pane_mut(*pane_id) {
-            let is_borderless = pane.borderless();
-            if is_borderless {
-                pane.set_content_offset(Offset::frame(1));
-            } else {
-                pane.set_content_offset(Offset::default());
-            }
-            pane.set_borderless(!is_borderless);
-            self.set_force_render();
-            return Ok(());
-        }
-
-        if let Some(pane) = self.tiled_panes.get_pane_mut(*pane_id) {
-            let is_borderless = pane.borderless();
-            if is_borderless {
-                pane.set_content_offset(Offset::frame(1));
-            } else {
-                pane.set_content_offset(Offset::default());
-            }
-            pane.set_borderless(!is_borderless);
-            self.set_force_render();
-            return Ok(());
-        }
-
-        if let Some(pane) = self.suppressed_panes.get_mut(pane_id) {
-            let is_borderless = pane.pane.borderless();
-            if is_borderless {
-                pane.pane.set_content_offset(Offset::frame(1));
-            } else {
-                pane.pane.set_content_offset(Offset::default());
-            }
-            pane.pane.set_borderless(!is_borderless);
-            return Ok(());
-        }
-
-        // an overlay does its own frame and offset arithmetic, in `set_pane_frames`
-        if self.overlay_panes.toggle_borderless(pane_id) {
-            self.set_force_render();
-            return Ok(());
-        }
-
-        log::error!("Pane with id {:?} not found", pane_id);
-        Ok(())
+        let is_borderless = self
+            .get_pane_with_id(*pane_id)
+            .is_some_and(|pane| pane.borderless());
+        self.set_pane_borderless(pane_id, !is_borderless)
     }
     pub fn set_pane_borderless(&mut self, pane_id: &PaneId, borderless: bool) -> Result<()> {
-        // Try floating panes first
+        // Each layer works out its own content offsets from the frame style, and tells the
+        // processes behind its panes the sizes that leaves them. Until then the pane keeps the
+        // offset it has: a program hears nothing of a size that changes and changes back, so it
+        // would not repair its margins and cursor.
         if let Some(pane) = self.floating_panes.get_pane_mut(*pane_id) {
-            if borderless {
-                pane.set_content_offset(Offset::default()); // Borderless: no offset
-            } else {
-                pane.set_content_offset(Offset::frame(1)); // Bordered: 1-char offset
-            }
-            pane.set_borderless(borderless);
+            pane.set_borderless_with_content_offset(borderless, pane.get_content_offset());
             self.set_force_render();
-            return Ok(());
+            // The open member of a stack list also keeps rows for the headers above it. The hidden
+            // members follow when the next frame has worked out its width.
+            if self.floating_panes.fullscreen_pane_id() != Some(*pane_id)
+                && let Some(list) = self.stack_list_id_of_member(pane_id)
+            {
+                self.resize_open_floating_stack_member(list);
+                return Ok(());
+            }
+            return self
+                .floating_panes
+                .set_pane_frame(*pane_id)
+                .with_context(|| format!("failed to change the border of pane {pane_id:?}"));
         }
 
-        // Try tiled panes
         if let Some(pane) = self.tiled_panes.get_pane_mut(*pane_id) {
-            if borderless {
-                pane.set_content_offset(Offset::default());
-            } else {
-                pane.set_content_offset(Offset::frame(1));
-            }
-            pane.set_borderless(borderless);
+            pane.set_borderless_with_content_offset(borderless, pane.get_content_offset());
+            self.tiled_panes.reapply_pane_frames();
             self.set_force_render();
             return Ok(());
         }
 
-        // Try suppressed panes
+        // A suppressed pane is given its frame and size again when it is shown.
         if let Some(pane) = self.suppressed_panes.get_mut(pane_id) {
-            if borderless {
-                pane.pane.set_content_offset(Offset::default());
+            pane.pane.set_content_offset(if borderless {
+                Offset::default()
             } else {
-                pane.pane.set_content_offset(Offset::frame(1));
-            }
+                Offset::frame(1)
+            });
             pane.pane.set_borderless(borderless);
             return Ok(());
         }
 
-        // Try overlays, which do their own frame and offset arithmetic in `set_pane_frames`
         if self.overlay_panes.set_borderless(pane_id, borderless) {
             self.set_force_render();
             return Ok(());

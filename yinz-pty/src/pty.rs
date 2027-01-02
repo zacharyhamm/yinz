@@ -563,6 +563,8 @@ pub struct Pty {
         yinz_types::session_migration::SessionMigrationSnapshot,
     )>,
     default_editor: Option<PathBuf>,
+    /// Filters the commands a saved layout records. It runs a shell per pane on this thread, so
+    /// lookups of what is running now leave it out.
     post_command_discovery_hook: Option<String>,
     plugin_cwds: HashMap<PluginId, PathBuf>, // plugin_id -> cwd
     /// Once a layout has been reported, a session gone clean again still has to replace it:
@@ -620,6 +622,16 @@ impl Pty {
         reader: Box<dyn crate::os_input_output::AsyncReader>,
     ) {
         self.start_terminal_reader_paused(terminal_id, reader, false);
+    }
+
+    /// Abort a pane's reader and move on. It stops at its next await point, which drops its hold on
+    /// the pty. Forgetting the handle instead would detach it, and a process that outlived its run
+    /// would keep writing to the pane. A chunk already on its way to the screen still arrives.
+    fn stop_terminal_reader(&mut self, terminal_id: TerminalId) -> Option<JoinHandle<()>> {
+        self.reader_controls.remove(&terminal_id);
+        let reader = self.task_handles.remove(&terminal_id)?;
+        reader.abort();
+        Some(reader)
     }
 
     fn start_terminal_reader_paused(
@@ -969,8 +981,7 @@ impl Pty {
             },
         }
         self.track_launch(terminal_id, &run_command);
-        let _ = self.task_handles.remove(&terminal_id);
-        self.reader_controls.remove(&terminal_id);
+        self.stop_terminal_reader(terminal_id);
         self.warp_recovery.remove(&terminal_id);
         let _ = self.id_to_child_pid.remove(&terminal_id);
         let generation = self.next_rerun_generation;
@@ -1908,15 +1919,10 @@ impl Pty {
                 }
                 // Queued requests drop unconfirmed, as do late worker results.
                 self.reruns.remove(&id);
-                // Abort and move on. The reader stops at its next await point;
-                // nothing here reuses its socket, so there is nothing to wait
+                // Nothing here reuses the reader's socket, so there is nothing to wait
                 // for (the warp path, which does reuse it, waits in
                 // `stop_readers_for_warp`).
-                let reader = self.task_handles.remove(&id);
-                if let Some(handle) = &reader {
-                    handle.abort();
-                }
-                self.reader_controls.remove(&id);
+                let reader = self.stop_terminal_reader(id);
                 // Signal before forgetting the pid: the helper needs it, and for
                 // a remote pane there is no pid to forget in the first place.
                 self.signal_pane_child(id, ChildSignal::Hup);
@@ -1991,8 +1997,7 @@ impl Pty {
                     },
                 }
                 self.track_launch(id, &run_command);
-                let _ = self.task_handles.remove(&id); // if all is well, this shouldn't be here
-                self.reader_controls.remove(&id);
+                self.stop_terminal_reader(id);
                 let _ = self.id_to_child_pid.remove(&id); // if all is wlel, this shouldn't be here
                 let previous_host = self.host_of_pane(&PaneId::Terminal(id));
                 let requested_cwd = run_command.cwd.clone();

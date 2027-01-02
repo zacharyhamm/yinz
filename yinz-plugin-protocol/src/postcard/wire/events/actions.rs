@@ -542,7 +542,7 @@ actions! {
             retain_existing_plugin_panes: bool,
             apply_only_to_active_tab: bool,
             unresolved_layout: Option<Unresolved<'a>>
-        },
+        } private { layout_source },
         100 PageScrollDownByPaneId { pane_id: Pane },
         102 PageScrollUpByPaneId { pane_id: Pane },
         103 PanPane { direction: Side },

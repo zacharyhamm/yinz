@@ -275,7 +275,7 @@ impl Tab {
             || self
                 .terminal_mouse_presses
                 .iter()
-                .any(|((holder, _), (pressed, _))| *holder == client && *pressed == pane)
+                .any(|((holder, _), press)| *holder == client && press.pane == pane)
     }
 
     pub fn layout_drag_owned_by_other(&self, client: ClientId) -> bool {
@@ -304,8 +304,10 @@ impl Tab {
         offset: Option<PointerOffset>,
     ) -> Result<MouseEffect> {
         let mut released = None;
-        if let Some(button) = MouseButton::transition(event) {
+        let transition = MouseButton::transition(event);
+        if let Some(button) = transition {
             if event.event_type != MouseEventType::Release {
+                self.guest_modal_presses.remove(&client_id);
                 self.terminal_mouse_presses.remove(&(client_id, button));
             } else if event.alt && passthrough_pane_id.is_none() {
                 // Host Alt gestures consume releases before terminal dispatch.
@@ -315,9 +317,13 @@ impl Tab {
             }
         }
         let result = self.dispatch_grid_mouse(event, client_id, passthrough_pane_id, local, offset);
-        // The press is known until its release has been reported.
+        if transition.is_some() && event.event_type == MouseEventType::Release {
+            self.guest_modal_presses.remove(&client_id);
+        }
+        // The press is known until its release has been reported. One over another pane, or over
+        // a frame, was reported to nobody, and the program would take the button for held.
         if let Some(button) = released {
-            self.terminal_mouse_presses.remove(&(client_id, button));
+            self.release_terminal_mouse(client_id, button)?;
         }
         result
     }
@@ -351,7 +357,7 @@ impl Tab {
         result
     }
 
-    fn is_dragging(&self, client: ClientId) -> bool {
+    pub(super) fn is_dragging(&self, client: ClientId) -> bool {
         self.owns_layout_drag(client) || self.selecting_with_mouse_in_pane.contains_key(&client)
     }
 
@@ -427,24 +433,48 @@ impl Tab {
     pub fn terminal_mouse_owner(&self, client: ClientId, button: MouseButton) -> Option<PaneId> {
         self.terminal_mouse_presses
             .get(&(client, button))
-            .map(|(id, _)| *id)
+            .map(|press| press.pane)
     }
 
-    /// Complete a cancelled grid press at its verified terminal and local position. No pointer is
-    /// there any more, so a report in pixels names the middle of that cell.
+    /// A program's held press goes where the pointer is now in its pane, even if the program did
+    /// not ask for motion. `event` is that motion in the pane's grid.
+    pub(super) fn move_terminal_press(
+        &mut self,
+        client: ClientId,
+        pane: PaneId,
+        event: &MouseEvent,
+        offset: Option<PointerOffset>,
+    ) {
+        for (held, button) in [
+            (event.left, MouseButton::Left),
+            (event.middle, MouseButton::Middle),
+            (event.right, MouseButton::Right),
+        ] {
+            if held
+                && let Some(press) = self.terminal_mouse_presses.get_mut(&(client, button))
+                && press.pane == pane
+            {
+                press.event.position = event.position;
+                press.offset = offset;
+            }
+        }
+    }
+
+    /// Complete a program's press whose release does not reach its pane. The program is told of
+    /// it where the pointer was last seen in that pane, so that the release moves nothing.
     pub fn release_terminal_mouse(
         &mut self,
         client_id: ClientId,
         button: MouseButton,
     ) -> Result<()> {
-        if let Some((id, mut event)) = self.terminal_mouse_presses.remove(&(client_id, button)) {
-            event.event_type = MouseEventType::Release;
+        if let Some(mut press) = self.terminal_mouse_presses.remove(&(client_id, button)) {
+            press.event.event_type = MouseEventType::Release;
             if let Some(report) = self
-                .get_pane_with_id(id)
+                .get_pane_with_id(press.pane)
                 .and_then(|pane| pane.terminal())
-                .and_then(|term| term.mouse_event(&event, None, client_id))
+                .and_then(|term| term.mouse_event(&press.event, press.offset, client_id))
             {
-                self.write_mouse_to_pane_id(report.into_bytes(), id, Some(client_id))
+                self.write_mouse_to_pane_id(report.into_bytes(), press.pane, Some(client_id))
                     .context("release interrupted terminal mouse")?;
             }
         }
@@ -465,6 +495,7 @@ impl Tab {
     }
 
     pub fn interrupt_left_gesture(&mut self, client_id: ClientId) {
+        self.guest_modal_presses.remove(&client_id);
         self.terminal_mouse_presses
             .remove(&(client_id, MouseButton::Left));
         if self.owns_layout_drag(client_id) {

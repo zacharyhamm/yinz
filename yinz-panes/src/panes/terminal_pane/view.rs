@@ -190,8 +190,12 @@ impl TerminalPane {
         }
     }
 
-    /// A resize moves the cursor by as many rows as the text around the jump.
+    /// A resize moves the cursor by as many rows as the text around the jump. On the alternate
+    /// screen it moves no text, and the cursor only as far as it must to stay on the screen.
     pub(super) fn move_jump_with_cursor(&mut self, before: Option<(usize, usize)>) {
+        if self.grid.is_alternate_mode_active() {
+            return;
+        }
         let after = self.grid.selection_cursor_coordinates();
         if let (Some(jump), Some((_, before)), Some((_, after))) =
             (self.jump.as_mut(), before, after)

@@ -94,7 +94,9 @@ Yinz warns if graphics, large snapshots or older versions force a
 ## Know what survives
 
 Reattach after detaching or closing a native window. Unexpected terminal
-closure also detaches by default (`on_force_close`). After a server crash,
+closure also detaches by default (`on_force_close`). If the session does not
+respond, the client exits after five seconds, or sooner if you `kill` it again
+after the first second. After a server crash,
 [check for survivors](#reclaim-a-surviving-process) before restoring a layout.
 
 ### Restore a saved layout

@@ -963,6 +963,12 @@ impl Cursor {
             shape: CursorShape::Initial,
         }
     }
+    /// Keep the cursor within a screen of this size. Column `columns` is where the cursor waits to
+    /// wrap after printing at the edge.
+    pub(super) fn clamp_to(&mut self, rows: usize, columns: usize) {
+        self.y = self.y.min(rows - 1);
+        self.x = self.x.min(columns);
+    }
     pub fn change_shape(&mut self, shape: CursorShape) {
         self.shape = shape;
     }

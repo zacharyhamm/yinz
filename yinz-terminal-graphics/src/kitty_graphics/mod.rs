@@ -29,7 +29,7 @@
 //!
 //! # Judgement calls, deliberately left green
 //!
-//! Twelve places where the specification does not say enough to call the current behaviour wrong,
+//! Fourteen places where the specification does not say enough to call the current behaviour wrong,
 //! or where two of its rules pull in opposite directions. They are pinned as-is so a future
 //! change to any of them is a visible decision:
 //!
@@ -89,6 +89,12 @@
 //!   spec says nothing either way, and this falls out of deriving the placements from the cells
 //!   rather than tracking them: the cells are the placement, and only the ones on screen are ever
 //!   drawn. See `Grid::kitty_refresh_placeholder_placements`.
+//! * An ESC in a command that does not start its terminator abandons the command, as CAN and SUB do.
+//!   So a viewer that is killed during an upload does not hide what the shell prints next. The rest
+//!   of a chunked upload is dropped with it, because its missing part would otherwise be taken from
+//!   the next image. A command longer than 1 MiB also ends the upload, with `EINVAL`. The spec limits
+//!   chunks to 4096 bytes and does not mention interrupted commands. See
+//!   `interceptor_tests::an_escape_inside_a_payload_abandons_the_command`.
 //! * Control keys this terminal does not implement are ignored rather than rejected. The spec is
 //!   silent and kitty is stricter (EINVAL on an unknown key character); a multiplexer sits
 //!   between clients and a possibly-newer host terminal, so lenience is the safer default. See

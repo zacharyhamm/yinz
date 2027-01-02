@@ -256,10 +256,11 @@ yinz pty-host adopt --host HOST TOKEN
 ```
 
 Adoption checks the previous owner and can take over after 15 seconds
-without a reply. The old pane stops reconnecting when it learns of adoption.
-If the list is incomplete, retry before starting another job. Supervisors
-from v0.1.2 and v0.1.3 lack broker tokens and their own expiry. If recovery
-fails, open a session on the host and use `yinz pty-host list` and
+without a reply, or a few minutes if output is stuck on its link. The old
+pane stops reconnecting when it learns of adoption. If the list is
+incomplete, retry before starting another job. Supervisors from v0.1.2 and
+v0.1.3 lack broker tokens and their own expiry. If recovery fails, open a
+session on the host and use `yinz pty-host list` and
 `yinz pty-host adopt ID` locally.
 
 ### Errors

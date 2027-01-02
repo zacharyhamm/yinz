@@ -1063,6 +1063,7 @@ pub fn action_of_kind(tc: &hegel::TestCase, kind: ActionKind) -> Action {
                     // The loader makes the folder absolute.
                     cwd: optional_paths(tc).map(|cwd| std::path::Path::new("/").join(cwd)),
                 }),
+                layout_source: None,
             }
         },
         ActionKind::QueryTabNames => Action::QueryTabNames,

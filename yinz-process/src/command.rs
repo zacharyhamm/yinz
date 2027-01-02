@@ -85,6 +85,13 @@ pub fn prepare_command(cmd: &RunCommand) -> Result<std::process::Command> {
     let (program, args) = exec_program_and_args(cmd).context("failed to resolve pane command")?;
     let mut command = std::process::Command::new(program);
     command.args(args);
+    if is_agent_launch(cmd) {
+        // The agent works in the repository that Yinz prepared for it. A launch that names
+        // another one sets it again through its env wrapper.
+        for key in yinz_runtime::envs::GIT_REPOSITORY_ENV_KEYS {
+            command.env_remove(key);
+        }
+    }
     if let Some(current_dir) = &cmd.cwd {
         if cmd.require_cwd || current_dir.is_dir() {
             command.current_dir(current_dir);
@@ -99,6 +106,24 @@ pub fn prepare_command(cmd: &RunCommand) -> Result<std::process::Command> {
         command.child_setup([Step::VerifyDirectory(directory.0.clone())]);
     }
     Ok(command)
+}
+
+/// Whether Yinz launched or restored `cmd` as an agent, by the markers its launchers leave.
+/// A command that only names an agent is the user's own.
+fn is_agent_launch(cmd: &RunCommand) -> bool {
+    let marker = format!("{}=1", yinz_types::agent::AGENT_PANE_ENV);
+    cmd.resume_agent.is_some()
+        || cmd.originating_plugin.as_ref().is_some_and(|plugin| {
+            plugin
+                .context
+                .contains_key(yinz_types::data::AGENT_PANE_CONTEXT)
+        })
+        || (cmd.command.file_name().is_some_and(|name| name == "env")
+            && cmd
+                .args
+                .iter()
+                .take_while(|arg| arg.contains('='))
+                .any(|arg| *arg == marker))
 }
 
 /// Whether `cmd` can be exec'd, as far as this machine can tell before trying. A Bubblewrap

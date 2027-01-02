@@ -1052,3 +1052,34 @@ fn a_project_uninstall_keeps_the_script_a_user_install_uses() {
     assert!(!user.script.exists());
     std::fs::remove_dir_all(temp).unwrap();
 }
+
+#[test]
+fn a_project_uninstall_keeps_the_script_another_project_uses() {
+    let temp = temp_dir("two-projects");
+    let yinz = fake_yinz(&temp);
+    let first = project_files(&temp);
+    let second = Files {
+        project: Some(temp.join("other")),
+        ..project_files(&temp)
+    };
+    install(&first, &yinz, false).unwrap();
+    install(&second, &yinz, false).unwrap();
+    let wired = std::fs::read(second.settings()).unwrap();
+
+    uninstall(&first).unwrap();
+    assert!(events_in(&first.settings()).is_empty());
+    assert_eq!(std::fs::read(second.settings()).unwrap(), wired);
+    assert!(
+        second.script.exists(),
+        "the other project still points at it"
+    );
+
+    // Nothing is installed for the user, and this still removes the script.
+    uninstall(&Files {
+        project: None,
+        ..project_files(&temp)
+    })
+    .unwrap();
+    assert!(!second.script.exists());
+    std::fs::remove_dir_all(temp).unwrap();
+}

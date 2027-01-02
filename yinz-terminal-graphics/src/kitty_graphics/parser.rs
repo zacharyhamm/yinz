@@ -389,6 +389,15 @@ impl KittyCommandParser {
     pub fn abort_pending(&mut self) {
         self.pending = None;
     }
+    /// The error for a command that is too long to parse, of which only the control data is left.
+    /// If it is part of a chunked upload, this ends the upload.
+    pub fn reject_oversized(&mut self, control: &[u8]) -> KittyError {
+        let echo = match self.pending.take() {
+            Some(pending) => EchoFields::from_command(&pending.command),
+            None => scan_echo_fields(split_control_payload(control).0),
+        };
+        echo.error(KittyErrorCode::Einval, "command too large")
+    }
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
     }

@@ -27,6 +27,11 @@ pub fn feed_bytes(
             InterceptorResult::Captured(command) => {
                 grid.handle_kitty_apc(&command);
             },
+            InterceptorResult::Abandoned(forwarded) => {
+                grid.abandon_kitty_apc();
+                vte_parser.advance(grid, forwarded.as_slice());
+            },
+            InterceptorResult::Oversized(control) => grid.reject_oversized_kitty_apc(&control),
         }
     }
 }

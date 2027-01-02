@@ -22,6 +22,10 @@ use yinz_bus::os_input_output::{
 use yinz_types::command::PaneTarget;
 use yinz_types::data::RemotePaneHandoff;
 
+use nix::{
+    sys::signal::{killpg, Signal},
+    unistd::Pid,
+};
 use rustix::net::{shutdown, Shutdown};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tempfile::tempfile;
@@ -37,9 +41,10 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     env,
     fs::File,
-    io::{self, Write},
+    io::{self, Read, Seek, Write},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{
         Arc, Condvar, LockResult, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
     },
@@ -2202,6 +2207,10 @@ impl ServerOsInputOutput {
     }
 }
 
+/// How long the saved command filter may take. The pty thread waits for it, and every pane waits
+/// for the pty thread.
+const POST_COMMAND_HOOK_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Session saves and foreground polling run repeatedly. Query only the
 /// requested processes, regardless of how many tasks the host is running.
 fn pane_processes(pids: &[sysinfo::Pid], fields: ProcessRefreshKind) -> System {
@@ -2288,6 +2297,8 @@ impl ServerEnvironment for ServerOsInputOutput {
         let refresh_kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
         let system_info = pane_processes(&sysinfo_pids, refresh_kind);
 
+        let session_name = self.pty_backend.session_name();
+        let mut post_hook = post_hook.as_deref();
         let mut cmds = HashMap::new();
         for (terminal_id, fg_pid) in terminal_to_fg_pid {
             let Some(process) = system_info.process(sysinfo::Pid::from_u32(fg_pid.get())) else {
@@ -2301,8 +2312,12 @@ impl ServerEnvironment for ServerOsInputOutput {
             if command.is_empty() {
                 continue;
             }
-            let command =
-                apply_post_command_hook(command, post_hook, &self.pty_backend.session_name());
+            let command = apply_post_command_hook(
+                command,
+                &mut post_hook,
+                &session_name,
+                POST_COMMAND_HOOK_TIMEOUT,
+            );
             cmds.insert(terminal_id, command);
         }
         cmds
@@ -2369,44 +2384,104 @@ fn server_os_input_with_backend(
     })
 }
 
+/// The command to save: what the hook prints for it, or `command` itself when the hook fails or
+/// prints it back.
+///
+/// A hook that runs past `timeout` is taken out of `post_hook`, so one that hangs holds up a save
+/// once rather than once per pane.
 fn apply_post_command_hook(
     command: Vec<String>,
-    post_hook: &Option<String>,
+    post_hook: &mut Option<&str>,
     session_name: &SessionName,
+    timeout: Duration,
 ) -> Vec<String> {
-    let Some(post_hook) = post_hook else {
+    let Some(script) = *post_hook else {
         return command;
     };
-    let stringified = command.join(" ");
-    let cmd = match run_command_hook(&stringified, post_hook, session_name) {
-        Ok(command) => command,
-        Err(e) => {
-            Err::<(), _>(anyhow!("post command discovery hook failed to run: {e}")).non_fatal();
-            stringified
+    let original = command.join(" ");
+    let filtered = match run_command_hook(&original, script, session_name, timeout) {
+        Ok(Some(filtered)) => filtered,
+        Ok(None) => {
+            *post_hook = None;
+            Err::<(), _>(anyhow!("it was still running after {timeout:?}"))
+                .context("stop the post command discovery hook and save commands unfiltered")
+                .non_fatal();
+            return command;
+        },
+        Err(error) => {
+            Err::<(), _>(error)
+                .context("run the post command discovery hook")
+                .non_fatal();
+            return command;
         },
     };
-    cmd.trim()
+    // The hook sees one line of text. Only a command it rewrote has lost its argument boundaries.
+    if filtered
         .split_ascii_whitespace()
-        .map(|p| p.to_owned())
+        .eq(original.split_ascii_whitespace())
+    {
+        return command;
+    }
+    filtered
+        .split_ascii_whitespace()
+        .map(str::to_owned)
         .collect()
 }
 
+/// What the hook prints for `original_command`, or `None` if it was still running at `timeout` and
+/// has been killed, along with everything in its process group.
 fn run_command_hook(
     original_command: &str,
     hook_script: &str,
     session_name: &SessionName,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let output = Command::new("sh")
+    timeout: Duration,
+) -> Result<Option<String>> {
+    // Files rather than pipes: nothing has to drain them while the hook runs, and a process it
+    // leaves behind cannot hold them open past its exit.
+    let mut stdout = tempfile().context("create the hook's output file")?;
+    let mut stderr = tempfile().context("create the hook's error file")?;
+    let mut hook = Command::new("sh")
         .arg("-c")
         .arg(hook_script)
         .env("RESURRECT_COMMAND", original_command)
         .envs(yinz_runtime::envs::child_session_env(session_name))
-        .output()?;
-
-    if !output.status.success() {
-        return Err(format!("Hook failed: {}", String::from_utf8_lossy(&output.stderr)).into());
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone().context("share the hook's output file")?)
+        .stderr(stderr.try_clone().context("share the hook's error file")?)
+        .process_group(0)
+        .spawn()
+        .context("start the hook")?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = hook.try_wait().context("wait for the hook")? {
+            break status;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            // The shell has not been reaped, so its pid still names the group it leads.
+            killpg(Pid::from_raw(hook.id() as i32), Signal::SIGKILL)
+                .context("kill the hook's process group")
+                .non_fatal();
+            hook.wait().context("reap the hook")?;
+            return Ok(None);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(2)));
+    };
+    let read = |file: &mut File| -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        file.rewind().context("rewind the hook's output")?;
+        file.read_to_end(&mut bytes)
+            .context("read the hook's output")?;
+        Ok(bytes)
+    };
+    if !status.success() {
+        bail!(
+            "the hook failed with {status}: {}",
+            String::from_utf8_lossy(&read(&mut stderr)?)
+        );
     }
-    Ok(String::from_utf8(output.stdout)?.trim().to_string())
+    let filtered = String::from_utf8(read(&mut stdout)?).context("decode the hook's output")?;
+    Ok(Some(filtered.trim().to_owned()))
 }
 
 #[cfg(test)]

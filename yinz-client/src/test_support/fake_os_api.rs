@@ -37,6 +37,7 @@ pub struct FakeClientOsApi {
     signal_rx: Option<yinz_runtime::channels::Receiver<SignalEvent>>,
     signal_setup_error: bool,
     before_signal_listener: Option<Arc<dyn Fn() + Send + Sync>>,
+    owns_process: bool,
 }
 
 impl Default for FakeClientOsApi {
@@ -57,6 +58,7 @@ impl Default for FakeClientOsApi {
             signal_rx: None,
             signal_setup_error: false,
             before_signal_listener: None,
+            owns_process: false,
         }
     }
 }
@@ -146,6 +148,13 @@ impl FakeClientOsApi {
         self
     }
 
+    /// Act as the real client of this process: install its panic hook and write to its stdout.
+    /// Only for a child process, which the client may end.
+    pub fn owning_the_process(mut self) -> Self {
+        self.owns_process = true;
+        self
+    }
+
     /// Every message the client sent to the server, in order.
     pub fn sent_messages(&self) -> Vec<ClientToServerMsg> {
         self.sent_to_server.get()
@@ -231,6 +240,9 @@ impl TtyControl for FakeClientOsApi {
 
 impl StdioAccess for FakeClientOsApi {
     fn get_stdout_writer(&self) -> Box<dyn Write> {
+        if self.owns_process {
+            return Box::new(io::stdout());
+        }
         Box::new(crate::terminal_escapes::HostWriter::with_stall_policy(
             FakeStdout(
                 self.stdout.clone(),
@@ -347,10 +359,7 @@ impl SignalSource for FakeClientOsApi {
                     }
                     match operation.recv(&signals) {
                         Ok(SignalEvent::Resize) => sigwinch_cb(),
-                        Ok(SignalEvent::Quit) => {
-                            quit_cb();
-                            break;
-                        },
+                        Ok(SignalEvent::Quit) => quit_cb(),
                         Err(_) => break,
                     }
                 }
@@ -364,7 +373,7 @@ impl ClientOsApi for FakeClientOsApi {
         None
     }
     fn should_install_panic_hook(&self) -> bool {
-        false
+        self.owns_process
     }
     fn box_clone(&self) -> Box<dyn ClientOsApi> {
         Box::new(self.clone())

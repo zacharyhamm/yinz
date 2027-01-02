@@ -1172,14 +1172,20 @@ still move the binding and use it as `expected`. Yinz restores the missing
 field when the runner sends the binding back on the same key or unbinds the
 original key in the same request. A bare override on an unrelated key stays bare.
 
-A received action whose swap layouts are null is not a full copy. When a
-`RebindKeys` or `RebindKeysGuarded` request binds an action that equals the
-received form of one that is still bound for the client or in the saved
-configuration, Yinz binds the full action. To move a binding, unbind the old key
-and rebind the new one in the same request. An action sent after its binding is
-gone stays without its swap layouts, and a tab that it opens uses the session's.
-Never bind or run a received `"NoOp"` in place of the action it stands for: it
-does nothing.
+A received action whose swap layouts are null is not a full copy. Nor is an
+`OverrideLayout` with `tabs`: it does not say which layout they came from, and
+Yinz needs that to save the binding. When a `RebindKeys` or `RebindKeysGuarded`
+request binds an action that equals the received form of one that is still bound
+for the client or in the saved configuration, Yinz binds the full action. To move
+a binding, unbind the old key and rebind the new one in the same request. An
+action sent after its binding is gone stays without its swap layouts, and a tab
+that it opens uses the session's. Such an `OverrideLayout` still runs, but cannot
+be saved. While it is bound, Yinz also refuses live updates, the settings editor
+and other saved rebinds by that client, until the key is unbound or bound to
+something else. The same applies to one that can stand for bindings of different
+layouts with equal contents, because Yinz does not guess which is meant. Move
+those one request at a time. Never bind or run a received `"NoOp"` in place of
+the action it stands for: it does nothing.
 
 A folder or file path that is not UTF-8 arrives in readable form, with U+FFFD in
 place of each invalid sequence, in the events that carry one: `ModeUpdate`,

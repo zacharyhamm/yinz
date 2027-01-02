@@ -4,7 +4,8 @@ use yinz_types::pane_size::Size;
 use yinz_types::style::default_palette;
 
 use crate::os_input_output_unix::{
-    disable_mouse_support, enable_mouse_support, set_signal_keys, setup_ipc, BlockingSignalIterator,
+    disable_mouse_support, enable_mouse_support, quit_signals, resize_signals, set_signal_keys,
+    setup_ipc,
 };
 use std::io::prelude::*;
 use std::io::IsTerminal;
@@ -421,6 +422,7 @@ pub trait ServerConnection {
 /// Signals and other process-level environment the client reacts to.
 pub trait SignalSource {
     /// Registers signals before returning; stopping or dropping the guard joins the listener.
+    /// `quit_cb` runs for every quit signal, and a blocked `sigwinch_cb` does not delay it.
     fn start_signal_listener(
         &self,
         sigwinch_cb: Box<dyn Fn() + Send>,
@@ -853,38 +855,50 @@ impl SignalSource for ClientOsInputOutput {
         sigwinch_cb: Box<dyn Fn() + Send>,
         quit_cb: Box<dyn Fn() + Send>,
     ) -> Result<SignalListener> {
-        let signals = BlockingSignalIterator::new().context("failed to register client signals")?;
-        let handle = signals.handle();
-        let stopped = signals.handle();
+        let mut resizes = resize_signals().context("failed to register the resize signal")?;
+        let mut quits = quit_signals().context("failed to register the quit signals")?;
+        let handles = [resizes.handle(), quits.handle()];
+        let stopped = resizes.handle();
         let connection = self.clone();
-        SignalListener::spawn(
-            move || handle.close(),
-            move || {
-                let mut last_resize = None;
-                for event in signals {
-                    if !connection.is_current_connection() {
+        let current = self.clone();
+        let report_resizes = move || {
+            let mut last_resize = None;
+            for _ in resizes.forever() {
+                if !connection.is_current_connection() {
+                    break;
+                }
+                // Signal delivery coalesces bursts while the listener
+                // waits. Report the first resize immediately.
+                let delay = resize_delay(last_resize, time::Instant::now());
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                    if stopped.is_closed() || !connection.is_current_connection() {
                         break;
                     }
-                    match event {
-                        SignalEvent::Resize => {
-                            // Signal delivery coalesces bursts while the listener
-                            // waits. Report the first resize immediately.
-                            let delay = resize_delay(last_resize, time::Instant::now());
-                            if !delay.is_zero() {
-                                thread::sleep(delay);
-                                if stopped.is_closed() || !connection.is_current_connection() {
-                                    break;
-                                }
-                            }
-                            last_resize = Some(time::Instant::now());
-                            sigwinch_cb();
-                        },
-                        SignalEvent::Quit => {
-                            quit_cb();
-                            break;
-                        },
-                    }
                 }
+                last_resize = Some(time::Instant::now());
+                sigwinch_cb();
+            }
+        };
+        SignalListener::spawn(
+            move || handles.iter().for_each(|handle| handle.close()),
+            move || {
+                // Reporting a resize blocks when the server has stopped reading, which is just
+                // when a quit signal must still get through.
+                thread::scope(|scope| {
+                    thread::Builder::new()
+                        .name("resize_listener".to_string())
+                        .spawn_scoped(scope, report_resizes)
+                        .map(drop)
+                        .context("failed to spawn the resize listener")
+                        .non_fatal();
+                    for _ in quits.forever() {
+                        if !current.is_current_connection() {
+                            break;
+                        }
+                        quit_cb();
+                    }
+                });
             },
         )
     }

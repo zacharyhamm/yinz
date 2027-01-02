@@ -316,7 +316,7 @@ impl App {
             .filter(|app| !app.space.regions.is_empty())
             .map(|app| app.pane)
             .collect();
-        self.selection.hide(hidden);
+        self.selection.hide(self.state.screen(), hidden);
         // A pane with its own text size has its own selection, all of which the app hides.
         self.drop_pane_selection(&panes);
     }

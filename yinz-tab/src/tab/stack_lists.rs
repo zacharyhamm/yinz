@@ -752,11 +752,8 @@ impl Tab {
         self.resize_stack_list_hidden_members_inner(stack_list_id, false)
             .non_fatal();
     }
-    fn resize_stack_list_hidden_members_inner(
-        &mut self,
-        stack_list_id: StackListId,
-        force: bool,
-    ) -> Result<()> {
+    /// Give the open member of a floating stack list its frame, and rows for the headers above it.
+    pub(super) fn resize_open_floating_stack_member(&mut self, stack_list_id: StackListId) {
         if let Some(list) = self.stack_lists.get(&stack_list_id) {
             let headers_visible = self.floating_stack_headers_visible(list);
             if self.floating_panes.fullscreen_pane_id() != Some(list.visible)
@@ -776,6 +773,13 @@ impl Tab {
                 }
             }
         }
+    }
+    fn resize_stack_list_hidden_members_inner(
+        &mut self,
+        stack_list_id: StackListId,
+        force: bool,
+    ) -> Result<()> {
+        self.resize_open_floating_stack_member(stack_list_id);
 
         let (visible_geom, visible_offset, hidden_members) = {
             let list = match self.stack_lists.get(&stack_list_id) {

@@ -72,6 +72,8 @@ struct MockOsApi {
     terminal_source_refs: Arc<Mutex<HashMap<TerminalId, TerminalSourceRef>>>,
     cmds: Arc<Mutex<HashMap<ProcessId, Vec<String>>>>,
     cmds_by_ppid: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    /// The saved-command filter each foreground lookup was given, in order.
+    foreground_hooks: Arc<Mutex<Vec<Option<String>>>>,
     /// Every pid-addressed signal, recorded so a test can assert one was never
     /// sent. This is the whole point for remote panes: the failure being guarded
     /// against is a signal that *is* delivered, to the wrong process.
@@ -153,6 +155,7 @@ impl MockOsApi {
             supervisor_exits: Default::default(),
             cmds: Arc::new(Mutex::new(HashMap::new())),
             cmds_by_ppid: Arc::new(Mutex::new(HashMap::new())),
+            foreground_hooks: Default::default(),
             local_signals: Arc::new(Mutex::new(Vec::new())),
             remote_panes: Arc::new(Mutex::new(std::collections::HashSet::new())),
             remote_signals: Arc::new(Mutex::new(Vec::new())),
@@ -689,8 +692,12 @@ impl ServerEnvironment for MockOsApi {
     fn get_foreground_cmds(
         &self,
         panes: &[(TerminalId, ProcessId)],
-        _: &Option<String>,
+        post_hook: &Option<String>,
     ) -> HashMap<TerminalId, Vec<String>> {
+        self.foreground_hooks
+            .lock()
+            .unwrap()
+            .push(post_hook.clone());
         let cmds_by_ppid = self.cmds_by_ppid.lock().unwrap();
         panes
             .iter()
@@ -936,6 +943,32 @@ fn saved_panes_prefer_the_foreground_command_and_keep_the_child_directory() {
         assert_eq!(cwd, std::path::Path::new("/project/source"));
         mock.clear_foreground_cmd(pid);
     }
+}
+
+/// The hook is a shell per pane on the pty thread, and what it prints is the command to save, not
+/// the one that is running.
+#[test]
+fn only_a_saved_layout_runs_the_command_discovery_hook() {
+    let mock = MockOsApi::new();
+    let pid = ProcessId::new(100);
+    let pane = PaneId::Terminal(TerminalId::new(1));
+    mock.set_cmd(pid, vec!["/bin/zsh".into()]);
+    mock.set_foreground_cmd(pid, vec!["cargo".into(), "build".into()]);
+    let (mut pty, _rx) = make_pty_with_plugin_receiver(mock.clone());
+    set_active_terminal(&mut pty, TerminalId::new(1), pid);
+    let hook = Some("echo filtered".to_owned());
+    pty.reconfigure(None, hook.clone());
+    let hooks_given = || std::mem::take(&mut *mock.foreground_hooks.lock().unwrap());
+
+    pty.update_and_report_cwds();
+    assert_eq!(hooks_given(), [None], "the periodic sweep");
+    pty.get_pane_running_command(pane);
+    assert_eq!(hooks_given(), [None], "one pane's running command");
+    pty.get_panes_metadata(&[pane]);
+    assert_eq!(hooks_given(), [None], "the pane listing");
+
+    pty.populate_session_layout_metadata(&mut Default::default());
+    assert_eq!(hooks_given(), [hook], "the saved layout");
 }
 
 #[test]
@@ -1547,6 +1580,52 @@ fn suspended_sandbox_and_remote_reruns_use_the_worker() {
         let (pending, spawned) = resolved_rerun(&pty_rx);
         assert!(!pending.run_command.hold_on_start);
         pty.handle_rerun_spawned(pending, spawned).unwrap();
+    }
+}
+
+/// A process that outlives its run keeps the old pty open, so the old reader never sees EOF.
+#[test]
+fn a_rerun_stops_the_previous_runs_reader() {
+    struct Survivor(tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>);
+    #[async_trait::async_trait]
+    impl AsyncReader for Survivor {
+        async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let bytes = self.0.recv().await.unwrap_or_default();
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
+        }
+    }
+    type Rerun = fn(&mut Pty) -> Result<()>;
+    let reruns: [(&str, Rerun); 2] = [
+        ("on the pty thread", |pty| {
+            pty.rerun_command_in_pane(PaneId::Terminal(TERMINAL_41), RunCommand::default())
+        }),
+        ("on a worker", |pty| {
+            pty.request_rerun(PaneId::Terminal(TERMINAL_41), RunCommand::default(), None)
+        }),
+    ];
+    for (name, rerun) in reruns {
+        let (mut pty, _plugin_rx, screen_rx) = make_pty_with_screen_receiver(MockOsApi::new());
+        let (pty_tx, _pty_rx) = channels::unbounded();
+        pty.bus.senders.to_pty = Some(SenderWithContext::new(pty_tx));
+        let (output, survivor) = tokio::sync::mpsc::unbounded_channel();
+        pty.start_terminal_reader(TERMINAL_41, Box::new(Survivor(survivor)));
+        output.send(b"first run".to_vec()).unwrap();
+        let (event, _) = screen_rx
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap();
+        assert!(
+            matches!(&event, ScreenInstruction::PtyBytes(TERMINAL_41, bytes) if bytes == b"first run"),
+            "{event:?}"
+        );
+
+        rerun(&mut pty).unwrap();
+
+        async_runtime()
+            .block_on(async {
+                tokio::time::timeout(yinz_test_support::default_timeout(), output.closed()).await
+            })
+            .unwrap_or_else(|_| panic!("rerun {name}: the old reader still feeds the pane"));
     }
 }
 

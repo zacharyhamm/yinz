@@ -641,12 +641,12 @@ impl Grid {
         anyhow::ensure!(
             state.width > 0
                 && state.height > 0
-                && state.cursor.x <= state.width
-                && state.cursor.y < state.height
                 && state.scroll_region.0 <= state.scroll_region.1
                 && state.scroll_region.1 < state.height,
-            "invalid terminal snapshot dimensions or cursor"
+            "invalid terminal snapshot dimensions"
         );
+        // Older servers left the cursor outside an alternate screen that shrank.
+        state.cursor.clamp_to(state.height, state.width);
         state.restore_link_origins(&unmarked);
         let palettes: Vec<_> = state
             .palettes
@@ -788,6 +788,7 @@ impl Grid {
         self.agent_theme.palettes = palettes.iter().map(Rc::downgrade).collect();
         self.horizontal_tabstops = TabStops::restore(tabstop_width, state.horizontal_tabstops);
         self.cursor = state.cursor;
+        self.cursor_before_shrink = None;
         self.cursor_is_hidden = state.cursor_is_hidden;
         self.saved_cursor_position = state.saved_cursor_position;
         self.scroll_region = state.scroll_region;

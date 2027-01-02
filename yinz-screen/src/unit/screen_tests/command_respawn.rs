@@ -500,6 +500,22 @@ fn session_reports(jobs: &[BackgroundJob]) -> usize {
         .count()
 }
 
+/// A plugin that asks about one pane has to learn that its paths are another machine's.
+#[test]
+fn a_single_pane_query_names_the_pane_host() {
+    let (mut screen, _background_jobs) = screen_with_background_jobs(Size { cols: 80, rows: 20 });
+    new_tab(&mut screen, 1, TabId::new(0));
+    let terminal = crate::TerminalId::new(1);
+    let host = |screen: &Screen| {
+        let info = screen.get_pane_info(PaneId::Terminal(terminal)).unwrap();
+        info.process.host
+    };
+    for expected in [None, Some("build-box".to_owned()), None] {
+        screen.set_pane_host(terminal, expected.clone()).unwrap();
+        assert_eq!(host(&screen), expected);
+    }
+}
+
 /// Where a pane runs reaches plugins through the whole session manifest, so an `UpdatePaneHost`
 /// that changes nothing is a broadcast that says nothing. Both no-change cases are ordinary:
 /// a workflow step respawning on the host it was already on re-reports that host, and closing a

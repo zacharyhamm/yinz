@@ -16,6 +16,7 @@ pub mod layout_palette;
 pub mod link;
 pub mod multiple_select;
 pub mod new_agent;
+mod open_path;
 pub mod plugin_palette;
 pub mod status_bar;
 pub mod status_render;

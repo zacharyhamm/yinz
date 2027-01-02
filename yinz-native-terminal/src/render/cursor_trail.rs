@@ -57,6 +57,8 @@ impl TrailMesh {
 pub struct CursorSnapshot {
     pub row: usize,
     pub col: usize,
+    /// How many columns the character under the cursor has.
+    pub cols: usize,
     pub visible: bool,
     pub shape: CursorShape,
     pub color: Srgb,
@@ -69,7 +71,7 @@ impl CursorSnapshot {
         pane: &HeldOut,
         normal: CellMetrics,
     ) -> bool {
-        let rect = PixelBox::from_cursor(self.row, self.col, self.shape, grid);
+        let rect = PixelBox::from_cursor(self, grid);
         pane.regions(normal).iter().any(|region| {
             rect.left < region.right as f32
                 && rect.right > region.left as f32
@@ -88,11 +90,18 @@ struct PixelBox {
 }
 
 impl PixelBox {
-    fn from_cursor(row: usize, col: usize, shape: CursorShape, grid: TrailGrid) -> Self {
+    fn from_cursor(cursor: CursorSnapshot, grid: TrailGrid) -> Self {
+        let CursorSnapshot {
+            row,
+            col,
+            cols,
+            shape,
+            ..
+        } = cursor;
         let metrics = grid.metrics;
         let x = grid.origin.0 as f32 + (col as f32) * (metrics.width as f32);
         let y = grid.origin.1 as f32 + (row as f32) * (metrics.height as f32);
-        let width = metrics.width.max(1) as f32;
+        let width = (metrics.width.max(1) as f32) * (cols as f32);
         let height = metrics.height.max(1) as f32;
         let stroke = metrics
             .stroke
@@ -307,7 +316,7 @@ impl CursorTrail {
             self.reset();
         }
 
-        let rect = PixelBox::from_cursor(snapshot.row, snapshot.col, snapshot.shape, grid);
+        let rect = PixelBox::from_cursor(snapshot, grid);
         if let Some(prev) = self.anchor {
             let jump = if prev.grid.surface == grid.surface {
                 prev.row

@@ -620,6 +620,117 @@ fn signal_setup_failure_restores_the_terminal() {
         .any(|msg| matches!(msg, ClientToServerMsg::ClientExited)));
 }
 
+/// Runs `client` as the calling test's child process, and returns what it printed and its status.
+/// `None` in the child, where `client` must end the process.
+fn run_in_child(client: impl FnOnce()) -> Option<(String, Option<i32>)> {
+    const CHILD: &str = "YINZ_TEST_CLIENT_OWNS_PROCESS";
+    if std::env::var_os(CHILD).is_some() {
+        client();
+        return None;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    Some((
+        String::from_utf8(output.stdout).unwrap(),
+        output.status.code(),
+    ))
+}
+
+fn assert_restored_before(stdout: &str, message: &str) {
+    use crate::terminal_escapes::*;
+    let message = stdout
+        .rfind(message)
+        .unwrap_or_else(|| panic!("no {message:?} in {stdout:?}"));
+    for reset in [
+        DISABLE_VISIBILITY_REPORTS,
+        END_SYNCHRONIZED_OUTPUT,
+        crate::os_input_output::DISABLE_MOUSE_SUPPORT,
+        EXIT_KITTY_KEYBOARD_MODE,
+        DISABLE_HOST_THEME_NOTIFY,
+        DISABLE_BRACKETED_PASTE,
+        DISABLE_FOCUS_REPORTING,
+        EXIT_ALTERNATE_SCREEN,
+        SHOW_CURSOR,
+    ] {
+        assert!(
+            stdout.rfind(reset).is_some_and(|at| at < message),
+            "{reset:?} must come before the message in {stdout:?}"
+        );
+    }
+}
+
+#[test]
+fn a_panic_on_the_main_thread_restores_the_whole_terminal_before_its_report() {
+    let Some((stdout, status)) = run_in_child(|| {
+        // The name the process gives its first thread, where the real client runs.
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                run_client(
+                    FakeClientOsApi::new()
+                        .owning_the_process()
+                        .with_before_signal_listener(|| panic!("client loop failed")),
+                    Default::default(),
+                )
+            })
+            .unwrap()
+            .join()
+            .map(drop)
+            .unwrap()
+    }) else {
+        return;
+    };
+    assert_eq!(status, Some(1), "{stdout:?}");
+    assert_restored_before(&stdout, "client loop failed");
+    let left = stdout
+        .rfind(crate::terminal_escapes::EXIT_ALTERNATE_SCREEN)
+        .unwrap();
+    assert!(
+        !stdout[left..].contains(crate::terminal_escapes::CLEAR_SCREEN),
+        "the report must not wipe the user's own screen: {stdout:?}"
+    );
+}
+
+#[test]
+fn repeated_quit_signals_end_a_client_whose_server_never_answers() {
+    use crate::os_input_output::SignalEvent;
+
+    const IGNORED: i32 = 99;
+    let Some((stdout, status)) = run_in_child(|| {
+        let (signals, rx) = yinz_runtime::channels::bounded(0);
+        std::thread::spawn(move || {
+            let stop = std::time::Instant::now() + yinz_test_support::default_timeout();
+            let (_keep, pause) = std::sync::mpsc::channel::<()>();
+            while std::time::Instant::now() < stop {
+                let _ = signals.send_timeout(SignalEvent::Quit, std::time::Duration::from_secs(1));
+                // Somebody running `kill` again and again.
+                let _ = pause.recv_timeout(std::time::Duration::from_millis(50));
+            }
+            std::process::exit(IGNORED);
+        });
+        run_client(
+            FakeClientOsApi::new().owning_the_process().with_signals(rx),
+            Default::default(),
+        );
+    }) else {
+        return;
+    };
+    assert_ne!(
+        status,
+        Some(IGNORED),
+        "the client ignored every later signal"
+    );
+    assert_eq!(status, Some(crate::INTERRUPTED_EXIT_STATUS), "{stdout:?}");
+    assert_restored_before(&stdout, "did not close in time");
+}
+
 fn run_client(
     os: FakeClientOsApi,
     options: yinz_types::input::options::Options,

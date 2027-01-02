@@ -548,6 +548,114 @@ fn at_most_eight_local_probes_start_together_with_agents_first() {
     assert!(probes.resolve(&state, now).is_empty());
 }
 
+/// Panes 1 to `count`, each in its own checkout whose first probe has been answered.
+fn many_known(count: u32, now: Instant) -> (State, Probes) {
+    let mut state = state();
+    let panes = (1..=count).map(|id| at(id, &format!("/work/{id:02}")));
+    settle(&mut state, panes.collect());
+    let mut probes = Probes::default();
+    loop {
+        let contexts = git(&probes.resolve(&state, now));
+        if contexts.is_empty() {
+            break;
+        }
+        for pair in contexts.chunks(2) {
+            let stdout = metadata(&pair[0]["cwd"], Some("main"));
+            finish(&mut probes, &state, pair, Some(0), &stdout);
+        }
+    }
+    assert_eq!(probes.repositories().len(), count as usize);
+    (state, probes)
+}
+
+#[test]
+fn each_periodic_refresh_reads_every_checkout_once_and_at_most_eight_together() {
+    let now = Instant::now();
+    let (state, mut probes) = many_known(20, now);
+    for branch in ["topic", "other"] {
+        for _ in 0..11 {
+            assert!(probes.tick(&state, &mut no_host(), now, FIVE).is_empty());
+        }
+        let mut running = git(&probes.tick(&state, &mut no_host(), now, FIVE));
+        let mut read = Vec::new();
+        while !running.is_empty() {
+            assert!(running.len() <= 2 * MAX_STARTED, "{} halves", running.len());
+            let pair: Vec<_> = running.drain(..2).collect();
+            read.push(pair[0]["cwd"].clone());
+            let stdout = metadata(&pair[0]["cwd"], Some(branch));
+            finish(&mut probes, &state, &pair, Some(0), &stdout);
+            // The service resolves after every event.
+            running.extend(git(&probes.resolve(&state, now)));
+        }
+        let expected: Vec<_> = (1..=20).map(|id| format!("/work/{id:02}")).collect();
+        assert_eq!(read, expected);
+        assert!(probes
+            .repositories()
+            .values()
+            .all(|repository| repository.branch.as_deref() == Some(branch)));
+    }
+}
+
+#[test]
+fn a_refresh_goes_on_past_probes_that_never_answer_and_where_the_last_one_stopped() {
+    let now = Instant::now();
+    let (state, mut probes) = many_known(20, now);
+    let cwds = |steps: &[ProbeStep]| -> Vec<_> {
+        let contexts = git(steps);
+        contexts
+            .chunks(2)
+            .map(|pair| pair[0]["cwd"].clone())
+            .collect()
+    };
+    let paths = |ids: std::ops::RangeInclusive<u32>| -> Vec<_> {
+        ids.map(|id| format!("/work/{id:02}")).collect()
+    };
+    let first = probes.refresh(&state, &mut no_host(), now);
+    assert_eq!(cwds(&first), paths(1..=8));
+    let busy = now + 2 * CHAIN_TIMEOUT - Duration::from_millis(1);
+    assert!(probes.resolve(&state, busy).is_empty());
+
+    // One checkout answers, and a second refresh may not put it ahead of those still waiting.
+    let stdout = metadata("/work/01", Some("topic"));
+    finish(&mut probes, &state, &git(&first)[..2], Some(0), &stdout);
+    let next = probes.refresh(&state, &mut no_host(), busy);
+    assert_eq!(cwds(&next), paths(9..=9));
+    let late = now + 2 * CHAIN_TIMEOUT;
+    assert_eq!(cwds(&probes.resolve(&state, late)), paths(10..=16));
+    let mut last = paths(17..=20);
+    last.extend(paths(1..=1));
+    let later = late + 2 * CHAIN_TIMEOUT;
+    assert_eq!(cwds(&probes.resolve(&state, later)), last);
+}
+
+#[test]
+fn a_checkout_waiting_for_its_refresh_is_forgotten_with_its_pane_or_providers() {
+    let now = Instant::now();
+    let (mut state, mut probes) = many_known(9, now);
+    let started = git(&probes.refresh(&state, &mut no_host(), now));
+    assert_eq!(started.len(), 16);
+    state.observe_event(Observation::Cwd {
+        pane: TerminalId::new(9),
+        cwd: "/work/01".into(),
+    });
+    for pair in started.chunks(2) {
+        let stdout = metadata(&pair[0]["cwd"], Some("main"));
+        finish(&mut probes, &state, pair, Some(0), &stdout);
+    }
+    assert!(probes.resolve(&state, now).is_empty());
+
+    let (state, mut probes) = many_known(9, now);
+    probes.refresh(&state, &mut no_host(), now);
+    let mut contexts = git(&probes.providers_changed(&state, Vec::new(), now));
+    contexts.extend(git(&probes.resolve(&state, now)));
+    assert_eq!(contexts.len(), 18);
+    for pair in contexts.chunks(2) {
+        let stdout = metadata(&pair[0]["cwd"], Some("main"));
+        finish(&mut probes, &state, pair, Some(0), &stdout);
+    }
+    assert!(probes.resolve(&state, now).is_empty());
+}
+
 #[test]
 fn an_explicit_refresh_leaves_the_periodic_schedule_and_backoff_alone() {
     let mut state = state();

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use yinz_plugin_sdk::{
     testing::{parent, Harness},
     types::{
+        command::PaneTarget,
         data::PaneInfo,
         internal_ids::{PluginId, TabPosition, TerminalId},
     },
@@ -35,6 +36,24 @@ fn panes(ids: &[PaneId]) -> Event {
                 })
                 .collect(),
         )]),
+    })
+}
+
+fn ssh() -> PaneTarget {
+    PaneTarget::ssh("server").unwrap()
+}
+
+/// A manifest whose only pane is terminal 7, launched on `target`. `host` is the machine its
+/// process reported.
+fn pane_on(target: PaneTarget, host: Option<&str>) -> Event {
+    let mut pane = PaneInfo {
+        id: terminal(7),
+        ..Default::default()
+    };
+    pane.process.target = target;
+    pane.process.host = host.map(str::to_owned);
+    Event::PaneUpdate(PaneManifest {
+        panes: HashMap::from([(TabPosition::new(0), vec![pane])]),
     })
 }
 
@@ -270,17 +289,86 @@ fn removed_panes_are_forgotten_even_after_a_late_cwd_change() {
     test.event(panes(&[]));
     assert!(test.0.plugin().known.is_empty() && test.0.plugin().folders.is_empty());
 
-    test.list("/host/late", entries(&["b"]));
-    test.reply(json!({"ClearPaneHighlights": {"Terminal": 7}}), Value::Null);
-    test.reply(highlights(7, Some("/late"), &["b"]), Value::Null);
     test.event(cwd_changed(7, "/late"));
-    test.event(panes(&[]));
-    assert!(test.0.plugin().folders.is_empty());
 
     // Nothing from the late change reaches a pane that reuses the ID.
     test.fail(json!({"GetPaneCwd": {"pane_id": {"Terminal": 7}}}), "gone");
     test.reply(highlights(7, None, &[]), Value::Null);
     test.event(panes(&[terminal(7)]));
+}
+
+#[test]
+fn remote_pane_paths_are_never_read_or_opened_on_this_machine() {
+    // The harness rejects every host command that is not scripted.
+    for (target, host) in [
+        // Connecting, or the connection failed over restored output.
+        (ssh(), None),
+        (ssh(), Some("server")),
+        (PaneTarget::Local, Some("server")),
+    ] {
+        let mut test = Test::new(environment());
+        test.event(pane_on(target.clone(), host));
+        test.event(cwd_changed(7, "/work"));
+        test.event(click("./a.rs:42", Some("/work")));
+        test.event(click("~/a.rs", None));
+        test.event(pane_on(target, host));
+    }
+}
+
+#[test]
+fn a_rerun_that_cannot_reconnect_stays_remote() {
+    let mut test = Test::new(environment());
+    test.event(pane_on(ssh(), Some("server")));
+    test.event(pane_on(ssh(), None));
+    test.event(click("/work/a.rs", None));
+}
+
+#[test]
+fn sandboxed_panes_keep_their_links() {
+    let mut test = Test::new(environment());
+    let sandbox = PaneTarget::bubblewrap("/work".as_ref()).unwrap();
+    test.cwd(7, "/work");
+    test.list("/host/work", entries(&["a"]));
+    test.reply(highlights(7, Some("/work"), &["a"]), Value::Null);
+    test.event(pane_on(sandbox, None));
+}
+
+#[test]
+fn highlights_follow_a_pane_between_machines() {
+    let mut test = Test::new(environment());
+    test.cwd(7, "/work");
+    test.list("/host/work", entries(&["a"]));
+    test.reply(highlights(7, Some("/work"), &["a"]), Value::Null);
+    test.event(pane_on(PaneTarget::Local, None));
+
+    test.reply(json!({"ClearPaneHighlights": {"Terminal": 7}}), Value::Null);
+    test.event(pane_on(ssh(), None));
+    test.event(pane_on(ssh(), Some("server")));
+    test.event(cwd_changed(7, "/next"));
+    test.event(click("a", Some("/work")));
+
+    // A rerun can bring the pane back to this machine.
+    test.cwd(7, "/work");
+    test.list("/host/work", entries(&["a"]));
+    test.reply(highlights(7, Some("/work"), &["a"]), Value::Null);
+    test.event(pane_on(PaneTarget::Local, None));
+    test.stat("/host/work/a", metadata(false));
+    test.reply(opened("/work/a", None), Value::Null);
+    test.event(click("a", Some("/work")));
+}
+
+#[test]
+fn a_directory_change_waits_for_the_update_that_says_where_the_pane_runs() {
+    let mut test = Test::new(environment());
+    test.event(cwd_changed(7, "/work"));
+    test.event(pane_on(ssh(), None));
+
+    let mut test = Test::new(environment());
+    test.event(cwd_changed(7, "/work"));
+    test.cwd(7, "/work");
+    test.list("/host/work", entries(&["a"]));
+    test.reply(highlights(7, Some("/work"), &["a"]), Value::Null);
+    test.event(pane_on(PaneTarget::Local, None));
 }
 
 #[test]

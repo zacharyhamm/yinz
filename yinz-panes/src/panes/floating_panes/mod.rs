@@ -531,6 +531,13 @@ impl FloatingPanes {
         }
     }
     pub fn set_pane_frames(&mut self) -> Result<()> {
+        self.set_frames_of(|_| true)
+    }
+    /// `set_pane_frames` for one pane, which leaves the sizes of the others alone.
+    pub fn set_pane_frame(&mut self, pane_id: PaneId) -> Result<()> {
+        self.set_frames_of(|id| id == pane_id)
+    }
+    fn set_frames_of(&mut self, is_chosen: impl Fn(PaneId) -> bool) -> Result<()> {
         let err_context =
             |pane_id: &PaneId| format!("failed to activate frame on pane {pane_id:?}");
 
@@ -545,7 +552,7 @@ impl FloatingPanes {
             self.fullscreen_pane_id
         };
         let pane_frame_style = self.pane_frame_style;
-        for pane in self.panes.values_mut() {
+        for pane in self.panes.values_mut().filter(|pane| is_chosen(pane.pid())) {
             pane.set_subtitle_enabled(
                 pane_frame_style.draws_full_frames() || pane_frame_style.draws_titles(),
             );

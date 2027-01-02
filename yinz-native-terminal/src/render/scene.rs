@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -610,6 +611,8 @@ pub(crate) fn push_overlay_glyph(
             Occupancy::Single
         },
         paint,
+        ink: foreground,
+        highlighted: false,
         explicit_background: false,
         distinct: false,
         on_cursor: false,
@@ -623,7 +626,7 @@ pub(crate) fn push_overlay_glyph(
         down: 0,
         moved: None,
     };
-    push_glyphs(scene, cache, &cell, origin, cache.metrics(), 0);
+    push_glyphs(scene, cache, &[cell], 0, origin, cache.metrics(), 0);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -669,6 +672,10 @@ struct RowCell {
     cell: WireCell,
     occupancy: Occupancy,
     paint: CellPaint,
+    /// The color of the cell's text without a block cursor or a selection.
+    ink: Srgb,
+    /// Whether a block cursor or a selection colors the cell.
+    highlighted: bool,
     explicit_background: bool,
     /// Whether the background shows even in the window's own color. A tab bar has other colors
     /// under its cells.
@@ -997,6 +1004,49 @@ impl PreeditOverlay {
     }
 }
 
+/// A cell as drawn, with the text at the cursor over it.
+fn drawn_at(
+    state: &TerminalState,
+    preedit: Option<&PreeditOverlay>,
+    row: usize,
+    col: usize,
+) -> (WireCell, Occupancy) {
+    preedit
+        .and_then(|overlay| overlay.at(row, col))
+        .map_or_else(
+            || (state.screen().cell(row, col), state.occupancy(row, col)),
+            |(cell, occupancy, _)| (*cell, *occupancy),
+        )
+}
+
+/// The columns of the character drawn at `col`, which can be any of its cells.
+fn character_cols(
+    state: &TerminalState,
+    preedit: Option<&PreeditOverlay>,
+    row: usize,
+    col: usize,
+) -> Range<usize> {
+    let is_tail = |col| drawn_at(state, preedit, row, col).1 == Occupancy::WideTail;
+    let mut start = col;
+    while start > 0 && is_tail(start) {
+        start -= 1;
+    }
+    let (head, occupancy) = drawn_at(state, preedit, row, start);
+    let mut end = start + 1;
+    if occupancy == Occupancy::WideHead {
+        let limit = (start + head.width as usize).min(state.size().cols);
+        while end < limit && is_tail(end) {
+            end += 1;
+        }
+    }
+    // Text at the cursor can cover the head of a character and leave the rest.
+    if (start..end).contains(&col) {
+        start..end
+    } else {
+        col..col + 1
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CursorOptions {
     pub shape: Option<CursorShape>,
@@ -1036,7 +1086,8 @@ pub struct RowContext<'a> {
     pub size: TermSize,
     pub clear: Srgb,
     cursor_row: usize,
-    cursor_col: usize,
+    /// The columns of the character under the cursor.
+    cursor_cols: Range<usize>,
     cursor_shape: CursorShape,
     cursor_visible: bool,
     cursor_visible_before_blink: bool,
@@ -1201,6 +1252,7 @@ impl<'a> RowContext<'a> {
             Some(overlay) => overlay.cursor.unwrap_or(base_col),
             None => base_col,
         };
+        let cursor_cols = character_cols(state, preedit.as_ref(), cursor_row, cursor_col);
         let cursor_visible_before_blink = state.cursor_is_visible()
             && preedit
                 .as_ref()
@@ -1216,13 +1268,13 @@ impl<'a> RowContext<'a> {
             size: state.size(),
             clear: paints.background,
             cursor_row,
-            cursor_col,
+            cursor_breaks_runs: state
+                .cursor_is_visible()
+                .then_some((cursor_row, cursor_cols.start)),
+            cursor_cols,
             cursor_shape: state.cursor_shape().or(cursor.shape),
             cursor_visible: cursor_visible_before_blink && !blinked_away,
             cursor_visible_before_blink,
-            cursor_breaks_runs: state
-                .cursor_is_visible()
-                .then_some((cursor_row, cursor_col)),
             shaping: cache.shapes_runs(),
             preedit,
             transparent_background: false,
@@ -1239,26 +1291,14 @@ impl<'a> RowContext<'a> {
     }
 
     pub(crate) fn cursor_trail_state(&self) -> (CursorSnapshot, bool) {
-        let (row, col) = (self.cursor_row, self.cursor_col);
+        let (row, col) = (self.cursor_row, self.cursor_cols.start);
         let shape = if self.cursor_hollow {
             CursorShape::Block
         } else {
             self.cursor_shape
         };
         let color = if shape == CursorShape::Block {
-            let (cell, occupancy) = self
-                .preedit
-                .as_ref()
-                .and_then(|overlay| overlay.at(row, col))
-                .map_or_else(
-                    || {
-                        (
-                            self.state.screen().cell(row, col),
-                            self.state.occupancy(row, col),
-                        )
-                    },
-                    |(cell, occupancy, _)| (*cell, *occupancy),
-                );
+            let (cell, occupancy) = drawn_at(self.state, self.preedit.as_ref(), row, col);
             let paint = paint_of(cell, occupancy, self.paints, self.contrast);
             let cell_color = if self.cursor_hollow && self.selects(row, col) {
                 paint.background
@@ -1273,6 +1313,7 @@ impl<'a> RowContext<'a> {
             CursorSnapshot {
                 row,
                 col,
+                cols: self.cursor_cols.len(),
                 // Blink-off suppresses drawing while the trail keeps tracking the cursor.
                 visible: self.cursor_visible_before_blink,
                 shape,
@@ -1427,8 +1468,9 @@ fn collect_cells(context: &RowContext<'_>, row: usize, row_paints: &mut Vec<RowC
                 state.screen().cluster_at(row, col).is_some(),
             ),
         };
-        let on_cursor =
-            context.cursor_visible && context.cursor_row == row && context.cursor_col == col;
+        let on_cursor = context.cursor_visible
+            && context.cursor_row == row
+            && context.cursor_cols.contains(&col);
         let inverted_by_cursor =
             on_cursor && context.cursor_shape == CursorShape::Block && !context.cursor_hollow;
 
@@ -1443,6 +1485,7 @@ fn collect_cells(context: &RowContext<'_>, row: usize, row_paints: &mut Vec<RowC
             paint.foreground = paint.background;
             paint.hidden = true;
         }
+        let ink = paint.foreground;
         if inverted_by_cursor {
             let glyph = paint.background;
             paint.background = paints.cursor_over(paint.foreground);
@@ -1486,6 +1529,8 @@ fn collect_cells(context: &RowContext<'_>, row: usize, row_paints: &mut Vec<RowC
             cell,
             occupancy,
             paint,
+            ink,
+            highlighted: inverted_by_cursor || selected,
             explicit_background,
             distinct: distinct && moved.is_none(),
             on_cursor,
@@ -1636,7 +1681,8 @@ fn push_cells(
                 push_glyphs(
                     out,
                     cache,
-                    &row_paints[col],
+                    row_paints,
+                    col,
                     (origin_x, origin_y),
                     metrics,
                     spill,
@@ -1676,21 +1722,32 @@ fn push_cells(
             .push(out, context, underlines.as_deref_mut());
         }
 
-        if on_cursor && context.cursor_hollow {
+        // With the last cell, or the background of a later one would cover the cursor.
+        if !on_cursor || col + 1 != context.cursor_cols.end {
+            continue;
+        }
+        let origin_x = (context.cursor_cols.start as u32 * metrics.width) as i32;
+        let character = CellMetrics {
+            width: metrics.width * context.cursor_cols.len() as u32,
+            ..metrics
+        };
+        if context.cursor_hollow {
+            // A selection can start or end inside the character, see `cursor_trail_state`.
+            let first = row_paints[context.cursor_cols.start].paint;
             push_hollow_cursor(
                 out,
                 origin_x,
                 origin_y,
-                metrics,
-                paints.cursor_over(paint.foreground),
+                character,
+                paints.cursor_over(first.foreground),
             );
-        } else if on_cursor && !inverted_by_cursor {
+        } else if !inverted_by_cursor {
             push_cursor(
                 out,
                 context.cursor_shape,
                 origin_x,
                 origin_y,
-                metrics,
+                character,
                 paints.beam_cursor(),
             );
         }

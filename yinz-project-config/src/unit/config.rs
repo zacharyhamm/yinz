@@ -48,6 +48,49 @@ fn invalid_configuration_can_be_corrected_without_losing_concurrent_edits() {
 }
 
 #[test]
+fn settings_stay_in_the_project_when_git_variables_name_another_repository() {
+    const PROJECT: &str = "YINZ_TEST_INHERITED_GIT_PROJECT";
+    const SOURCE: &str = "agent_exit { default_branch \"trunk\"; }";
+    if let Some(project) = std::env::var_os(PROJECT) {
+        access(std::path::Path::new(&project), Some((SOURCE, None))).unwrap();
+        return;
+    }
+    let repository = || {
+        let directory = tempfile::tempdir().unwrap();
+        let initialized = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(directory.path())
+            .status()
+            .unwrap();
+        assert!(initialized.success());
+        directory
+    };
+    let (project, other) = (repository(), repository());
+    // The variables must be inherited, and setting them here would reach every other test.
+    let written = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::settings_stay_in_the_project_when_git_variables_name_another_repository",
+            "--nocapture",
+        ])
+        .env(PROJECT, project.path())
+        .env("GIT_DIR", other.path().join(".git"))
+        .env("GIT_WORK_TREE", other.path())
+        .output()
+        .unwrap();
+    assert!(written.status.success(), "{written:?}");
+    let settings = ".yinz/agent-exit.kdl";
+    assert!(!other.path().join(settings).exists(), "{written:?}");
+    assert_eq!(
+        std::fs::read_to_string(project.path().join(settings)).unwrap(),
+        SOURCE
+    );
+    let lock = ".git/agent-exit.kdl.lock";
+    assert!(project.path().join(lock).exists());
+    assert!(!other.path().join(lock).exists());
+}
+
+#[test]
 fn stale_writes_and_symlinks_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     assert!(std::process::Command::new("git")

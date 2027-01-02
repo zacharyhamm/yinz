@@ -63,6 +63,7 @@ struct State {
     phase: Phase,
     failure: Option<String>,
     reader_drained: bool,
+    quit_requested: bool,
     capabilities: Vec<ClientToServerMsg>,
 }
 
@@ -81,6 +82,7 @@ impl RecoveryControl {
                 phase: Phase::Connected,
                 failure: None,
                 reader_drained: false,
+                quit_requested: false,
                 capabilities: Vec::new(),
             })),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -109,6 +111,11 @@ impl RecoveryControl {
         let mut state = self.state.lock().unwrap();
         if state.generation == generation && state.phase == Phase::Reconnecting {
             state.reader_drained = true;
+            // The server was asked to end this attachment, and no answer came before the
+            // connection did. Nothing is left to reconnect for.
+            if state.quit_requested {
+                self.cancelled.store(true, Ordering::Release);
+            }
         }
     }
     pub(crate) fn lost(&self, generation: u64, diagnostic: String) {
@@ -121,6 +128,19 @@ impl RecoveryControl {
             state.reader_drained = false;
             self.command.clone().unblock_input_thread();
         }
+    }
+    /// Remember that the user wants to leave, so that a lost connection is not replaced. Returns
+    /// whether the server is connected and so has to be asked. Otherwise this cancels recovery.
+    pub(crate) fn request_quit(&self) -> bool {
+        let connected = {
+            let mut state = self.state.lock().unwrap();
+            state.quit_requested = true;
+            state.phase == Phase::Connected
+        };
+        if !connected {
+            self.cancel();
+        }
+        connected
     }
     pub(crate) fn cancel(&self) {
         crate::terminal_escapes::abandon_stalled_output();

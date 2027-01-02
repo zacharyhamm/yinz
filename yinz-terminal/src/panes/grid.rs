@@ -966,6 +966,10 @@ pub struct Grid {
     horizontal_tabstops: TabStops,
     alternate_screen_state: Option<AlternateScreenState>,
     cursor: Cursor,
+    /// The column and row the cursor had before a smaller alternate screen moved it, until the
+    /// program writes again. A layout change can shrink a pane and grow it back without the
+    /// program hearing of either, and the cursor must then be where the program left it.
+    cursor_before_shrink: Option<(usize, usize)>,
     recent_styles: [RcCharacterStyles; 16],
     cursor_is_hidden: bool,
     saved_cursor_position: Option<Cursor>,
@@ -1390,6 +1394,7 @@ impl Grid {
             lines_below: VecDeque::new(),
             horizontal_tabstops: TabStops::new(columns),
             cursor: Cursor::new(0, 0, styled_underlines),
+            cursor_before_shrink: None,
             recent_styles: [const { RcCharacterStyles::Reset }; 16],
             cursor_is_hidden: false,
             saved_cursor_position: None,
@@ -1651,6 +1656,9 @@ impl Grid {
     fn restore_cursor_position(&mut self) {
         if let Some(saved_cursor_position) = &self.saved_cursor_position {
             self.cursor = saved_cursor_position.clone();
+            // The alternate screen can have shrunk since. The slot can also hold a position of
+            // the primary screen, so it keeps what was saved.
+            self.cursor.clamp_to(self.height, self.width);
             self.enter_row(RowEntry::Positioned { home: false });
         }
     }
@@ -2082,9 +2090,17 @@ impl Grid {
         let size_changed = (new_rows, new_columns) != (self.height, self.width);
         if self.alternate_screen_state.is_some() {
             // in alternate screen we do nothing but log the new size, the program in the terminal
-            // is in control now...
+            // is in control now. Until it redraws, or if it never does, its output goes on at a
+            // visible cell. Rows and columns that no longer fit stay hidden until the pane grows
+            // or scrolls.
             self.height = new_rows;
             self.width = new_columns;
+            let cursor = (self.cursor.x, self.cursor.y);
+            let unclamped = self.cursor_before_shrink.unwrap_or(cursor);
+            (self.cursor.x, self.cursor.y) = unclamped;
+            self.cursor.clamp_to(new_rows, new_columns);
+            let is_moved = (self.cursor.x, self.cursor.y) != unclamped;
+            self.cursor_before_shrink = is_moved.then_some(unclamped);
             self.horizontal_tabstops.widen(new_columns);
             if !self.search_results.needle.is_empty() {
                 self.search_results.selections.clear();
@@ -2437,34 +2453,56 @@ impl Grid {
             kitty_image_chunks,
         )
     }
+    /// The rows of the whole transcript. A scrolled viewport is only a window into it, with newer
+    /// rows below.
+    fn transcript_rows(&self) -> impl DoubleEndedIterator<Item = &Row> {
+        self.lines_above
+            .iter()
+            .chain(&self.viewport)
+            .chain(&self.lines_below)
+    }
+    /// The screen the program writes to and up to `scrollback_lines_to_serialize` lines above it,
+    /// wherever the pane is scrolled to. `Some(0)` is all of the scrollback.
     pub fn serialize(&self, scrollback_lines_to_serialize: Option<usize>) -> Option<String> {
-        match scrollback_lines_to_serialize {
-            Some(scrollback_lines_to_serialize) => {
-                let first_index = if scrollback_lines_to_serialize == 0 {
-                    0
-                } else {
-                    self.lines_above
-                        .len()
-                        .saturating_sub(scrollback_lines_to_serialize)
-                };
-                let mut to_serialize = vec![];
-                for line in self.lines_above.iter().skip(first_index) {
-                    to_serialize.push(line.clone());
-                }
-                for line in &self.viewport {
-                    to_serialize.push(line.clone())
-                }
-                self.output_buffer
-                    .serialize(to_serialize.as_slice(), self.osc8_hyperlinks, None)
-                    .ok()
-            },
-            None => {
-                let viewport_vec: Vec<Row> = self.viewport.iter().cloned().collect();
-                self.output_buffer
-                    .serialize(&viewport_vec, self.osc8_hyperlinks, None)
-                    .ok()
-            },
+        let mut screen_rows = self.viewport.len();
+        if !self.lines_below.is_empty() {
+            // A row below the viewport can hold several rows of a wrapped line.
+            let mut height = 0;
+            screen_rows = self
+                .transcript_rows()
+                .rev()
+                .take_while(|row| {
+                    let is_on_screen = height < self.height;
+                    height += row.display_height(self.width);
+                    is_on_screen
+                })
+                .count();
         }
+        let scrollback = self.transcript_rows().rev().skip(screen_rows);
+        let scrollback_rows = match scrollback_lines_to_serialize {
+            None => 0,
+            Some(0) => scrollback.count(),
+            Some(lines) => {
+                let mut begun = 0;
+                scrollback
+                    .take_while(|row| {
+                        let is_wanted = begun < lines;
+                        begun += usize::from(row.is_canonical);
+                        is_wanted
+                    })
+                    .count()
+            },
+        };
+        let mut rows: Vec<Row> = self
+            .transcript_rows()
+            .rev()
+            .take(screen_rows + scrollback_rows)
+            .cloned()
+            .collect();
+        rows.reverse();
+        self.output_buffer
+            .serialize(&rows, self.osc8_hyperlinks, None)
+            .ok()
     }
     pub fn serialize_handoff(
         &self,
@@ -2477,16 +2515,9 @@ impl Grid {
             Some(0) => 0,
             Some(n) => self.lines_above.len().saturating_sub(n),
         };
-        let rows: Vec<_> = self
-            .lines_above
-            .iter()
-            .skip(first)
-            .chain(&self.viewport)
-            .chain(&self.lines_below)
-            .cloned()
-            .collect();
-        // A scrolled viewport is only a window into the live transcript. Carry
-        // its newer rows too, including when there is no agent palette metadata.
+        // Carry the rows below a scrolled viewport too, including when there is no agent palette
+        // metadata.
+        let rows: Vec<_> = self.transcript_rows().skip(first).cloned().collect();
         let serialize_legacy = || {
             self.output_buffer
                 .serialize(&rows, self.osc8_hyperlinks, None)
@@ -3232,7 +3263,9 @@ impl Grid {
         if scroll_region_bottom == self.height.saturating_sub(1) && scroll_region_top == 0 {
             if self.alternate_screen_state.is_none() {
                 self.transfer_rows_to_lines_above(1);
-            } else if !self.viewport.is_empty() {
+            } else {
+                // Rows that a smaller pane hides must not scroll into view.
+                self.viewport.truncate(self.height);
                 self.viewport.pop_front();
             }
             self.viewport.push_back(new_row);
@@ -4542,6 +4575,7 @@ impl Grid {
         self.alternate_screen_state = None;
         self.cursor_key_mode = false;
         self.cursor = Cursor::new(0, 0, self.styled_underlines);
+        self.cursor_before_shrink = None;
         self.saved_cursor_position = None;
         self.active_charset = Default::default();
         self.preceding_char = None;
@@ -4726,6 +4760,7 @@ impl Grid {
     }
     pub fn reset_cursor_position(&mut self) {
         self.cursor = Cursor::new(0, 0, self.styled_underlines);
+        self.cursor_before_shrink = None;
     }
     /// Queue a CSI ?997;{1|2}n DSR notification of host color-palette
     /// theme mode onto this grid's pty-write queue. No-op when the app

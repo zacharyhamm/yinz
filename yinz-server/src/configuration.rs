@@ -550,6 +550,55 @@ pub(crate) struct SessionConfiguration {
                                      // changes
 }
 
+/// A bound action that a plugin receives without all of its fields.
+struct ReceivedAction<'a> {
+    /// Read from the saved configuration instead of what the client binds.
+    saved: bool,
+    /// The request takes the action off its key.
+    gone: bool,
+    slot: (InputMode, &'a KeyWithModifier),
+    index: usize,
+    form: serde_json::Value,
+    action: Action,
+}
+
+impl ReceivedAction<'_> {
+    /// The full action that a plugin means by `sent`, its action number `index` for `slot`.
+    /// Overrides that name different layouts look the same to a plugin when their contents are.
+    /// `None` if `sent` can stand for several of those. It is then bound as sent, and cannot be
+    /// saved with a layout that the user did not choose for it.
+    fn find<'a>(
+        received: &'a [Self],
+        sent: &serde_json::Value,
+        slot: (InputMode, &KeyWithModifier),
+        index: usize,
+    ) -> Option<&'a Action> {
+        // A plugin sees what the client binds. It can leave an action on its key, move it or
+        // copy it.
+        let rank = |it: &Self| (it.saved, it.slot != slot, !it.gone);
+        let matching = || received.iter().filter(|it| it.form == *sent);
+        let best = matching().map(rank).min()?;
+        let candidates: Vec<_> = matching().filter(|it| rank(it) == best).collect();
+        fn source<'a>(
+            it: &'a ReceivedAction<'_>,
+        ) -> Option<&'a yinz_types::input::actions::LayoutSource> {
+            match &it.action {
+                Action::OverrideLayout { layout_source, .. } => layout_source.as_ref(),
+                _ => None,
+            }
+        }
+        let first = *candidates.first()?;
+        let found = if candidates.iter().all(|it| source(it) == source(first)) {
+            Some(first)
+        } else if candidates.iter().all(|it| it.slot == first.slot) {
+            candidates.into_iter().find(|it| it.index == index)
+        } else {
+            None
+        };
+        found.map(|it| &it.action)
+    }
+}
+
 impl SessionConfiguration {
     pub(super) fn initialize_config(
         &mut self,
@@ -1044,7 +1093,8 @@ impl SessionConfiguration {
     }
 
     /// Put back what a plugin did not receive of the actions that it binds. An event leaves out
-    /// the swap layouts that JSON cannot carry, so a binding moved to another key would lose them.
+    /// the swap layouts that JSON cannot carry and where a loaded override came from, so a binding
+    /// moved to another key would lose them.
     /// Call this before the keys in `unbound` are cleared.
     fn restore_received_actions(
         &self,
@@ -1053,26 +1103,57 @@ impl SessionConfiguration {
         unbound: &[(InputMode, KeyWithModifier)],
     ) {
         let live = self.with_plugin_defaults(self.get_client_configuration(client_id));
-        let slots = [&live.keybinds, &self.saved_config.keybinds]
+        let sent_forms: Vec<Vec<_>> = rebound
+            .iter()
+            .map(|(_, _, actions)| {
+                let form = |action| serde_json::to_value(action).ok();
+                actions.iter().map(form).collect()
+            })
+            .collect();
+        let slots = [(false, &live.keybinds), (true, &self.saved_config.keybinds)]
             .into_iter()
-            .flat_map(|keybinds| &keybinds.0)
-            .flat_map(|(mode, keys)| keys.iter().map(move |(key, actions)| (mode, key, actions)));
+            .flat_map(|(saved, keybinds)| keybinds.0.iter().map(move |mode| (saved, mode)))
+            .flat_map(|(saved, (mode, keys))| {
+                keys.iter()
+                    .map(move |(key, actions)| (saved, mode, key, actions))
+            });
         let mut incomplete: Vec<_> = slots
-            .flat_map(|(mode, key, actions)| actions.iter().map(move |action| (mode, key, action)))
-            .filter_map(|(mode, key, action)| {
+            .flat_map(|(saved, mode, key, actions)| {
+                actions
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, action)| (saved, mode, key, index, action))
+            })
+            .filter_map(|(saved, mode, key, index, action)| {
                 let received = match action.for_plugin_event() {
                     // `NoOp` stands for any action that JSON refuses, so it does not tell which.
                     Cow::Owned(Action::NoOp) => return None,
                     Cow::Owned(received) => received,
+                    Cow::Borrowed(Action::OverrideLayout { tabs, .. }) if !tabs.is_empty() => {
+                        action.clone()
+                    },
                     Cow::Borrowed(_) => return None,
                 };
-                let received = serde_json::to_value(received).ok()?;
-                let edited = unbound.iter().any(|slot| (&slot.0, &slot.1) == (mode, key))
-                    || rebound.iter().any(|slot| (&slot.0, &slot.1) == (mode, key));
-                Some((edited, received, action.clone()))
+                let form = serde_json::to_value(received).ok()?;
+                let replaced_by = rebound
+                    .iter()
+                    .zip(&sent_forms)
+                    .find(|(slot, _)| (&slot.0, &slot.1) == (mode, key));
+                let gone = match replaced_by {
+                    Some((_, forms)) => !forms.iter().flatten().any(|sent| *sent == form),
+                    None => unbound.iter().any(|slot| (&slot.0, &slot.1) == (mode, key)),
+                };
+                Some(ReceivedAction {
+                    saved,
+                    gone,
+                    slot: (*mode, key),
+                    index,
+                    form,
+                    action: action.clone(),
+                })
             })
             .collect();
-        incomplete.sort_by_key(|(edited, ..)| !edited);
+        incomplete.sort_by(|a, b| (a.saved, a.slot, a.index).cmp(&(b.saved, b.slot, b.index)));
         for (mode, key, actions) in rebound {
             let same = live.keybinds.get_actions_for_key_in_mode(mode, key);
             let moved = unbound
@@ -1081,7 +1162,7 @@ impl SessionConfiguration {
             // A bare override can be intentional. Recover missing fields only from the
             // same live key or a key explicitly removed in this request.
             let sources = same.into_iter().chain(moved).flatten();
-            for action in actions {
+            for (index, action) in actions.iter_mut().enumerate() {
                 let Ok(sent) = serde_json::to_value(&*action) else {
                     continue;
                 };
@@ -1093,8 +1174,8 @@ impl SessionConfiguration {
                             }))
                 }) {
                     *action = source.clone();
-                } else if let Some((_, _, source)) =
-                    incomplete.iter().find(|(_, form, _)| *form == sent)
+                } else if let Some(source) =
+                    ReceivedAction::find(&incomplete, &sent, (*mode, key), index)
                 {
                     *action = source.clone();
                 }
@@ -3372,19 +3453,25 @@ fn take_loaded_layouts(
     changes: &[yinz_config::editor::KeybindingChange],
     disk: &Keybinds,
 ) {
-    fn layout(action: &Action) -> Option<&Path> {
+    /// The layout that `action` names, and whether it is known to follow the default one.
+    fn layout(action: &Action) -> Option<(&Path, bool)> {
         match action {
-            Action::NewTab { layout_source, .. } => layout_source.as_deref(),
-            _ => action.unresolved_layout(),
+            Action::NewTab { layout_source, .. } => layout_source.as_deref().map(|it| (it, false)),
+            Action::OverrideLayout {
+                layout_source: Some(source),
+                ..
+            } => Some((&source.reference.layout, source.is_default)),
+            _ => action.unresolved_layout().map(|it| (it, false)),
         }
     }
     let same_line = |ours: &Action, theirs: &Action| match (ours, theirs) {
-        (Action::NewTab { .. }, Action::NewTab { .. }) => layout(ours) == layout(theirs),
-        // A loaded `OverrideLayout` does not say which layout it was.
-        (Action::OverrideLayout { .. }, Action::OverrideLayout { .. }) => {
+        (Action::NewTab { .. }, Action::NewTab { .. })
+        | (Action::OverrideLayout { .. }, Action::OverrideLayout { .. }) => {
             match (layout(ours), layout(theirs)) {
-                (Some(ours), Some(theirs)) => ours == theirs,
-                _ => true,
+                // The loader knows the default layout better than the save did.
+                (Some((_, true)), Some((_, true))) => true,
+                // A default that did not load is recorded by its name alone.
+                (ours, theirs) => ours.map(|it| it.0) == theirs.map(|it| it.0),
             }
         },
         _ => ours == theirs,

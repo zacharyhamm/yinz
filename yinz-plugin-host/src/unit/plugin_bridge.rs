@@ -491,7 +491,10 @@ fn start_link(root: &std::path::Path) -> RunningPlugin {
 #[test]
 fn an_event_that_cannot_be_encoded_leaves_the_plugin_running() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-    use yinz_types::compact_bytes::MAX_BYTES;
+    use yinz_types::{
+        compact_bytes::MAX_BYTES,
+        data::{PaneInfo, PaneManifest},
+    };
 
     let _owner = crate::reply_verifier::direct();
     let root = tempfile::tempdir().unwrap();
@@ -510,6 +513,19 @@ fn an_event_that_cannot_be_encoded_leaves_the_plugin_running() {
         let (sender, screen) = yinz_runtime::channels::unbounded();
         link.env_mut().senders.to_screen =
             Some(yinz_runtime::channels::SenderWithContext::new(sender));
+        // The plugin follows the folder of a pane once it knows that the pane is on this machine.
+        link.update(&Event::PaneUpdate(PaneManifest {
+            panes: [(
+                Default::default(),
+                vec![PaneInfo {
+                    id: pane,
+                    ..Default::default()
+                }],
+            )]
+            .into(),
+        }))
+        .unwrap();
+        while screen.try_recv().is_ok() {}
         let senders = link.env().senders.clone();
         let batch = [event, moved(root.path().as_os_str())]
             .map(|event| (client, event, EventAdmission::Standard));

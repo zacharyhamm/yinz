@@ -13,8 +13,10 @@ use yinz_host_protocol::nested_session;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::ui_components::UI_COMPONENT_DCS_FINAL;
 
+// Everything here that can move the cursor ends `cursor_before_shrink`, as do Kitty placements.
 impl Perform for Grid {
     fn print(&mut self, c: char) {
+        self.cursor_before_shrink = None;
         let c = self.cursor.charsets[self.active_charset].map(c);
 
         // Printable ASCII is always one cell wide, and is the overwhelming majority of what a
@@ -49,6 +51,7 @@ impl Perform for Grid {
     }
 
     fn execute(&mut self, byte: u8) {
+        self.cursor_before_shrink = None;
         match byte {
             7 => {
                 self.ring_bell = true;
@@ -129,6 +132,7 @@ impl Perform for Grid {
     }
 
     fn unhook(&mut self) {
+        self.cursor_before_shrink = None;
         if self.sixel_grid.is_parsing() {
             self.create_sixel_image();
         } else if let Some(mut ui_component_bytes) = self.ui_component_bytes.take() {
@@ -155,10 +159,12 @@ impl Perform for Grid {
     }
 
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, c: char) {
+        self.cursor_before_shrink = None;
         self.dispatch_csi(params, intermediates, ignore, c);
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        self.cursor_before_shrink = None;
         match (byte, intermediates.first()) {
             (b'A', charset_index_symbol) => {
                 let charset_index: CharsetIndex = match charset_index_symbol {

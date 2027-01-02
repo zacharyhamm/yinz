@@ -6,7 +6,6 @@ use crate::plugin_map::PluginEnv;
 use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process;
 use std::time::Duration;
 use tokio::sync::oneshot;
 use yinz_agent_runtime::launch::OfferedProvider;
@@ -16,6 +15,7 @@ use yinz_bus::route::NotificationEnd;
 use yinz_bus::screen::ScreenInstruction;
 use yinz_bus::thread_bus::ThreadSenders;
 use yinz_plugin_protocol::{postcard::ActionCompletion, LaunchReply, TypedReply};
+use yinz_runtime::envs::git_command;
 use yinz_runtime::errors::prelude::*;
 use yinz_storage::data_access::DataAccess;
 use yinz_types::agent::control::{AgentOutcome, AgentResponse};
@@ -1028,9 +1028,7 @@ fn checkout_root(source: &Path, checkout: &GitCheckout) -> Result<PathBuf, Strin
         // Anchor new worktrees to the primary entry, including when the repository is bare.
         GitCheckout::NewWorktree { .. } => primary_worktree(source),
         GitCheckout::Current | GitCheckout::NewBranch { .. } => {
-            let output = process::Command::new("git")
-                .arg("-C")
-                .arg(source)
+            let output = git_command(source)
                 .args(["rev-parse", "--show-toplevel"])
                 .output()
                 .map_err(|error| format!("failed to run git: {error}"))?;
@@ -1283,18 +1281,14 @@ fn exclude_nested_worktree(root: &std::path::Path, path: &std::path::Path) {
         else {
             return Ok(());
         };
-        let ignored = process::Command::new("git")
-            .arg("-C")
-            .arg(&root)
+        let ignored = git_command(&root)
             .args(["check-ignore", "-q", "--", &format!("{relative}/")])
             .status()
             .map_err(|error| format!("failed to run git: {error}"))?;
         if ignored.success() {
             return Ok(());
         }
-        let output = process::Command::new("git")
-            .arg("-C")
-            .arg(&root)
+        let output = git_command(&root)
             .args(["rev-parse", "--git-common-dir"])
             .output()
             .map_err(|error| format!("failed to run git: {error}"))?;
@@ -1418,9 +1412,7 @@ fn free_worktree(
 /// worktree" is the answer being asked for, and a spawn outside a repository is exactly one
 /// of the cases the caller has to own up to.
 pub(super) fn linked_worktree(folder: &std::path::Path) -> Result<bool, String> {
-    let output = process::Command::new("git")
-        .arg("-C")
-        .arg(folder)
+    let output = git_command(folder)
         .args(["rev-parse", "--show-toplevel"])
         .output()
         .map_err(|error| format!("failed to run git: {error}"))?;
@@ -1495,9 +1487,7 @@ pub(super) fn selected_worktree(root: &Path, path: &Path) -> Result<PathBuf, Str
 }
 
 fn git_path(root: &Path, option: &str) -> Result<PathBuf, String> {
-    let output = process::Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let output = git_command(root)
         .args(["rev-parse", "--path-format=absolute", option])
         .output()
         .map_err(|error| format!("failed to run git: {error}"))?;
@@ -1512,9 +1502,7 @@ fn git_path(root: &Path, option: &str) -> Result<PathBuf, String> {
 
 /// Every checkout of the repository, primary first.
 pub(super) fn worktrees(root: &Path) -> Result<Vec<Worktree>, String> {
-    let output = process::Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let output = git_command(root)
         .args(["worktree", "list", "--porcelain", "-z"])
         .output()
         .map_err(|error| format!("failed to run git: {error}"))?;
@@ -1641,9 +1629,7 @@ fn existing_worktree(
 /// Exit status only: "no such branch" is an answer here, not a failure worth a
 /// message, so this deliberately does not go through `run_git`.
 pub(super) fn branch_exists(root: &std::path::Path, branch: &str) -> bool {
-    process::Command::new("git")
-        .arg("-C")
-        .arg(root)
+    git_command(root)
         .args(["show-ref", "--verify", "--quiet"])
         .arg(format!("refs/heads/{branch}"))
         .output()
@@ -1681,13 +1667,11 @@ pub(super) fn run_git(
     operation: &str,
     session_name: Option<&SessionName>,
 ) -> Result<(), String> {
-    let mut command = process::Command::new("git");
+    let mut command = git_command(root);
     if let Some(session_name) = session_name {
         command.envs(yinz_runtime::envs::child_session_env(session_name));
     }
     let output = command
-        .arg("-C")
-        .arg(root)
         .args(args)
         .output()
         .map_err(|error| format!("failed to run git: {error}"))?;

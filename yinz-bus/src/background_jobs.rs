@@ -523,7 +523,13 @@ fn background_jobs_with_runtime(
                     let senders = bus.senders.clone();
                     async move {
                         let output = async {
-                            let mut child = tokio::process::Command::new(&command)
+                            let mut process = tokio::process::Command::new(&command);
+                            // Git runs in the repository around `cwd`, as it does for a launch,
+                            // unless the plugin names another one.
+                            for key in yinz_runtime::envs::GIT_REPOSITORY_ENV_KEYS {
+                                process.env_remove(key);
+                            }
+                            let mut child = process
                                 .args(&args)
                                 .envs(yinz_runtime::envs::child_session_env(
                                     &senders.session.current(),
@@ -1063,6 +1069,17 @@ fn web_url(url: &str) -> Result<url::Url> {
     Ok(url)
 }
 
+/// A proxy that cannot be used fails the request: sending it direct would expose what the plugin
+/// asked to route elsewhere. The error omits the value and the cause, since a proxy URL can hold
+/// credentials.
+fn web_proxy(proxy: &str) -> Result<isahc::http::Uri> {
+    proxy
+        .parse::<isahc::http::Uri>()
+        .ok()
+        .filter(|uri| uri.host().is_some_and(|host| !host.is_empty()))
+        .ok_or_else(|| anyhow!("invalid web request proxy"))
+}
+
 /// An allowlist, not a denylist: a plugin's custom header (`x-api-key`, `private-token`, …) may be
 /// a key, and the host cannot tell which, so only headers that cannot carry one cross origins.
 fn scrub_redirect_headers(headers: &mut BTreeMap<String, String>) {
@@ -1092,6 +1109,7 @@ async fn send_web_request(
     proxy: Option<String>,
 ) -> Result<isahc::Response<isahc::AsyncBody>> {
     let mut url = web_url(&url)?;
+    let proxy = proxy.as_deref().map(web_proxy).transpose()?;
     for redirects_followed in 0..=MAX_WEB_REQUEST_REDIRECTS {
         let mut request = match verb {
             HttpVerb::Get => Request::get(url.as_str()),
@@ -1104,10 +1122,11 @@ async fn send_web_request(
             request = request.header(header.as_str(), value);
         }
         if let Some(proxy) = &proxy {
-            match proxy.parse::<isahc::http::Uri>() {
-                Ok(uri) => request = request.proxy(Some(uri)),
-                Err(e) => log::error!("Ignoring invalid web request proxy {:?}: {}", proxy, e),
-            }
+            // An empty exclusion list keeps curl from reading `no_proxy` from our environment, which
+            // would send a request to a listed host direct despite the plugin's proxy.
+            request = request
+                .proxy(Some(proxy.clone()))
+                .proxy_blacklist(Vec::<String>::new());
         }
         request = request.low_speed_timeout(1, WEB_REQUEST_IDLE_TIMEOUT);
         let response = if body.is_empty() {

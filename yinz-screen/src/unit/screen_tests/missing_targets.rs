@@ -369,8 +369,8 @@ fn moving_a_tab_after_a_deletion_waits_for_the_last_layout_and_answers_once() {
     }
 }
 
-#[test]
-fn numbered_navigation_waits_even_when_the_requested_tab_has_loaded() {
+/// Ask for the first tab, which has loaded, while another one is still loading.
+fn navigate_to_first_tab_while_another_loads(tab: TabTarget, client: Option<ClientId>) {
     let mut harness = Harness::new();
     let screen = &mut harness.screen;
     let mut state = EventLoopState::default();
@@ -381,8 +381,8 @@ fn numbered_navigation_waits_even_when_the_requested_tab_has_loaded() {
         .new_tab(loading, (vec![], vec![]), None, Some(CLIENT))
         .unwrap();
     let request = ScreenInstruction::GoToTab {
-        tab: TabTarget::Number(yinz_types::internal_ids::TabNumber::new(1)),
-        client: Some(CLIENT),
+        tab,
+        client,
         completion: None,
     };
     assert!(process_instruction(screen, &mut state, request)
@@ -394,4 +394,43 @@ fn numbered_navigation_waits_even_when_the_requested_tab_has_loaded() {
         .unwrap()
         .is_continue());
     assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(0));
+}
+
+#[test]
+fn numbered_navigation_waits_even_when_the_requested_tab_has_loaded() {
+    let first = TabTarget::Number(yinz_types::internal_ids::TabNumber::new(1));
+    navigate_to_first_tab_while_another_loads(first, Some(CLIENT));
+}
+
+#[test]
+fn navigation_by_id_waits_even_when_the_requested_tab_has_loaded() {
+    // It acts for the first attached client when it names none, or one that is not attached.
+    for client in [Some(CLIENT), Some(CLI), None] {
+        navigate_to_first_tab_while_another_loads(TabTarget::Id(TabId::new(0)), client);
+    }
+}
+
+#[test]
+fn toggling_after_navigation_by_id_returns_to_the_tab_that_was_left() {
+    for (repeats, client) in [(1, Some(CLIENT)), (2, Some(CLIENT)), (1, None)] {
+        let mut harness = Harness::new();
+        let (left, target) = (TabId::new(8), TabId::new(0));
+        new_tab(&mut harness.screen, 2, left);
+        assert_eq!(harness.screen.core.active_tab_ids[&CLIENT], left);
+        for _ in 0..repeats {
+            request(&mut harness, |completion| ScreenInstruction::GoToTab {
+                tab: TabTarget::Id(target),
+                client,
+                completion,
+            });
+            assert_eq!(harness.screen.core.active_tab_ids[&CLIENT], target);
+        }
+        for expected in [left, target] {
+            harness.screen.toggle_tab(CLIENT).unwrap();
+            assert_eq!(
+                harness.screen.core.active_tab_ids[&CLIENT], expected,
+                "{repeats} {client:?}"
+            );
+        }
+    }
 }

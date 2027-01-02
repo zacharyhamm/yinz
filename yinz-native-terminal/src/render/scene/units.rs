@@ -135,7 +135,7 @@ pub(super) fn push_unit_cell(
             ClusterLookup::PerCell => {},
         }
     }
-    push_glyphs(out, cache, entry, (origin_x, origin_y), metrics, 0);
+    push_glyphs(out, cache, cells, col, (origin_x, origin_y), metrics, 0);
 }
 
 pub(super) fn push_unit_sprite(

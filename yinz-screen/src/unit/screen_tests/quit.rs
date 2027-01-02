@@ -1249,6 +1249,96 @@ fn failed_pending_destination_does_not_block_internal_tab_closure() {
     assert!(requested_tabs(&plugins).is_empty());
 }
 
+/// A screen whose three tabs are all still waiting for their layouts, as at startup.
+fn screen_with_three_pending_tabs() -> (Screen, [TabId; 3]) {
+    let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, true, true);
+    let ids = [1, 2, 3].map(TabId::new);
+    for id in ids {
+        screen.new_tab(id, (vec![], vec![]), None, None).unwrap();
+    }
+    (screen, ids)
+}
+
+fn tab_positions(screen: &Screen) -> Vec<(TabId, usize)> {
+    screen
+        .core
+        .tabs
+        .values()
+        .map(|tab| (tab.id(), tab.position().get()))
+        .collect()
+}
+
+#[test]
+fn a_tab_that_goes_while_every_other_is_loading_leaves_no_gap_in_the_positions() {
+    for failed_layout in [true, false] {
+        for gone in 0..3 {
+            let (mut screen, ids) = screen_with_three_pending_tabs();
+            let closed = if failed_layout {
+                screen.recover_pending_tab(ids[gone], None)
+            } else {
+                screen.close_tab_by_id(ids[gone])
+            };
+            let mut left: Vec<_> = ids.into_iter().filter(|id| *id != ids[gone]).collect();
+            assert_eq!(tab_positions(&screen), [(left[0], 0), (left[1], 1)]);
+            closed.unwrap();
+            assert!(!screen.core.tab_group_ids.contains_key(&ids[gone]));
+
+            for (index, id) in left.iter().enumerate() {
+                load_replacement_tab(&mut screen, *id, index as u32 + 1);
+            }
+            new_tab(&mut screen, 4, TabId::new(4));
+            left.push(TabId::new(4));
+            for (index, id) in left.iter().enumerate() {
+                let number = yinz_types::internal_ids::TabNumber::new(index as u32 + 1);
+                screen.go_to_tab(number, ClientId::new(1)).unwrap();
+                assert_eq!(screen.core.active_tab_ids[&ClientId::new(1)], *id);
+            }
+        }
+    }
+}
+
+#[test]
+fn what_a_failed_tab_held_moves_to_a_tab_that_is_still_loading() {
+    let (mut screen, [failed, next, _]) = screen_with_three_pending_tabs();
+    let client = ClientId::new(1);
+    // A client that attaches during startup is put on a tab that is still loading.
+    screen.add_client(client).unwrap();
+    assert_eq!(screen.core.active_tab_ids[&client], failed);
+    let hidden = PaneId::Terminal(TerminalId::new(8));
+    let overlay = PaneId::Plugin(PluginId::new(42));
+    let respawn = (RunCommand::default(), false);
+    let tab = screen.core.tabs.get_mut(&failed).unwrap();
+    for (id, placement) in [
+        (hidden, NewPanePlacement::Floating(None)),
+        (
+            overlay,
+            NewPanePlacement::Overlay(OverlayPlacement::dismissible(None)),
+        ),
+    ] {
+        tab.new_pane(id, None, None, false, true, placement, None, None)
+            .unwrap();
+    }
+    tab.suppress_pane(hidden, None);
+    tab.restore_pending_respawn(hidden, respawn.clone());
+
+    screen.close_tab_by_id(failed).unwrap();
+
+    assert_eq!(screen.core.active_tab_ids[&client], next);
+    let tab = screen.core.tabs.get_mut(&next).unwrap();
+    assert!(tab.is_pending());
+    assert!(tab.has_connected_client(&client));
+    assert!(tab.has_pane_with_pid(&hidden));
+    assert!(tab.pane_is_overlay(overlay));
+    assert_eq!(tab.take_pending_respawn(hidden), Some(respawn));
+
+    load_replacement_tab(&mut screen, next, 2);
+    let tab = &screen.core.tabs[&next];
+    assert!(tab.has_pane_with_pid(&hidden));
+    assert!(tab.pane_is_overlay(overlay));
+    assert_eq!(screen.core.active_tab_ids[&client], next);
+    assert_every_client_has_a_tab(&screen);
+}
+
 #[test]
 fn hidden_only_non_last_tab_keeps_its_identity_and_terminal() {
     for mirrored in [false, true] {

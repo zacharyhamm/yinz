@@ -660,22 +660,37 @@ fn discard_terminal_contents(directory: &Path) {
     }
 }
 
+/// Whether the update in `directory` has an outcome, after which it never resumes, and whether it
+/// built from source. `None` if its journal cannot be read.
+fn recorded_outcome(directory: &Path) -> Option<(bool, bool)> {
+    #[derive(Deserialize)]
+    struct Recorded {
+        phase: Phase,
+        #[serde(default)]
+        source_build: bool,
+    }
+    let bytes = fs::read(directory.join("journal.json")).ok()?;
+    let recorded: Recorded = serde_json::from_slice(&bytes).ok()?;
+    Some((
+        matches!(recorded.phase, Phase::Complete | Phase::Failed),
+        recorded.source_build,
+    ))
+}
+
+/// Whether the update in `directory` built from source and never resumes.
+pub(super) fn ended_source_build(directory: &Path) -> bool {
+    recorded_outcome(directory) == Some((true, true))
+}
+
 /// Earlier versions kept the terminal contents of finished updates, and a process can die before
 /// it removes them.
 fn discard_finished_terminal_contents(updates: &Path) {
-    #[derive(Deserialize)]
-    struct Finished {
-        phase: Phase,
-    }
     let Ok(entries) = fs::read_dir(updates) else {
         return;
     };
     for directory in entries.flatten().map(|entry| entry.path()) {
         if terminal_contents(&directory).is_ok_and(|contents| !contents.is_empty())
-            && fs::read(directory.join("journal.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Finished>(&bytes).ok())
-                .is_some_and(|journal| matches!(journal.phase, Phase::Complete | Phase::Failed))
+            && recorded_outcome(&directory).is_some_and(|(ended, _)| ended)
         {
             discard_terminal_contents(&directory);
         }

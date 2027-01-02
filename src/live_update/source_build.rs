@@ -576,6 +576,69 @@ pub(super) fn prove_stopped(directory: &Path, operation: &str) -> Result<Stopped
     }
 }
 
+/// Remove what the source build of a finished update takes up on disk: the checkout with its
+/// Cargo target directory, and the packages. The log and the records stay. Does nothing for an
+/// update that can still resume. `Err`, and everything is kept, unless the build has provably
+/// stopped within `patience`: a worker publishes its result before it exits.
+///
+/// This can take long, so nobody should have to wait for a lock that the caller holds.
+pub(super) fn discard_ended(update: &Path, patience: Duration) -> Result<()> {
+    if !journal::ended_source_build(update) {
+        return Ok(());
+    }
+    let build = update.join("source");
+    let left: Vec<_> = [build.join("checkout"), update.join("source-artifacts")]
+        .into_iter()
+        .filter(|path| fs::symlink_metadata(path).is_ok())
+        .collect();
+    if left.is_empty() {
+        return Ok(());
+    }
+    // Held until everything is gone. The retained pane can run its worker again.
+    let _stopped = if build.exists() {
+        let operation = update
+            .file_name()
+            .context("source update has no operation directory")?
+            .to_string_lossy();
+        let deadline = Instant::now() + patience;
+        let stopped = loop {
+            match prove_stopped(&build, &operation) {
+                Ok(stopped) => break stopped,
+                Err(error) if Instant::now() >= deadline => return Err(error),
+                Err(_) => std::thread::park_timeout(Duration::from_millis(50)),
+            }
+        };
+        stopped.abandon()?;
+        Some(stopped)
+    } else {
+        None
+    };
+    for path in left {
+        match fs::remove_dir_all(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            removed => removed.with_context(|| {
+                format!("remove the finished source build at {}", path.display())
+            })?,
+        }
+    }
+    Ok(())
+}
+
+/// [`discard_ended`] for every update but `current`. Earlier versions kept the builds of failed
+/// updates, and a process can die before it removes them or find the build still running.
+pub(super) fn discard_earlier(updates: &Path, current: &Path) {
+    let Ok(entries) = fs::read_dir(updates) else {
+        return;
+    };
+    for update in entries.flatten().map(|entry| entry.path()) {
+        if update.file_name() != current.file_name() {
+            discard_ended(&update, Duration::ZERO)
+                .context("remove the source build of an earlier update")
+                .non_fatal();
+        }
+    }
+}
+
 /// A process that the worker recorded, or `None` if it recorded none.
 fn recorded_process(
     path: &Path,

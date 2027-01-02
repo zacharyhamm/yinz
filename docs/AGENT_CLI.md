@@ -49,6 +49,9 @@ Launch and prompt work without `agent-service` or `project-store`.
 
 User-level `yinz hooks install`, `status` and `uninstall` default to all
 builtin hook targets. Project installs and uninstalls default to Claude.
+All installs for one agent share a script in the user's home. Uninstalling
+from a project keeps it. A user-level uninstall removes it, which stops the
+agent's project installs until you install them again.
 Pass a custom provider's path each time.
 
 - **Claude Code** gets inline hooks. Refresh older installations with

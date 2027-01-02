@@ -38,3 +38,26 @@ fn a_rename_keeps_the_incarnation_and_only_adopting_replaces_it() {
     state.set("again".into());
     assert_eq!(reader.incarnation(), carried);
 }
+
+#[test]
+fn git_commands_drop_only_the_variables_that_select_a_repository() {
+    let command = git_command(Path::new("/project"));
+    assert_eq!(command.get_program(), "git");
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["-C", "/project"]);
+    let changed: BTreeMap<_, _> = command.get_envs().collect();
+    let removed = [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_WORK_TREE",
+    ];
+    assert_eq!(
+        changed,
+        removed
+            .map(|key| (key.as_ref(), None))
+            .into_iter()
+            .collect()
+    );
+}

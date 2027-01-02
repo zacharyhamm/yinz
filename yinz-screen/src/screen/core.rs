@@ -24,6 +24,7 @@ impl ScreenCore {
             if let Some(mut pane_info) = tab.get_pane_info(pane_id) {
                 if let PaneId::Terminal(id) = pane_id {
                     pane_info.process.process_serial = self.process_serials.get(&id).copied();
+                    pane_info.process.host = self.terminal_hosts.get(&id).cloned();
                 }
                 return Some(pane_info);
             }

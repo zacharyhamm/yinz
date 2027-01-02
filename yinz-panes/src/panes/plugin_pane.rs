@@ -384,6 +384,14 @@ impl PluginPaneControl for PluginPane {
                     drop(grid.take_pending_messages_to_pty());
                     drop(grid.take_pending_forwarded_queries());
                 },
+                Piece::Abandoned(fwd) => {
+                    grid.abandon_kitty_apc();
+                    forwarded.to_mut().extend_from_slice(fwd.as_slice());
+                },
+                Piece::Oversized(control) => {
+                    grid.reject_oversized_kitty_apc(&control);
+                    drop(grid.take_pending_messages_to_pty());
+                },
             }
         }
         if !forwarded.is_empty() {

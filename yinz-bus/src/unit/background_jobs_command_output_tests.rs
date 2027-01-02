@@ -200,6 +200,85 @@ fn background_commands_use_current_session_and_preserve_explicit_overrides() {
 }
 
 #[test]
+fn background_commands_drop_only_an_inherited_git_repository() {
+    use yinz_runtime::channels::{unbounded, SenderWithContext};
+    const CHILD: &str = "YINZ_TEST_INHERITED_GIT_REPOSITORY";
+    const TEST: &str = "background_jobs::command_output_tests::\
+                        background_commands_drop_only_an_inherited_git_repository";
+
+    if std::env::var_os(CHILD).is_none() {
+        // The variables must be inherited, and setting them here would reach every other test.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", TEST, "--nocapture"]).env(CHILD, "1");
+        for key in yinz_runtime::envs::GIT_REPOSITORY_ENV_KEYS {
+            child.env(key, "inherited");
+        }
+        let output = child.env("GIT_SSH_COMMAND", "kept").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+
+    let (jobs, receiver) = unbounded();
+    let jobs = SenderWithContext::new(jobs);
+    let (events, received) = unbounded();
+    let events = SenderWithContext::new(events);
+    let mut bus = Bus::new(
+        vec![receiver],
+        None,
+        None,
+        Some(&events),
+        None,
+        None,
+        None,
+        None,
+    );
+    bus.senders.sink_missing();
+    let worker = std::thread::spawn(move || background_jobs_main(bus, None, true));
+    let script = yinz_runtime::envs::GIT_REPOSITORY_ENV_KEYS
+        .iter()
+        .chain(&["GIT_SSH_COMMAND"])
+        .map(|key| format!("printf '%s ' \"${{{key}-unset}}\""))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let dropped = "unset ".repeat(6) + "kept ";
+    for (variables, expected) in [
+        (BTreeMap::new(), dropped.clone()),
+        (
+            BTreeMap::from([("GIT_DIR".to_owned(), "chosen".to_owned())]),
+            dropped.replacen("unset", "chosen", 1),
+        ),
+    ] {
+        jobs.send(BackgroundJob::RunCommand(
+            PluginId::new(1),
+            ClientId::new(1),
+            "/bin/sh".into(),
+            vec!["-c".into(), script.clone()],
+            variables,
+            "/".into(),
+            BTreeMap::new(),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        let (event, _) = received.recv_timeout(Duration::from_secs(30)).unwrap();
+        let PluginInstruction::Update(events) = event else {
+            panic!("expected command completion, got {event:?}");
+        };
+        let Event::RunCommandResult(Some(0), stdout, _, _) = &events[0].2 else {
+            panic!("expected successful command, got {:?}", events[0].2);
+        };
+        assert_eq!(String::from_utf8_lossy(stdout), expected);
+    }
+    jobs.send(BackgroundJob::Exit).unwrap();
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
 fn real_command_streams_before_exit_with_generation_and_drains_beyond_cap() {
     use std::io::Write;
     use yinz_runtime::channels::{unbounded, SenderWithContext};

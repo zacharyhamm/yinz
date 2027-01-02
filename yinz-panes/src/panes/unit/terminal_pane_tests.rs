@@ -4582,7 +4582,7 @@ fn warp_terminal_state_keeps_destination_identity_geometry_and_input_modes() {
 }
 
 #[test]
-fn warp_snapshot_refuses_out_of_bounds_cursor_after_fullscreen_shrink() {
+fn a_fullscreen_pane_that_shrank_without_a_redraw_can_be_transferred() {
     let mut pane = agent_pane();
     pane.handle_pty_bytes(b"\x1b[?1049h\x1b[20;80H".to_vec());
     let mut geom = pane.position_and_size();
@@ -4590,15 +4590,19 @@ fn warp_snapshot_refuses_out_of_bounds_cursor_after_fullscreen_shrink() {
     geom.rows.set_inner(10);
     pane.set_geom(geom);
 
-    let captured = pane.grid.migration_state().unwrap();
-    assert_eq!(captured["cursor"]["x"], 79);
-    assert_eq!(captured["cursor"]["y"], 19);
-    assert!(pane.terminal_state().unwrap_err().contains("cursor"));
-
-    // Once the application redraws into the new bounds, semantic capture can resume.
-    pane.handle_pty_bytes(b"\x1b[Hredrawn".to_vec());
     let state = pane.terminal_state().unwrap();
-    super::Grid::validate_terminal_state(&state).unwrap();
+    let mut destination = agent_pane();
+    destination.set_geom(geom);
+    destination.restore_terminal_state(&state).unwrap();
+    for pane in [&mut pane, &mut destination] {
+        pane.handle_pty_bytes(b"\r\nnewest".to_vec());
+        assert_eq!(pane.grid.cursor_coordinates(), Some((6, 9, true)));
+        assert_eq!(pane.dump_screen(false, None).trim(), "newest");
+    }
+
+    let mut invalid: serde_json::Value = serde_json::from_str(&state).unwrap();
+    invalid["scroll_region"] = serde_json::json!([0, 10]);
+    super::Grid::validate_terminal_state(&invalid.to_string()).unwrap_err();
 }
 
 fn assert_same_size_warp_preserves_margins_and_tab_stops(alternate_screen: bool) {
@@ -6138,4 +6142,116 @@ fn session_usage_survives_migration_but_not_exit_or_reuse() {
         .unwrap();
     target.restore_migration_state(legacy).unwrap();
     assert!(target.session_usage().is_none());
+}
+
+#[test]
+fn an_interrupted_kitty_upload_hides_no_output_and_leaves_the_next_image_intact() {
+    let first = b"\x1b_Ga=t,f=24,s=2,v=2,i=7,m=1;AAAAAAAA\x1b\\";
+    let next = b"\x1b_Ga=t,f=24,s=1,v=1,i=8;AAAA\x1b\\";
+    for (interrupted, prompt) in [
+        // The next chunk, or the command that begins an upload, stops short.
+        (b"\x1b_Gm=1;AAA".as_slice(), b"\x1b[31mPROMPT>".as_slice()),
+        (b"\x1b_Gm=1;AAA\x1b", b"\x1b[31mPROMPT>"),
+        (b"\x1b_Gm=1;AAA\x18", b"\x1b[31mPROMPT>"),
+        (b"\x1b_Gm=1;AAA\x1a", b"\x1b[31mPROMPT>"),
+        (b"\x1b_Gm=1;AAA", b""),
+    ] {
+        let stream = [first.as_slice(), interrupted, prompt, next].concat();
+        for size in 1..=stream.len() {
+            let context = format!("{interrupted:?}, {prompt:?}, read {size}");
+            let queued: Vec<_> = stream.chunks(size).map(<[u8]>::to_vec).collect();
+            let mut pane = make_pane_for_ingest();
+            let dump = pane.full_dump(&queued, false);
+            for bytes in queued {
+                pane.handle_pty_bytes(bytes);
+            }
+            assert_eq!(pane.full_dump(&[], false), dump, "{context}");
+            assert_eq!(
+                dump.text.trim(),
+                if prompt.is_empty() { "" } else { "PROMPT>" },
+                "{context}"
+            );
+            assert_eq!(
+                pane.drain_messages_to_pty(),
+                [b"\x1b_Gi=8;OK\x1b\\".to_vec()],
+                "{context}"
+            );
+        }
+    }
+}
+
+#[test]
+fn shell_output_over_a_paused_kitty_upload_leaves_the_next_image_intact() {
+    use JobMarker::*;
+    let interrupted = [b"\x1b_Gm=1;AAA".as_slice(), b"\x1b_Gm=1;AAA\x1b"];
+    for (shell, chunk) in [b"PROMPT> ".as_slice(), b"\x1b[31mPROMPT> "]
+        .into_iter()
+        .flat_map(|shell| interrupted.map(|chunk| (shell, chunk)))
+    {
+        for end in [vec![], theme_marker("job", End)] {
+            let stream = [
+                theme_marker("job", Start),
+                b"\x1b_Ga=t,f=24,s=2,v=2,i=7,m=1;AAAAAAAA\x1b\\".to_vec(),
+                chunk.to_vec(),
+                theme_marker("job", Pause),
+                end.clone(),
+                shell.to_vec(),
+                b"\x1b_Ga=t,f=24,s=1,v=1,i=8;AAAA\x1b\\".to_vec(),
+            ]
+            .concat();
+            for size in [1, 3, 7, stream.len()] {
+                let queued: Vec<_> = stream.chunks(size).map(<[u8]>::to_vec).collect();
+                let mut pane = make_pane_for_ingest();
+                let dump = pane.full_dump(&queued, false);
+                assert_eq!(dump.text.trim(), "PROMPT>");
+                for bytes in queued {
+                    pane.handle_pty_bytes(bytes);
+                }
+                assert_eq!(pane.full_dump(&[], false), dump);
+                assert_eq!(
+                    pane.drain_messages_to_pty(),
+                    [b"\x1b_Gi=8;OK\x1b\\".to_vec()],
+                    "{chunk:?}, {shell:?}, read {size}"
+                );
+            }
+        }
+    }
+}
+
+/// Spec: a chunk holds at most 4096 bytes, so a command beyond the capture limit is an error. The
+/// client hears of it, and the chunks before it do not become part of the next image.
+#[test]
+fn an_oversized_kitty_command_is_refused() {
+    let start = b"\x1b_Ga=t,f=24,s=2,v=2,i=7,m=1;AAAAAAAA\x1b\\".as_slice();
+    let next = b"\x1b_Ga=t,f=24,s=1,v=1,i=8;AAAA\x1b\\after".as_slice();
+    for (first, control, refused) in [
+        (b"".as_slice(), "a=t,f=24,s=2,v=2,i=9", Some(9)),
+        (b"", "a=t,f=24,s=2,v=2,i=9,q=2", None),
+        (b"", "a=t,f=24,s=2,v=2", None),
+        (start, "m=0", Some(7)),
+    ] {
+        let mut stream = [first, format!("\x1b_G{control};").as_bytes()].concat();
+        stream.resize(stream.len() + 1_048_577, b'A');
+        stream.extend_from_slice(b"\x1b\\");
+        stream.extend_from_slice(next);
+        for size in [4096, 1_000_000, stream.len()] {
+            let mut pane = make_pane_for_ingest();
+            for bytes in stream.chunks(size) {
+                pane.handle_pty_bytes(bytes.to_vec());
+            }
+            let replies = pane.drain_messages_to_pty();
+            let (last, errors) = replies.split_last().unwrap();
+            assert_eq!(last, b"\x1b_Gi=8;OK\x1b\\", "{control}, read {size}");
+            let errors: Vec<_> = errors
+                .iter()
+                .map(|reply| String::from_utf8_lossy(reply))
+                .collect();
+            let expected: Vec<_> = refused
+                .iter()
+                .map(|id| format!("\x1b_Gi={id};EINVAL:command too large\x1b\\"))
+                .collect();
+            assert_eq!(errors, expected, "{control}, read {size}");
+            assert_eq!(pane.grid.dump_screen(false).trim(), "after");
+        }
+    }
 }

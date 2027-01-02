@@ -1,4 +1,5 @@
 use super::*;
+use yinz_types::pane_size::Offset;
 
 #[test]
 fn borderless_floating_pane() {
@@ -404,4 +405,202 @@ fn cursor_visible_when_pinned_pane_is_focused() {
         cursor_coordinates.is_some(),
         "Cursor should be visible when focused on pinned pane that's on top"
     );
+}
+
+/// The left of two tiled panes, or a floating pane, loses its border and gets it back. Each time
+/// its content must sit where the frame style puts it, and its process must hear the new size.
+#[test]
+fn changing_a_border_resizes_the_process_and_follows_the_frame_style() {
+    let separator = Offset::shift(0, 1);
+    let title_and_separator = Offset::shift_right_top_and_bottom(1, 1, 0);
+    for (style, floating, bordered, borderless) in [
+        (
+            PaneFrameStyle::Full,
+            false,
+            Offset::frame(1),
+            Offset::default(),
+        ),
+        (
+            PaneFrameStyle::Titles,
+            false,
+            title_and_separator,
+            separator,
+        ),
+        // Without frames a border changes nothing, so the size stays as well.
+        (PaneFrameStyle::None, false, separator, separator),
+        (
+            PaneFrameStyle::Full,
+            true,
+            Offset::frame(1),
+            Offset::default(),
+        ),
+        (
+            PaneFrameStyle::Titles,
+            true,
+            Offset::frame(1),
+            Offset::default(),
+        ),
+    ] {
+        let (tx, rx) = channels::unbounded();
+        let mut tab = create_new_tab_with_mock_pty_writer(
+            Size {
+                cols: 120,
+                rows: 30,
+            },
+            ModeInfo::default(),
+            SenderWithContext::new(tx),
+        );
+        tab.set_pane_frames(style);
+        let id = crate::TerminalId::new(if floating { 2 } else { 1 });
+        let other = PaneId::Terminal(crate::TerminalId::new(2));
+        if floating {
+            tab.new_floating_pane(other, None, None, false, true, None, None)
+                .unwrap();
+        } else {
+            tab.vertical_split(other, None, None, TEST_TAB_CLIENT, None, None)
+                .unwrap();
+        }
+        let pane_id = PaneId::Terminal(id);
+        let content_offset =
+            |tab: &Tab| tab.get_pane_with_id(pane_id).unwrap().get_content_offset();
+        assert_eq!(content_offset(&tab), bordered, "{style:?}, {floating}");
+
+        for toggle in [true, false] {
+            for (is_borderless, offset) in [(true, borderless), (false, bordered)] {
+                let _ = rx.try_iter().count();
+                if toggle {
+                    tab.toggle_pane_borderless(&pane_id).unwrap();
+                } else {
+                    tab.set_pane_borderless(&pane_id, is_borderless).unwrap();
+                }
+                let case = format!("{style:?}, {floating}, {toggle}, {is_borderless}");
+                let pane = tab.get_pane_with_id(pane_id).unwrap();
+                assert_eq!(pane.borderless(), is_borderless, "{case}");
+                assert_eq!(content_offset(&tab), offset, "{case}");
+                let sent = rx
+                    .try_iter()
+                    .filter_map(|(msg, _)| match msg {
+                        PtyWriteInstruction::ResizePty(target, cols, rows, ..) if target == id => {
+                            Some((cols, rows))
+                        },
+                        _ => None,
+                    })
+                    .last();
+                let size = pane.pty_size(None);
+                assert_eq!(sent, Some((size.cols, size.rows)), "{case}");
+            }
+        }
+    }
+}
+
+/// A program is not told of a size that changes and changes back, so a border that leaves the size
+/// alone must leave the margins and the cursor of a full-screen program alone as well.
+#[test]
+fn a_border_that_keeps_the_size_keeps_the_margins_and_cursor() {
+    for (style, floating, fullscreen_covers_ui, borderless) in [
+        (PaneFrameStyle::Titles, false, None, false),
+        (PaneFrameStyle::None, false, None, true),
+        (PaneFrameStyle::None, false, None, false),
+        (PaneFrameStyle::Titles, true, Some(false), false),
+        (PaneFrameStyle::Full, false, Some(true), false),
+        (PaneFrameStyle::Full, true, Some(true), false),
+    ] {
+        let case = format!("{style:?}, {floating}, {fullscreen_covers_ui:?}, {borderless}");
+        let screen = |change_border: bool| {
+            let mut tab = create_new_tab(
+                Size {
+                    cols: 120,
+                    rows: 30,
+                },
+                ModeInfo::default(),
+            );
+            tab.set_pane_frames(style);
+            let id = crate::TerminalId::new(if floating { 2 } else { 1 });
+            let pane_id = PaneId::Terminal(id);
+            let other = PaneId::Terminal(crate::TerminalId::new(2));
+            if floating {
+                tab.new_floating_pane(other, None, None, false, true, None, None)
+                    .unwrap();
+            } else {
+                tab.vertical_split(other, None, None, TEST_TAB_CLIENT, None, None)
+                    .unwrap();
+            }
+            if let Some(covers_ui) = fullscreen_covers_ui {
+                tab.toggle_fullscreen_of(pane_id, covers_ui);
+            }
+            let rows = tab.get_pane_with_id(pane_id).unwrap().pty_size(None).rows;
+            let mut program = String::from("\x1b[?1049h");
+            for row in 1..=rows {
+                program.push_str(&format!("\x1b[{row};1Hrow {row}"));
+            }
+            program.push_str(&format!("\x1b[2;5r\x1b[{rows};8H"));
+            tab.handle_pty_bytes(id, program.into_bytes()).unwrap();
+
+            if change_border {
+                let offset = tab.get_pane_with_id(pane_id).unwrap().get_content_offset();
+                tab.set_pane_borderless(&pane_id, borderless).unwrap();
+                let pane = tab.get_pane_with_id(pane_id).unwrap();
+                assert_eq!(pane.borderless(), borderless, "{case}");
+                assert_eq!(pane.get_content_offset(), offset, "{case}");
+            }
+            // Written where the cursor was left, then scrolled at the bottom margin.
+            tab.handle_pty_bytes(id, b"here\x1b[5;1H\nscrolled".to_vec())
+                .unwrap();
+            tab.get_pane_with_id(pane_id)
+                .unwrap()
+                .dump_screen(false, None)
+        };
+        let untouched = screen(false);
+        assert!(untouched.contains("here"), "{case}: {untouched}");
+        assert!(!untouched.contains("row 2\n"), "{case}: {untouched}");
+        assert_eq!(screen(true), untouched, "{case}");
+    }
+}
+
+/// The open member of a floating stack list keeps rows for the headers above it. A border change
+/// must not take them away and give them back: its program would not hear of it, but lose its
+/// margins.
+#[test]
+fn a_border_change_keeps_the_margins_of_a_floating_stack_member() {
+    let screen = |change: Option<(bool, bool)>| {
+        let mut tab = super::stack_list_headers::stack_tab(
+            Size { cols: 80, rows: 40 },
+            true,
+            PaneFrameStyle::Full,
+        );
+        let other = PaneId::Terminal(crate::TerminalId::new(9));
+        tab.new_floating_pane(other, None, None, false, true, None, None)
+            .unwrap();
+        let member = tab.stack_lists.values().next().unwrap().visible;
+        let PaneId::Terminal(id) = member else {
+            panic!("the open member is a terminal");
+        };
+        tab.render(&mut Output::default(), None).unwrap();
+        let rows = tab.get_pane_with_id(member).unwrap().pty_size(None).rows;
+        let offset = tab.get_pane_with_id(member).unwrap().get_content_offset();
+        let mut program = String::from("\x1b[?1049h");
+        for row in 1..=rows {
+            program.push_str(&format!("\x1b[{row};1Hrow {row}"));
+        }
+        program.push_str("\x1b[2;5r");
+        tab.handle_pty_bytes(id, program.into_bytes()).unwrap();
+
+        if let Some((of_member, borderless)) = change {
+            let changed = if of_member { member } else { other };
+            tab.set_pane_borderless(&changed, borderless).unwrap();
+            tab.render(&mut Output::default(), None).unwrap();
+            let pane = tab.get_pane_with_id(member).unwrap();
+            assert_eq!(pane.get_content_offset(), offset, "{change:?}");
+        }
+        tab.handle_pty_bytes(id, b"\x1b[5;1H\nscrolled".to_vec())
+            .unwrap();
+        tab.get_pane_with_id(member)
+            .unwrap()
+            .dump_screen(false, None)
+    };
+    let untouched = screen(None);
+    assert!(!untouched.contains("row 2\n"), "{untouched}");
+    for change in [(false, true), (false, false), (true, false)] {
+        assert_eq!(screen(Some(change)), untouched, "{change:?}");
+    }
 }

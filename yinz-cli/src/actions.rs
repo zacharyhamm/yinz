@@ -315,7 +315,15 @@ pub fn actions_from_cli(
             pane_id,
             ansi,
         } => Action::DumpScreen {
-            file_path: path.map(|path| path.to_string_lossy().into_owned()),
+            file_path: path
+                .map(|path| {
+                    // The server writes the file, and its directory is not the caller's.
+                    let path = path_resolution.resolve().join(path);
+                    path.into_os_string()
+                        .into_string()
+                        .map_err(|path| format!("--path must be valid UTF-8: {path:?}"))
+                })
+                .transpose()?,
             include_scrollback: full,
             pane_id: optional_pane_id(pane_id)?,
             ansi,

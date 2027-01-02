@@ -318,7 +318,7 @@ pub(super) fn dispatch(
                 tabs::go_to_tab(state, screen, tab_index, client, &mut completion)?
             },
             TabTarget::Id(tab_id) => {
-                tabs::go_to_tab_with_id(screen, tab_id, client, &mut completion)?
+                tabs::go_to_tab_with_id(state, screen, tab_id, client, &mut completion)?
             },
             TabTarget::Focused(_) | TabTarget::Position(_) => {
                 Screen::refuse_target("GoToTab", tab.kind(), &mut completion)

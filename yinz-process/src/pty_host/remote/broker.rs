@@ -59,12 +59,41 @@ const TERMINATION_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// remote pane takes, so a wedged broker must cost a bounded wait and let the script exit 0
 /// on its own terms, rather than stalling every tool call until the agent kills the hook.
 const AGENT_REPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-const WIRE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long the peer may take over one frame.
+///
+/// A slow link is not a dead one. `sshd` takes output from a pane in bursts of 128 KB once its own
+/// buffers are full. With three busy panes on one link of 128 kbit/s, OpenSSH 9.6 came back to each
+/// every 25 seconds, and after up to 47 while the buffers settled. So this gives up no sooner than
+/// ssh does, which can take 60 seconds to notice that a link is dead.
+///
+/// Progress does not extend it, because status, pings and the answer to a release wait for the same
+/// wire: a peer that takes a byte now and then must not keep them from it for good.
+const WIRE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How often to try a full wire again without being told that it has room.
+///
+/// Linux reports a full Unix socket as writable only after most of its send buffer has drained, but
+/// takes more as soon as any of it has. Waiting for the report alone would mistake a slow peer for a
+/// stalled one.
+const WIRE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// How long an attached session has to answer a ping before `CheckHolder` calls it gone.
 ///
 /// The question waits behind output that a slow link has not carried yet, so a live session can
-/// take a while. Its own ssh gives up on a silent link after 45 seconds.
+/// take a while. On a link as slow as `WIRE_WRITE_TIMEOUT` allows for, it can even take longer than
+/// this. Waiting that long for every pane that printed lately would hold up the usual adoption,
+/// of a busy pane whose session is gone, by minutes.
 const HOLDER_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long to wait for what a broker says to `CheckHolder`.
+///
+/// Its ping can wait for a frame that is already on the pane's wire, and then for room of its own,
+/// before the session has its time to answer. The rest is for the link that carries the question.
+pub(super) const HOLDER_CHECK_TIMEOUT: std::time::Duration = WIRE_WRITE_TIMEOUT
+    .saturating_mul(2)
+    .saturating_add(HOLDER_ANSWER_TIMEOUT)
+    .saturating_add(std::time::Duration::from_secs(15));
 
 /// How often to look, given how long a pane is allowed to sit unclaimed.
 ///
@@ -79,13 +108,17 @@ fn reap_interval(orphan_timeout: std::time::Duration) -> std::time::Duration {
 }
 
 pub fn send(wire: &Wire, msg: &BrokerToServerMsg) -> Result<()> {
-    write_wire(wire, |writer| protocol::write_control(writer, msg))
+    write_wire(wire, WIRE_WRITE_TIMEOUT, |writer| {
+        protocol::write_control(writer, msg)
+    })
 }
 
-fn send_output(wire: &Wire, bytes: &[u8]) -> Result<()> {
+fn send_output(wire: &Wire, bytes: &[u8], timeout: std::time::Duration) -> Result<()> {
     // Replay can span megabytes; bound each frame without timing out healthy bulk transfers.
     for chunk in bytes.chunks(MAX_STREAM_PAYLOAD) {
-        write_wire(wire, |writer| protocol::write_output(writer, chunk))?;
+        write_wire(wire, timeout, |writer| {
+            protocol::write_output(writer, chunk)
+        })?;
     }
     Ok(())
 }
@@ -121,8 +154,8 @@ impl Write for WireWriter<'_> {
                 Err(Errno::EINTR) => continue,
                 Err(Errno::EAGAIN) => {
                     let mut ready = [PollFd::new(self.socket.as_fd(), PollFlags::POLLOUT)];
-                    let timeout =
-                        PollTimeout::try_from(remaining).map_err(std::io::Error::other)?;
+                    let timeout = PollTimeout::try_from(remaining.min(WIRE_RETRY_INTERVAL))
+                        .map_err(std::io::Error::other)?;
                     match poll(&mut ready, timeout) {
                         Ok(_) | Err(Errno::EINTR) => {},
                         Err(error) => return Err(error.into()),
@@ -138,14 +171,18 @@ impl Write for WireWriter<'_> {
     }
 }
 
-fn write_wire(wire: &Wire, write: impl FnOnce(&mut WireWriter<'_>) -> Result<()>) -> Result<()> {
+fn write_wire(
+    wire: &Wire,
+    timeout: std::time::Duration,
+    write: impl FnOnce(&mut WireWriter<'_>) -> Result<()>,
+) -> Result<()> {
     let mut sock = wire
         .lock()
         .to_anyhow()
         .context("failed to lock a remote pane's wire")?;
     let mut writer = WireWriter {
         socket: &mut sock,
-        deadline: std::time::Instant::now() + WIRE_WRITE_TIMEOUT,
+        deadline: std::time::Instant::now() + timeout,
         attempted: false,
     };
     let result = write(&mut writer);
@@ -197,6 +234,17 @@ pub(super) fn serve_connection(
     host_bin: &std::path::Path,
     registry: &Arc<PaneRegistry>,
     report_log: Option<&ReportLog>,
+) -> Result<()> {
+    serve_connection_with_timeout(socket, host_bin, registry, report_log, WIRE_WRITE_TIMEOUT)
+}
+
+/// `replay_timeout` is how long the peer may take over each frame of a replay.
+fn serve_connection_with_timeout(
+    socket: UnixStream,
+    host_bin: &std::path::Path,
+    registry: &Arc<PaneRegistry>,
+    report_log: Option<&ReportLog>,
+    replay_timeout: std::time::Duration,
 ) -> Result<()> {
     socket
         .set_nonblocking(false)
@@ -288,7 +336,9 @@ pub(super) fn serve_connection(
             // link needs for the output so far, and has no end while the pane prints faster than
             // that. The session has the pane on screen meanwhile, and has to be heard.
             let replay = || {
-                if let Err(e) = catch_up_and_attach(&session, &wire, *received, generation) {
+                if let Err(e) =
+                    catch_up_and_attach(&session, &wire, *received, generation, replay_timeout)
+                {
                     log::warn!("failed to replay remote pane {}: {e:#}", session.token);
                     // Not left to the control pump, which may be held up by input that the pane
                     // does not read.
@@ -926,6 +976,7 @@ fn catch_up_and_attach(
     wire: &Wire,
     received: u64,
     generation: u64,
+    timeout: std::time::Duration,
 ) -> Result<()> {
     let (replay, dropped, at_least) = session.begin_replay(received);
     send(wire, &BrokerToServerMsg::Resumed { dropped, at_least })?;
@@ -934,7 +985,7 @@ fn catch_up_and_attach(
         send(wire, &BrokerToServerMsg::Ping)?;
     }
     let mut sent_upto = received + dropped;
-    if !send_replay(session, wire, &replay, generation)? {
+    if !send_replay(session, wire, &replay, generation, timeout)? {
         return Ok(());
     }
     sent_upto += replay.len() as u64;
@@ -949,7 +1000,7 @@ fn catch_up_and_attach(
                     send(wire, &BrokerToServerMsg::OutputGap { dropped })?;
                 }
                 sent_upto += dropped + bytes.len() as u64;
-                if !send_replay(session, wire, &bytes, generation)? {
+                if !send_replay(session, wire, &bytes, generation, timeout)? {
                     return Ok(());
                 }
             },
@@ -989,12 +1040,18 @@ fn catch_up_and_attach(
 /// Send output to a connection for as long as it holds the pane, and return whether it still does.
 /// One that has released it waits for the acknowledgement, which cannot get at the wire past a long
 /// replay.
-fn send_replay(session: &PaneSession, wire: &Wire, bytes: &[u8], generation: u64) -> Result<bool> {
+fn send_replay(
+    session: &PaneSession,
+    wire: &Wire,
+    bytes: &[u8],
+    generation: u64,
+    timeout: std::time::Duration,
+) -> Result<bool> {
     for chunk in bytes.chunks(MAX_STREAM_PAYLOAD) {
         if !session.is_held_by(generation) {
             return Ok(false);
         }
-        send_output(wire, chunk)?;
+        send_output(wire, chunk, timeout)?;
     }
     Ok(true)
 }
@@ -1242,6 +1299,13 @@ pub(super) fn start_status_pump(session: Arc<PaneSession>) -> Result<()> {
 /// Read the pty and fan it out: always into the replay buffer, and onto the
 /// wire when a server is attached.
 pub(super) fn start_output_pump(session: Arc<PaneSession>) -> Result<()> {
+    start_output_pump_with_timeout(session, WIRE_WRITE_TIMEOUT)
+}
+
+fn start_output_pump_with_timeout(
+    session: Arc<PaneSession>,
+    timeout: std::time::Duration,
+) -> Result<()> {
     thread::Builder::new()
         .name("remote-pane-output".to_owned())
         .spawn(move || {
@@ -1255,7 +1319,7 @@ pub(super) fn start_output_pump(session: Arc<PaneSession>) -> Result<()> {
                         // nobody to send to, these are exactly the bytes a
                         // reconnect will need.
                         if let Some((wire, generation)) = session.append_output(chunk)
-                            && send_output(&wire, chunk).is_err()
+                            && send_output(&wire, chunk, timeout).is_err()
                         {
                             // The server went away mid-write. Not a
                             // teardown: keep the pane and keep buffering.
@@ -1467,7 +1531,7 @@ fn relay_agent_report(
             .context("no pane for remote report")?;
         let wire = session.wire().context("no owner for remote report")?;
         trace.enter("relay_lock");
-        write_wire(&wire, |writer| {
+        write_wire(&wire, WIRE_WRITE_TIMEOUT, |writer| {
             trace.enter("relay_write");
             protocol::write_control(writer, &BrokerToServerMsg::AgentReport { kind, json })
         })

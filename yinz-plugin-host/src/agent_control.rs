@@ -677,10 +677,10 @@ fn materialize_new_project(
     progress.retained = Some(plan.root.clone());
     let mut git = process::Command::new("git");
     git.args(["init", "--initial-branch=main", "--template="])
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
         .env_remove("PWD");
+    for key in yinz_runtime::envs::GIT_REPOSITORY_ENV_KEYS {
+        git.env_remove(key);
+    }
     let directory = child
         .handle
         .try_clone()

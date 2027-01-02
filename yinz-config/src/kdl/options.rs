@@ -1189,6 +1189,7 @@ pub fn to_kdl(value: &Options, add_comments: bool) -> Vec<KdlNode> {
             "// A command to run (will be wrapped with sh -c and provided the RESURRECT_COMMAND env variable) \n",
             "// after Yinz attempts to discover a command inside a pane when resurrecting sessions, the STDOUT\n",
             "// of this command will be used instead of the discovered RESURRECT_COMMAND\n",
+            "// if it fails or runs for more than two seconds, the discovered command is kept\n",
             "// can be useful for removing wrappers around commands\n",
             "// Note: be sure to escape backslashes and similar characters properly\n",
         ),

@@ -110,6 +110,174 @@ fn textual_credentials_are_removed_without_erasing_paths_or_commit_hashes() {
 }
 
 #[test]
+fn multi_part_credentials_are_removed_with_the_text_around_them_kept() {
+    let cases = [
+        (
+            r#"curl -H "Authorization: Basic dXNlcjpodW50ZXIy=" https://host/path"#,
+            r#"curl -H "[REDACTED]" https://host/path"#,
+        ),
+        (
+            r#"curl -H "Authorization: Basic $(echo -n "me:hunter2" | base64)" https://host/path"#,
+            r#"curl -H "[REDACTED]" https://host/path"#,
+        ),
+        (
+            "> Proxy-Authorization: Basic dXNlcjpodW50ZXIy\n> Accept: */*",
+            "> Proxy-[REDACTED]\n> Accept: */*",
+        ),
+        ("HTTP_AUTHORIZATION=Token hunter2 /home/me", "[REDACTED] /home/me"),
+        (
+            r#"curl -H 'Authorization: Digest username="me", realm="a b", qop=auth, response="hunter2"' https://host/path"#,
+            "curl -H '[REDACTED]' https://host/path",
+        ),
+        (
+            r#"{"Authorization": "Digest username=\"A\\me\", response=\"hunter2\"", "Accept": "*/*"}"#,
+            r#"{"[REDACTED]", "Accept": "*/*"}"#,
+        ),
+        (
+            "Authorization: AWS4-HMAC-SHA256 Credential=me/20130524/s3/aws4_request, SignedHeaders=host;range,Signature=hunter2\nHost: s3",
+            "[REDACTED]\nHost: s3",
+        ),
+        (
+            r#"Authorization: Token token="hunter2", nonce="hunter2""#,
+            "[REDACTED]",
+        ),
+        (
+            r#"curl -H "Authorization: Digest username=CORP\\me, opaque=, response=hunter2" https://host/path"#,
+            r#"curl -H "[REDACTED]" https://host/path"#,
+        ),
+        // A quoted value goes as a whole, also where its parameters are not a plain list.
+        (
+            r#"AUTHORIZATION="Token token=$(echo hunter2)" run"#,
+            r#"[REDACTED]" run"#,
+        ),
+        (
+            r#"{'Authorization': 'Digest username=CORP\me, opaque=, response="hunter2"', 'Accept': '*/*'}"#,
+            "{'[REDACTED]', 'Accept': '*/*'}",
+        ),
+        (
+            r#"{"Authorization": "Digest username=\"J Smith\" response=\"hunter2\"", "Accept": "*/*"}"#,
+            r#"{"[REDACTED]", "Accept": "*/*"}"#,
+        ),
+        (
+            r#"curl -H "Cookie: a=b; sid=hunter2" https://host/path"#,
+            r#"curl -H "[REDACTED]" https://host/path"#,
+        ),
+        (
+            r#"curl -H 'Cookie: a="b"; c=d; sid="hunter2"' https://host/path"#,
+            "curl -H '[REDACTED]' https://host/path",
+        ),
+        (
+            "< Set-Cookie: sid=hunter2; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/\n< Vary: *",
+            "< Set-[REDACTED]\n< Vary: *",
+        ),
+        // A JSON string inside a command keeps its escapes.
+        (
+            r#"\"Authorization: Basic hunter2\" \"Cookie: a=b; sid=hunter2\" https://host"#,
+            r#"\"[REDACTED]\" \"[REDACTED]\" https://host"#,
+        ),
+        (
+            r#"-d "{\"Authorization\": \"Basic hunter2\", \"Cookie\": \"a=b; sid=hunter2\"}""#,
+            r#"-d "{\"[REDACTED]\", \"[REDACTED]\"}""#,
+        ),
+        (
+            "DB_PASSWORD_2=hunter2 S3_SECRET1=hunter2 DB2_PASSWORD=hunter2 AUTH0_CLIENT_SECRET='hunter 2' run",
+            "[REDACTED] [REDACTED] [REDACTED] [REDACTED] run",
+        ),
+        // Spaces end a cookie, so shell commands and code after it stay.
+        (
+            "curl -H Cookie:sid=abc https://host; make test; cargo build -p foo",
+            "curl -H [REDACTED] https://host; make test; cargo build -p foo",
+        ),
+        (
+            r"curl -H Cookie:a=b\;sid=hunter2 https://host",
+            "curl -H [REDACTED] https://host",
+        ),
+        ("Cookie: a=b;;sid=hunter2 ok", "[REDACTED] ok"),
+        ("COOKIE_SECRET=[ab]cdefhunter2 run", "[REDACTED] run"),
+        (
+            "const cookie: Cookie=parse(x); let y = 2; return y;",
+            "const [REDACTED] let y = 2; return y;",
+        ),
+        (
+            "Set-Cookie: a=b; Secure; Expires=Wed, 21-Oct-2026 07:28:00 GMT; HttpOnly; sid=hunter2 seen; ok",
+            "Set-[REDACTED] seen; ok",
+        ),
+        // Header dumps print a value as a list or a byte string.
+        (
+            "map[Accept:[*/*] Authorization:[Basic dXNlcjpodW50ZXIy] User-Agent:[x]]",
+            "map[Accept:[*/*] [REDACTED] User-Agent:[x]]",
+        ),
+        (
+            "map[Authorization:[Bearer hunter2] Set-Cookie:[a=b; Path=/ sid=hunter2; Path=/] Vary:[*]]",
+            "map[[REDACTED] Set-[REDACTED] Vary:[*]]",
+        ),
+        (
+            r#"{"Authorization": ["Basic dXNlcjpodW50ZXIy"], "Accept": ["*/*"]}"#,
+            r#"{"[REDACTED], "Accept": ["*/*"]}"#,
+        ),
+        (
+            r#"{\"Authorization\": [\"Basic hunter2\"], \"Accept\": [\"*/*\"]}"#,
+            r#"{\"[REDACTED], \"Accept\": [\"*/*\"]}"#,
+        ),
+        (
+            "{\"Set-Cookie\": [\n  \"a=[b]; Path=/\",\n  \"sid=hunter2\"\n],\n\"Vary\": [\"*\"]}",
+            "{\"Set-[REDACTED],\n\"Vary\": [\"*\"]}",
+        ),
+        (
+            "{'Authorization': b'Basic dXNlcjpodW50ZXIy', 'Accept': b'*/*'}",
+            "{'[REDACTED], 'Accept': b'*/*'}",
+        ),
+        (
+            r#"{\"token\": \"hunter2\", \"Cookie\": TOKEN=hunter2, \"a\": \"b\"}"#,
+            r#"{\"[REDACTED], \"[REDACTED] \"a\": \"b\"}"#,
+        ),
+        // A command substitution can hold another one.
+        (
+            r#"curl -H "Authorization: Basic $(echo -n "$(id -un):hunter2" | base64)" x"#,
+            r#"curl -H "[REDACTED]" x"#,
+        ),
+        (
+            "PASSWORD:hunter2 PASSWORD : hunter2 PASSWORD=:hunter2 PASSWORD: :hunter2 run",
+            "[REDACTED] [REDACTED] [REDACTED] [REDACTED] run",
+        ),
+    ];
+    for (input, expected) in cases {
+        let safe = redact_secrets(input);
+        assert_eq!(safe, expected, "{input}");
+        // Stored captures are redacted again on every hop.
+        for (next, _) in cases {
+            let joined = redact_secrets(&format!("{input} {next}"));
+            assert_eq!(redact_secrets(&joined), joined, "{input} {next}");
+        }
+    }
+}
+
+// The hook that redacts a tool response has one second for its report. A rule that scans the rest
+// of the line from every match makes this test exceed the runner's time limit.
+#[test]
+fn a_long_line_of_cookies_is_scanned_once() {
+    let count = 2 * 1024 * 1024 / "cookie:a=b ".len();
+    assert_eq!(
+        redact_secrets(&"cookie:a=b ".repeat(count)),
+        "[REDACTED] ".repeat(count)
+    );
+}
+
+#[test]
+fn text_about_credentials_is_unchanged() {
+    for text in [
+        "Basic authorization needs a header, and a cookie holds name=value pairs.",
+        "The authorization header takes Basic, Digest or Token; see docs/auth2/basic.md.",
+        "Delete cookies; then set a=b in /home/me/auth0/config and check 2 tokens.",
+        "commit 0a1b2c3d4e5f60718293a4b5c6d7e8f901234567 in src/token2/cookie.rs:12:4",
+        "use oauth2::basic::BasicClient;",
+        "test auth::login::works ... ok",
+    ] {
+        assert_eq!(redact_secrets(text), text);
+    }
+}
+
+#[test]
 fn status_uses_structured_evidence_and_never_output_words() {
     for (response, expected) in [
         (json!({"text":"error failed denied"}), "completed"),

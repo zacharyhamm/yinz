@@ -77,6 +77,11 @@ impl PaneSurface {
         &self.state
     }
 
+    /// The rows changed since the last [`Self::take_damage`].
+    pub(crate) fn damage(&self) -> &Damage {
+        &self.damage
+    }
+
     /// The rows changed since the last call.
     pub(crate) fn take_damage(&mut self) -> Damage {
         std::mem::replace(&mut self.damage, Damage::Rows(Vec::new()))

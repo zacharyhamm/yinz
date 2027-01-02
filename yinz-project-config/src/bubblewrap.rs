@@ -505,9 +505,7 @@ impl Environment {
         {
             bail!("repository conflicts with a mandatory sandbox mount");
         }
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&cwd)
+        let output = yinz_runtime::envs::git_command(&cwd)
             .args([
                 "rev-parse",
                 "--path-format=absolute",

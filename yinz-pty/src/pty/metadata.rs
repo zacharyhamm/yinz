@@ -600,7 +600,7 @@ impl Pty {
             .bus
             .os_input
             .as_ref()
-            .map(|os_input| os_input.get_foreground_cmds(&panes, &self.post_command_discovery_hook))
+            .map(|os_input| os_input.get_foreground_cmds(&panes, &None))
             .unwrap_or_default();
 
         // The same three facts for a remote pane, from the broker's report
@@ -754,10 +754,8 @@ impl Pty {
                     // Query OS for current running command
                     if let Some(os_input) = self.bus.os_input.as_ref() {
                         // First, try to get the foreground command (e.g., nvim running in bash)
-                        let foreground_cmds = os_input.get_foreground_cmds(
-                            &[(terminal_id, child_pid)],
-                            &self.post_command_discovery_hook,
-                        );
+                        let foreground_cmds =
+                            os_input.get_foreground_cmds(&[(terminal_id, child_pid)], &None);
                         let cmd_foreground = foreground_cmds.get(&terminal_id);
 
                         // If no foreground command, fall back to the shell itself
@@ -888,8 +886,7 @@ impl Pty {
             return metadata;
         }
 
-        let foreground_cmds =
-            os_input.get_foreground_cmds(&local, &self.post_command_discovery_hook);
+        let foreground_cmds = os_input.get_foreground_cmds(&local, &None);
         let (cwds, cmds) = self.process_metadata(local.iter().map(|(_, pid)| *pid).collect());
         for (terminal_id, child_pid) in local {
             let running_command = self.local_running_command(

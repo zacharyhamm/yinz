@@ -99,6 +99,67 @@ fn tty_writers_preserve_buffered_stdout_order() {
 }
 
 #[test]
+fn a_fatal_exit_takes_a_stalled_terminal_from_another_writer() {
+    use crate::terminal_escapes::{stalled_output_abandoned, ClientTeardown};
+    use nix::sys::termios::{tcgetattr, LocalFlags};
+    use std::sync::mpsc;
+    const CHILD: &str = "YINZ_TEST_FATAL_EXIT_STALL";
+    const EXITED: i32 = 3;
+    const BLOCKED: i32 = 99;
+    if std::env::var_os(CHILD).is_some() {
+        let mut client = get_client_os_input().unwrap();
+        client.set_raw_mode();
+        let (entered, ready) = mpsc::channel();
+        thread::spawn(move || {
+            let mut stdout = get_client_os_input().unwrap().get_stdout_writer();
+            entered.send(()).unwrap();
+            // The parent never drains, so this keeps stdout's lock until it may give up.
+            while stdout.write_all(&[b'x'; 4096]).is_ok() {}
+        });
+        ready
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap();
+        // Nobody quit, so nothing has told the writer to give up yet.
+        assert!(!stalled_output_abandoned());
+        thread::spawn(move || {
+            ClientTeardown::new(24, true).tear_down(&client, "server hung up".into(), EXITED)
+        });
+        thread::sleep(yinz_test_support::default_timeout());
+        std::process::exit(BLOCKED);
+    }
+    let pty = nix::pty::openpty(None, None).unwrap();
+    assert!(tcgetattr(&pty.slave)
+        .unwrap()
+        .local_flags
+        .contains(LocalFlags::ICANON));
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "os_input_output::tests::a_fatal_exit_takes_a_stalled_terminal_from_another_writer",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .stdin(std::process::Stdio::from(pty.slave.try_clone().unwrap()))
+        .stdout(std::process::Stdio::from(pty.slave.try_clone().unwrap()))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(
+        output.status.code(),
+        Some(BLOCKED),
+        "the exit waited forever for the stalled writer: {stderr}"
+    );
+    assert_eq!(output.status.code(), Some(EXITED), "{stderr}");
+    assert!(
+        tcgetattr(&pty.slave)
+            .unwrap()
+            .local_flags
+            .contains(LocalFlags::ICANON),
+        "the terminal was left raw"
+    );
+}
+
+#[test]
 fn quitting_interrupts_a_backpressured_blocking_stdout() {
     use crate::terminal_escapes::{self, ClientTeardown};
     use nix::fcntl::{fcntl, FcntlArg, OFlag};
@@ -845,16 +906,51 @@ fn a_terminal_hangup_and_quit_signals_reach_the_real_quit_handler() {
                 Box::new(move || quit.send(()).unwrap()),
             )
             .unwrap();
-        signal_hook::low_level::raise(signal).unwrap();
-        calls
-            .recv_timeout(yinz_test_support::default_timeout())
-            .unwrap();
+        // The first request can go unanswered, so later signals have to arrive too.
+        for _ in 0..2 {
+            signal_hook::low_level::raise(signal).unwrap();
+            calls
+                .recv_timeout(yinz_test_support::default_timeout())
+                .unwrap();
+        }
         listener.stop().unwrap();
         assert_eq!(
             calls.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
         );
     }
+}
+
+/// A hung server stops reading, and then reporting a resize to it blocks.
+#[test]
+fn a_quit_signal_is_handled_while_a_resize_report_is_blocked() {
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    use signal_hook::consts::signal::{SIGTERM, SIGWINCH};
+
+    let os = get_client_os_input().unwrap();
+    let (entered, resizing) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (quit, calls) = std::sync::mpsc::channel();
+    let listener = os
+        .start_signal_listener(
+            Box::new(move || {
+                entered.send(()).unwrap();
+                let _ = released.recv();
+            }),
+            Box::new(move || quit.send(()).unwrap()),
+        )
+        .unwrap();
+    signal_hook::low_level::raise(SIGWINCH).unwrap();
+    resizing
+        .recv_timeout(yinz_test_support::default_timeout())
+        .unwrap();
+    signal_hook::low_level::raise(SIGTERM).unwrap();
+    let handled = calls.recv_timeout(yinz_test_support::default_timeout());
+    drop(release);
+    listener.stop().unwrap();
+    handled.unwrap();
 }
 
 #[test]

@@ -303,6 +303,7 @@ fn an_action_whose_layout_did_not_load_is_refused() {
             name: None,
             cwd: None,
         }),
+        layout_source: None,
     };
     let confirmed = Action::SkipConfirm {
         action: Box::new(unresolved.clone()),

@@ -50,6 +50,15 @@ impl MouseButton {
     }
 }
 
+/// A button that `pane`'s program has been told is down.
+pub(super) struct TerminalMousePress {
+    pub(super) pane: PaneId,
+    /// The press, in the pane's grid at the cell where the pointer was last seen there.
+    pub(super) event: MouseEvent,
+    /// Where in that cell the pointer was, if the client measured it.
+    pub(super) offset: Option<PointerOffset>,
+}
+
 fn clear_hover_for_client(tab: &mut Tab, client_id: ClientId) -> bool {
     clear_hover_for_client_except(tab, client_id, None)
 }
@@ -794,6 +803,12 @@ impl MouseHandler {
         event: &MouseEvent,
         client_id: ClientId,
     ) -> Result<Option<MouseEffect>> {
+        // A drag or a program's press belongs to the pane it began in, and only its release ends
+        // it.
+        if tab.is_dragging(client_id) || tab.grid_gesture_pane(client_id, event).is_some() {
+            return Ok(None);
+        }
+        let pressed_prompt = tab.guest_modal_presses.get(&client_id).copied();
         let Some(pane) = Self::get_pane_at(tab, &event.position, false)? else {
             return Ok(None);
         };
@@ -804,7 +819,11 @@ impl MouseHandler {
             return Ok(None);
         };
         let pane_id = pane.pid();
-        let hit_option = if event.event_type == MouseEventType::Release && event.left {
+        // A release whose press was elsewhere, or came before the prompt, chooses nothing.
+        let hit_option = if event.event_type == MouseEventType::Release
+            && event.left
+            && pressed_prompt == Some(pane_id)
+        {
             let row = pane.relative_position(&event.position).line();
             if let Ok(row) = usize::try_from(row) {
                 let session_name = terminal.guest_session_name().unwrap_or_default();
@@ -825,6 +844,11 @@ impl MouseHandler {
         } else {
             None
         };
+        if event.event_type == MouseEventType::Press
+            && MouseButton::transition(event) == Some(MouseButton::Left)
+        {
+            tab.guest_modal_presses.insert(client_id, pane_id);
+        }
         if let Some(option) = hit_option {
             let outcome = match option {
                 0 => GuestModalOutcome::Zoom,
@@ -1739,6 +1763,7 @@ impl MouseHandler {
                     active_pane_id,
                     client_id,
                     event_for_pane,
+                    offset,
                     mouse_event,
                 )
                 .with_context(err_context)?;
@@ -2084,17 +2109,24 @@ impl MouseHandler {
         id: PaneId,
         client: ClientId,
         event: MouseEvent,
+        offset: Option<PointerOffset>,
         report: String,
     ) -> Result<()> {
         tab.clear_search(client);
         tab.mouse_help_text_visible.clear();
         Self::write_to_pane(tab, report.into_bytes(), id, client)
             .context("write terminal mouse")?;
-        if event.event_type == MouseEventType::Press
-            && let Some(button) = MouseButton::transition(&event)
-        {
-            tab.terminal_mouse_presses
-                .insert((client, button), (id, event));
+        if let Some(button) = MouseButton::transition(&event) {
+            if event.event_type == MouseEventType::Press {
+                let press = TerminalMousePress {
+                    pane: id,
+                    event,
+                    offset,
+                };
+                tab.terminal_mouse_presses.insert((client, button), press);
+            } else if tab.terminal_mouse_owner(client, button) == Some(id) {
+                tab.terminal_mouse_presses.remove(&(client, button));
+            }
         }
         Ok(())
     }
@@ -2118,24 +2150,23 @@ impl MouseHandler {
         reported_position(local, pane, client_id, position, gesture).filter(|_| !began_off_cells)
     }
 
-    /// The event in `pane`'s grid and the report of it that its program gets, if it gets one.
-    fn terminal_report(
+    /// The event in `pane`'s grid and the pointer's place in its cell, if its program can be told
+    /// of it.
+    fn terminal_event(
         tab: &Tab,
         pane: &dyn Pane,
         event: &MouseEvent,
         client_id: ClientId,
         local: Option<(PaneId, Position)>,
         offset: Option<PointerOffset>,
-    ) -> Option<(MouseEvent, String)> {
+    ) -> Option<(MouseEvent, Option<PointerOffset>)> {
         let position = Self::terminal_position(tab, pane, event, client_id, local)?;
         if pane.position_is_on_frame(&event.position) {
             return None;
         }
         let pointer = content_position(local, pane, client_id, &event.position);
         let offset = offset_in(local, offset, pane, pointer, position);
-        let event = MouseEvent { position, ..*event };
-        let report = pane.terminal()?.mouse_event(&event, offset, client_id)?;
-        Some((event, report))
+        Some((MouseEvent { position, ..*event }, offset))
     }
 
     /// Report motion inside a cell to the program that gets ordinary motion there, if that one
@@ -2158,16 +2189,17 @@ impl MouseHandler {
         else {
             return Ok(());
         };
-        let report = tab
-            .get_pane_with_id(pane_id)
-            .filter(|pane| {
-                pane.terminal()
-                    .is_some_and(|term| term.wants_pixel_motion())
-            })
-            .and_then(|pane| Self::terminal_report(tab, pane, &event, client_id, local, offset));
-        if let Some((_, report)) = report {
+        let motion = tab.get_pane_with_id(pane_id).and_then(|pane| {
+            let terminal = pane.terminal().filter(|term| term.wants_pixel_motion())?;
+            let (event, offset) =
+                Self::terminal_event(tab, pane, &event, client_id, local, offset)?;
+            let report = terminal.mouse_event(&event, offset, client_id)?;
+            Some((event, offset, report))
+        });
+        if let Some((event, offset, report)) = motion {
             Self::write_to_pane(tab, report.into_bytes(), pane_id, client_id)
                 .context("write pixel motion")?;
+            tab.move_terminal_press(client_id, pane_id, &event, offset);
         }
         Ok(())
     }
@@ -2222,11 +2254,26 @@ impl MouseHandler {
                     plugin.send_mouse(mouse, Some(client_id)).non_fatal();
                 }
             }
-            if let Some((event_for_pane, mouse_event)) =
-                Self::terminal_report(tab, pane, &event, client_id, local, offset)
+            if let Some((event_for_pane, offset)) =
+                Self::terminal_event(tab, pane, &event, client_id, local, offset)
             {
-                Self::write_terminal_mouse(tab, pane_id, client_id, event_for_pane, mouse_event)
+                let report = pane
+                    .terminal()
+                    .and_then(|term| term.mouse_event(&event_for_pane, offset, client_id));
+                if event.event_type == MouseEventType::Motion {
+                    tab.move_terminal_press(client_id, pane_id, &event_for_pane, offset);
+                }
+                if let Some(report) = report {
+                    Self::write_terminal_mouse(
+                        tab,
+                        pane_id,
+                        client_id,
+                        event_for_pane,
+                        offset,
+                        report,
+                    )
                     .with_context(err_context)?;
+                }
             }
             if clear_hover_for_client_except(tab, client_id, Some(pane_id)) {
                 should_render = true;

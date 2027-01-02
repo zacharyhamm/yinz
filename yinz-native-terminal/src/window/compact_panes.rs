@@ -154,7 +154,7 @@ impl App {
     /// Drop a pane's own cells once this window measures the normal cell or the one of its text
     /// size differently than its grid, and everything kept for surfaces that are gone, except the
     /// selected text. The frame shows the pane's outer cells until the server sends a grid for the
-    /// new measurements.
+    /// new measurements. A finished selection whose cells changed loses its highlight.
     pub(super) fn sync_pane_surfaces(&mut self) {
         let now = self.measured_metrics();
         let mut ended = self.state.take_ended_pane_surfaces();
@@ -171,6 +171,9 @@ impl App {
             .glyphs
             .retain(|glyphs| state.surfaces().any(|s| s.scale() == glyphs.scale));
         self.retain_ended_selection(&ended);
+        if let Some((selection, surface)) = self.scaled_selection() {
+            selection.check_highlight(surface.state().screen(), surface.damage());
+        }
     }
 
     /// Once the surface of the local selection is gone, keep the text it covered for Copy, as
@@ -184,12 +187,8 @@ impl App {
         else {
             return;
         };
-        // A pointer still held must not extend a selection somewhere else.
-        self.selection.cancel_drag();
-        // A press that never moved selected nothing, which Copy must not write.
-        if selection.range().is_some_and(|range| !range.is_empty())
-            && let Some(surface) = ended.iter().find(|surface| surface.id() == id)
-            && let Some(text) = selection.text(surface.state().screen())
+        if let Some(surface) = ended.iter().find(|surface| surface.id() == id)
+            && let Some(text) = selection.text_without_highlight(surface.state().screen())
         {
             self.selection.retain_text(text);
         }
@@ -986,8 +985,22 @@ impl App {
         self.pacer.schedule();
     }
 
+    /// Whether a local selection is highlighted or starts. Copy can have text without one.
     pub(super) fn has_local_selection(&self) -> bool {
-        self.selection.range().is_some() || self.scaled.selection.is_some()
+        self.selection.range().is_some()
+            || self
+                .scaled
+                .selection
+                .as_ref()
+                .is_some_and(|(_, selection)| selection.range().is_some())
+    }
+
+    /// The local selection in a pane's own cells, and the surface it was made in.
+    fn scaled_selection(&mut self) -> Option<(&mut LocalSelection, &PaneSurface)> {
+        let (id, selection) = self.scaled.selection.as_mut()?;
+        let surfaces = self.state.pane_surfaces();
+        let surface = surfaces.iter().find(|surface| surface.id() == *id)?;
+        Some((selection, surface))
     }
 
     pub(super) fn selection_dragging(&self) -> bool {
@@ -1026,32 +1039,26 @@ impl App {
 
     pub(super) fn finish_selection(&mut self) {
         self.selection.finalize_selection(&self.state);
-        if let Some((id, selection)) = &mut self.scaled.selection
-            && let Some(surface) = self
-                .state
-                .pane_surfaces()
-                .iter()
-                .find(|surface| surface.id() == *id)
-        {
+        if let Some((selection, surface)) = self.scaled_selection() {
             selection.finalize_selection(surface.state());
         }
         self.pacer.schedule();
     }
 
     pub(super) fn cancel_selection_drag(&mut self) {
-        self.selection.cancel_drag();
-        if let Some((_, selection)) = &mut self.scaled.selection {
-            selection.cancel_drag();
+        self.selection.cancel_drag(&self.state);
+        // One whose surface just went away ends with it, in `retain_ended_selection`.
+        if let Some((selection, surface)) = self.scaled_selection() {
+            selection.cancel_drag(surface.state());
         }
     }
 
-    pub(super) fn has_selection(&self) -> bool {
-        self.selection.range().is_some()
-            || self
-                .scaled
-                .selection
-                .as_ref()
-                .is_some_and(|(_, selection)| selection.range().is_some())
+    /// The session gets a left press, see [`LocalSelection::tie_copy_to_highlight`].
+    pub(super) fn tie_copy_to_highlight(&mut self) {
+        self.selection.tie_copy_to_highlight();
+        if let Some((_, selection)) = &mut self.scaled.selection {
+            selection.tie_copy_to_highlight();
+        }
     }
 
     pub(super) fn clear_selection(&mut self) {

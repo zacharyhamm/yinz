@@ -1793,6 +1793,264 @@ fn a_block_cursor_inverts_its_cell() {
     assert_eq!(scene.glyphs[0].color, color::DEFAULT_BACKGROUND);
 }
 
+/// The color last filled over each of the first `cells` cells of a row.
+fn fills(scene: &Scene, cells: i32) -> Vec<Option<Srgb>> {
+    let filled = |cell: i32| {
+        let over = |rect: &&Rect| {
+            rect.height == 20 && rect.x <= cell * 8 && (cell + 1) * 8 <= rect.x + rect.width as i32
+        };
+        scene.rects.iter().rev().find(over).map(|rect| rect.color)
+    };
+    (0..cells).map(filled).collect()
+}
+
+/// The colors of the glyphs in each of the first `cells` cells of a row.
+fn inks(scene: &Scene, cells: i32) -> Vec<Vec<Srgb>> {
+    let drawn = |cell: i32| {
+        let over = |quad: &&GlyphQuad| {
+            quad.x < (cell + 1) * 8 && cell * 8 < quad.x + quad.entry.width as i32
+        };
+        let glyphs = scene.glyphs.iter().filter(over);
+        glyphs.map(|quad| quad.color).collect()
+    };
+    (0..cells).map(drawn).collect()
+}
+
+const ICON_COLOR: Srgb = [200, 100, 50];
+
+fn paint_icon(painter: &mut Painter, hidden: bool) {
+    painter.styled(0, 0, "\u{3012}", |cell| {
+        cell.fg = WireColor::Rgb(200, 100, 50).pack();
+        if hidden {
+            cell.attrs |= ATTR_HIDDEN;
+        }
+    });
+    painter.text(0, 1, " ");
+}
+
+#[test]
+fn a_block_cursor_inverts_both_cells_of_a_wide_character() {
+    for col in [0, 1] {
+        let scene = scene_of(1, 4, |painter| {
+            painter.wide(0, 0, '\u{4f60}');
+            painter.cursor(0, col, CursorShape::Block);
+        });
+        let cursor = Some(DEFAULT_FOREGROUND);
+        assert_eq!(fills(&scene, 3), [cursor, cursor, None], "{col}");
+        assert_eq!(scene.glyphs.len(), 1, "{col}");
+        assert_eq!(scene.glyphs[0].color, DEFAULT_BACKGROUND, "{col}");
+    }
+}
+
+#[test]
+fn a_block_cursor_inverts_both_cells_of_composed_wide_text() {
+    let state = Painter::state(1, 6, |painter| painter.cursor(0, 1, CursorShape::Block));
+    let preedit = Preedit::new("\u{4f60}", Some((0, 0)));
+    let scene = composing(&state, &mut cache(), Some(&preedit));
+    let cursor = Some(DEFAULT_FOREGROUND);
+    assert_eq!(fills(&scene, 4), [None, cursor, cursor, None]);
+    assert_eq!(scene.glyphs[0].color, DEFAULT_BACKGROUND);
+}
+
+#[test]
+fn an_outlined_or_underline_cursor_is_as_wide_as_its_character() {
+    let background = [12, 34, 56];
+    for col in [0, 1] {
+        for (shape, hollow) in [
+            (CursorShape::Block, true),
+            (CursorShape::Underline, false),
+            (CursorShape::Beam, false),
+        ] {
+            let scene = scene_with_cursor(
+                1,
+                4,
+                |painter| {
+                    painter.wide_styled(0, 0, '\u{4f60}', |cell| {
+                        cell.bg = WireColor::Rgb(12, 34, 56).pack();
+                    });
+                    painter.cursor(0, col, shape);
+                },
+                CursorOptions {
+                    shape: None,
+                    blink: None,
+                    hollow,
+                },
+                BlinkPhase::On,
+            );
+            let drawn: Vec<_> = scene
+                .rects
+                .iter()
+                .skip_while(|rect| rect.color == background)
+                .map(|rect| (rect.x, rect.y, rect.width, rect.height))
+                .collect();
+            let expected = match shape {
+                CursorShape::Underline => vec![(0, 19, 16, 1)],
+                CursorShape::Beam => vec![(0, 0, 1, 20)],
+                _ => vec![(0, 0, 16, 1), (0, 19, 16, 1), (0, 0, 1, 20), (15, 0, 1, 20)],
+            };
+            assert_eq!(drawn, expected, "{shape:?} at {col}: nothing may cover it");
+        }
+    }
+}
+
+#[test]
+fn an_outlined_cursor_on_a_half_selected_character_has_the_color_of_its_first_cell() {
+    use crate::emulation::selection::Selection;
+    let state = Painter::state(1, 4, |painter| {
+        painter.wide(0, 1, '\u{4f60}');
+        painter.cursor(0, 1, CursorShape::Block);
+    });
+    let paints = Paints::default();
+    let mut cache = cache();
+    for (selection, expected) in [
+        (Selection::at(0, 2).extended_to(0, 3), DEFAULT_FOREGROUND),
+        (Selection::at(0, 0).extended_to(0, 1), DEFAULT_BACKGROUND),
+    ] {
+        let inputs = SceneInputs {
+            state: &state,
+            phase: BlinkPhase::On,
+            paints: &paints,
+            cursor: CursorOptions {
+                shape: None,
+                blink: None,
+                hollow: true,
+            },
+            hovered_link: None,
+            preedit: None,
+        };
+        let context = RowContext::new(inputs, &cache).with_selection(Some(&selection));
+        let mut row = RowScene::default();
+        build_row(
+            &context,
+            &mut cache,
+            0,
+            &mut RowScratch::default(),
+            &mut row,
+        );
+        let outline = row
+            .rects
+            .iter()
+            .filter(|rect| rect.height == 1 || rect.width == 1);
+        let colors: Vec<_> = outline.map(|rect| rect.color).collect();
+        assert_eq!(colors, [expected; 4], "{selection:?}");
+        assert_eq!(context.cursor_trail_state().0.color, expected);
+    }
+}
+
+#[test]
+fn a_block_cursor_recolors_only_its_cell_of_an_icon_that_spreads() {
+    let (ink, cursor) = (DEFAULT_BACKGROUND, Some(DEFAULT_FOREGROUND));
+    let icon = |col: Option<usize>| {
+        scene_of(1, 4, |painter| {
+            paint_icon(painter, false);
+            if let Some(col) = col {
+                painter.cursor(0, col, CursorShape::Block);
+            }
+        })
+    };
+    let plain = icon(None);
+    assert_eq!(
+        plain.glyphs.len(),
+        1,
+        "the blank's own color does not count"
+    );
+    assert_eq!(inks(&plain, 2), [[ICON_COLOR], [ICON_COLOR]]);
+
+    let on_icon = icon(Some(0));
+    assert_eq!(fills(&on_icon, 2), [Some(ICON_COLOR), None]);
+    assert_eq!(inks(&on_icon, 2), [[ink], [ICON_COLOR]]);
+
+    let on_blank = icon(Some(1));
+    assert_eq!(fills(&on_blank, 2), [None, cursor]);
+    assert_eq!(inks(&on_blank, 2), [[ICON_COLOR], [ink]]);
+
+    // Both halves together are the glyph as it is without a cursor.
+    let whole = plain.glyphs[0];
+    for scene in [on_icon, on_blank] {
+        let [left, right] = scene.glyphs[..] else {
+            panic!("{:?}", scene.glyphs);
+        };
+        assert_eq!((left.x, left.y), (whole.x, whole.y));
+        assert_eq!((right.x, right.y), (8, whole.y));
+        assert_eq!(left.entry.width + right.entry.width, whole.entry.width);
+        assert_eq!(right.entry.x, left.entry.x + left.entry.width);
+    }
+}
+
+#[test]
+fn a_selection_recolors_only_its_cell_of_an_icon_that_spreads() {
+    use crate::emulation::selection::Selection;
+    // Cells 0 and 1, or cells 1 and 2.
+    for (first, text, expected) in [
+        (
+            1,
+            "x\u{3012} ",
+            [[DEFAULT_BACKGROUND], [DEFAULT_FOREGROUND]],
+        ),
+        (
+            0,
+            "\u{3012} y",
+            [[DEFAULT_FOREGROUND], [DEFAULT_BACKGROUND]],
+        ),
+    ] {
+        let selection = match first {
+            1 => Selection::at(0, 0).extended_to(0, 1),
+            _ => Selection::at(0, 1).extended_to(0, 2),
+        };
+        let scene = contrasted_with(1.0, &Paints::default(), Some(&selection), |painter| {
+            painter.text(0, 0, text);
+        });
+        assert_eq!(inks(&scene, 4)[first..first + 2], expected, "{text:?}");
+    }
+}
+
+#[test]
+fn a_cursor_beside_a_concealed_icon_does_not_reveal_half_of_it() {
+    let scene = scene_of(1, 4, |painter| {
+        paint_icon(painter, true);
+        painter.cursor(0, 1, CursorShape::Block);
+    });
+    assert_eq!(fills(&scene, 2), [None, Some(DEFAULT_FOREGROUND)]);
+    assert!(inks(&scene, 2)[1].is_empty(), "{:?}", scene.glyphs);
+}
+
+#[test]
+fn a_cursor_trail_ends_as_wide_as_the_character_under_the_cursor() {
+    use crate::render::cursor_trail::{CursorTrail, TrailMesh};
+    let cache = cache();
+    let metrics = cache.metrics();
+    let paints = Paints::default();
+    for (col, shape, end) in [
+        (10, CursorShape::Block, 96.0),
+        (11, CursorShape::Block, 96.0),
+        (10, CursorShape::Underline, 96.0),
+        (11, CursorShape::Beam, 81.0),
+    ] {
+        let mut trail = CursorTrail::default();
+        let now = std::time::Instant::now();
+        for cursor in [0, col] {
+            let state = Painter::state(1, 16, |painter| {
+                painter.wide(0, 10, '\u{4f60}');
+                painter.cursor(0, cursor, shape);
+            });
+            let inputs = SceneInputs {
+                state: &state,
+                phase: BlinkPhase::On,
+                paints: &paints,
+                cursor: CursorOptions::default(),
+                hovered_link: None,
+                preedit: None,
+            };
+            let (snapshot, _) = RowContext::new(inputs, &cache).cursor_trail_state();
+            trail.observe(snapshot, state.size(), metrics, true, now);
+        }
+        let mut mesh = TrailMesh::default();
+        assert!(trail.sample(now, &mut mesh));
+        let right = mesh.vertices.iter().map(|vertex| vertex.x);
+        assert_eq!(right.fold(0.0, f32::max), end, "{shape:?} at {col}");
+    }
+}
+
 #[test]
 fn cursor_trail_matches_the_rendered_block_fill_on_concealed_cells() {
     let mut cache = cache();
@@ -1907,6 +2165,8 @@ fn nothing_spreads_past_the_last_column_or_into_a_neighbour_with_text() {
                     cell,
                     occupancy,
                     paint: paint_of(cell, occupancy, &paints, None),
+                    ink: [0; 3],
+                    highlighted: false,
                     explicit_background: false,
                     distinct: false,
                     on_cursor: false,

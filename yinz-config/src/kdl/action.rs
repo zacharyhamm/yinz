@@ -1,6 +1,6 @@
 use super::action_layout::LayoutNotes;
 use super::*;
-use yinz_types::input::actions::{ActionKind, UnresolvedLayout};
+use yinz_types::input::actions::{ActionKind, LayoutSource, UnresolvedLayout};
 use yinz_types::internal_ids::TabId;
 use yinz_types::internal_ids::TabNumber;
 use yinz_types::internal_ids::TabPosition;
@@ -459,6 +459,10 @@ pub(crate) fn to_kdl_with(value: &Action, notes: LayoutNotes<'_>) -> Result<KdlN
         | Action::SwitchSession { .. }
         | Action::OverrideLayout {
             unresolved_layout: Some(_),
+            ..
+        }
+        | Action::OverrideLayout {
+            layout_source: Some(_),
             ..
         } => Ok(node),
         _ => round_trips(value, node),
@@ -998,20 +1002,35 @@ fn spell(value: &Action) -> Result<KdlNode, NotWritable> {
             retain_existing_plugin_panes: false,
             apply_only_to_active_tab: false,
             unresolved_layout: None,
+            layout_source: None,
         } if tabs.is_empty() => Ok(KdlNode::new("OverrideLayout")),
         Action::OverrideLayout {
             tabs: _,
             retain_existing_terminal_panes,
             retain_existing_plugin_panes,
             apply_only_to_active_tab,
-            unresolved_layout: Some(unresolved),
+            unresolved_layout,
+            layout_source,
         } => {
+            let (reference, is_default) = match (unresolved_layout, layout_source) {
+                (Some(unresolved), _) => (unresolved, false),
+                (None, Some(source)) => (&source.reference, source.is_default),
+                (None, None) => {
+                    return Err(shape(
+                        value,
+                        "the action keeps no reference to the layout it loaded, so only a bare `OverrideLayout` can be written",
+                    ));
+                },
+            };
             let mut children = KdlDocument::new();
-            children
-                .nodes_mut()
-                .push(child("layout", unresolved.layout.display().to_string()));
-            push_name(&mut children, &unresolved.name);
-            if let Some(cwd) = &unresolved.cwd {
+            // Without the name, the line goes on following the default layout.
+            if !is_default {
+                children
+                    .nodes_mut()
+                    .push(child("layout", reference.layout.display().to_string()));
+            }
+            push_name(&mut children, &reference.name);
+            if let Some(cwd) = &reference.cwd {
                 children
                     .nodes_mut()
                     .push(child("cwd", cwd.display().to_string()));
@@ -1026,12 +1045,14 @@ fn spell(value: &Action) -> Result<KdlNode, NotWritable> {
             ] {
                 push_flag(&mut children, flag, *set);
             }
+            // A line without children loads no layout at all.
+            if children.nodes().is_empty() {
+                children
+                    .nodes_mut()
+                    .push(child("apply_only_to_active_tab", false));
+            }
             Ok(with_children(KdlNode::new("OverrideLayout"), children))
         },
-        Action::OverrideLayout { .. } => Err(shape(
-            value,
-            "the action keeps no reference to the layout it loaded, so only a bare `OverrideLayout` can be written",
-        )),
         Action::BreakPane => Ok(KdlNode::new("BreakPane")),
         Action::BreakPaneRight => Ok(KdlNode::new("BreakPaneRight")),
         Action::BreakPaneLeft => Ok(KdlNode::new("BreakPaneLeft")),
@@ -1661,6 +1682,7 @@ pub(crate) fn from_kdl_with(
                     retain_existing_plugin_panes: false,
                     apply_only_to_active_tab: false,
                     unresolved_layout: None,
+                    layout_source: None,
                 });
             };
 
@@ -1675,30 +1697,33 @@ pub(crate) fn from_kdl_with(
                 config_options,
                 mode,
             )?;
-            let (tabs, unresolved_layout) = match layout {
+            let is_default = reference.is_none();
+            let reference = reference
+                .or_else(|| config_options.default_layout.clone())
+                .unwrap_or_else(|| PathBuf::from("default"));
+            let reference = UnresolvedLayout {
+                layout_dir: action_layout::lookup_dir(line, &reference, config_options),
+                layout: reference,
+                name,
+                cwd,
+            };
+            let (tabs, unresolved_layout, layout_source) = match layout {
                 Some(layout) => {
                     let tab = TabLayoutInfo {
                         tab_index: TabPosition::new(0),
-                        tab_name: layout.tab_name.or(name),
+                        tab_name: layout.tab_name.or_else(|| reference.name.clone()),
                         tiled_layout: layout.tiled,
                         floating_layouts: layout.floating,
                         swap_tiled_layouts: Some(layout.swap_tiled),
                         swap_floating_layouts: Some(layout.swap_floating),
                     };
-                    (vec![tab], None)
-                },
-                None => {
-                    let layout = reference
-                        .or_else(|| config_options.default_layout.clone())
-                        .unwrap_or_else(|| PathBuf::from("default"));
-                    let unresolved = UnresolvedLayout {
-                        layout_dir: action_layout::lookup_dir(line, &layout, config_options),
-                        layout,
-                        name,
-                        cwd,
+                    let source = LayoutSource {
+                        reference,
+                        is_default,
                     };
-                    (vec![], Some(unresolved))
+                    (vec![tab], None, Some(source))
                 },
+                None => (vec![], Some(reference), None),
             };
             Ok(Action::OverrideLayout {
                 tabs,
@@ -1706,6 +1731,7 @@ pub(crate) fn from_kdl_with(
                 retain_existing_plugin_panes: flag("retain_existing_plugin_panes"),
                 apply_only_to_active_tab: flag("apply_only_to_active_tab"),
                 unresolved_layout,
+                layout_source,
             })
         },
         "GoToTab" | "GoToTabInGroup" => {

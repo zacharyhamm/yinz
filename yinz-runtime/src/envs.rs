@@ -1,7 +1,9 @@
-//! Uniformly operates YINZ* environment variables.
+//! Uniformly operates YINZ* environment variables and those a child must not inherit.
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env::var;
+use std::path::Path;
+use std::process::Command;
 use std::sync::{Arc, RwLock};
 use yinz_types::data::SessionIncarnation;
 use yinz_types::data::StatusTarget;
@@ -22,6 +24,29 @@ pub fn child_session_env(session_name: &SessionName) -> [(String, String); 2] {
         (YINZ_ENV_KEY.to_owned(), "0".to_owned()),
         (SESSION_NAME_ENV_KEY.to_owned(), session_name.to_string()),
     ]
+}
+
+/// Variables that make Git use a repository other than the one around its working directory.
+///
+/// A server started from a Git hook or a bare-dotfiles shell inherits them. Settings such as
+/// `GIT_CONFIG_*` and `GIT_SSH*` are not listed because they do not select a repository.
+pub const GIT_REPOSITORY_ENV_KEYS: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
+/// Git in the repository that contains `directory`, whatever repository this process inherited.
+pub fn git_command(directory: &Path) -> Command {
+    let mut command = Command::new("git");
+    for key in GIT_REPOSITORY_ENV_KEYS {
+        command.env_remove(key);
+    }
+    command.arg("-C").arg(directory);
+    command
 }
 
 /// The absolute data directory of the server that spawned this pane.

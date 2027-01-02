@@ -214,21 +214,8 @@ fn check_changes(action: &str, layout: Layout) {
         let (f, seed) = Fixture::binding(&[CLIENT], action, layout);
         let before = f.action(CLIENT, "Alt d");
         assert_eq!(is_loaded(&before), layout == Layout::Loaded, "{context}");
-        // The settings editor cannot show a loaded override, and so refuses every edit, also when
-        // only the configuration on disk has it loaded.
-        let has_text = |action: &Action| {
-            !(is_loaded(action) && matches!(action, Action::OverrideLayout { .. }))
-        };
-        let on_disk = bound(&f.reload().keybinds, InputMode::Normal, "Alt d").unwrap();
-        let snapshot = || f.with(|s| s.configuration_editor(None));
-        let initial = snapshot();
-        assert_eq!(initial.is_ok(), has_text(&on_disk[0]), "{context}");
-        if let Err(error) = initial {
-            assert!(error.contains("cannot be written here"), "{error}");
-            if !name.ends_with("rebind") {
-                continue;
-            }
-        }
+        let snapshot = || f.with(|s| s.configuration_editor(None)).unwrap();
+        snapshot();
         change(&f, name);
         assert_eq!(f.action(CLIENT, "Alt d"), before, "{context}");
         assert_eq!(f.notices(), Vec::<String>::new(), "{context}");
@@ -239,11 +226,9 @@ fn check_changes(action: &str, layout: Layout) {
             "{context}: {runs:?}"
         );
 
-        if has_text(&before) {
-            let transferred = f.transferred();
-            let sent = bound(&transferred.keybinds, InputMode::Normal, "Alt d").unwrap();
-            assert_eq!(sent, std::slice::from_ref(&before), "{context}");
-        }
+        let transferred = f.transferred();
+        let sent = bound(&transferred.keybinds, InputMode::Normal, "Alt d").unwrap();
+        assert_eq!(sent, std::slice::from_ref(&before), "{context}");
 
         if !name.starts_with("session") {
             let echo = f.observe_change(seed, |config| has_change(&f, name, config));
@@ -258,7 +243,7 @@ fn check_changes(action: &str, layout: Layout) {
                 assert_eq!(after, before, "{context}");
             }
         }
-        assert_eq!(snapshot().is_ok(), has_text(&on_disk[0]), "{context}");
+        snapshot();
         let rebind = vec![(InputMode::Normal, key("Alt x"), vec![Action::Quit])];
         f.rebind(CLIENT, rebind, vec![], true).unwrap();
         assert_eq!(f.action(CLIENT, "Alt x"), Action::Quit, "{context}");
@@ -295,9 +280,10 @@ fn a_change_leaves_a_returned_override_to_the_reload() {
 #[test]
 fn an_edited_layout_binding_is_loaded_in_every_copy() {
     let peer = ClientId::new(2);
-    for later_dir in [false, true] {
+    let cases = ACTIONS.map(|text| [(text, false), (text, true)]);
+    for (text, later_dir) in cases.into_iter().flatten() {
         for rebind in [false, true] {
-            let context = format!("later_dir {later_dir}, rebind {rebind}");
+            let context = format!("{text}, later_dir {later_dir}, rebind {rebind}");
             let (f, _) = Fixture::binding(&[CLIENT, peer], "Quit", Layout::Loaded);
             let drop_in = format!("layout_dir {:?}", f.folder("other"));
             if later_dir {
@@ -308,7 +294,7 @@ fn an_edited_layout_binding_is_loaded_in_every_copy() {
             let unsaved = format!("{drop_in}\npane_frames false");
             f.apply(peer, &unsaved, false, false).unwrap();
             f.drain();
-            let action = loaded(&f, ACTIONS[0]);
+            let action = loaded(&f, text);
             let chord = if rebind { "Alt e" } else { "Alt d" };
             if rebind {
                 let keys = vec![(InputMode::Normal, key(chord), vec![action.clone()])];
@@ -336,6 +322,37 @@ fn an_edited_layout_binding_is_loaded_in_every_copy() {
             let unsaved = f.client_config(peer).options.pane_frames;
             assert_eq!(unsaved, Some(false), "{context}");
         }
+    }
+}
+
+/// A line without a layout follows the default one, also while that cannot be loaded.
+#[test]
+fn a_save_takes_the_loaded_copy_of_an_override_of_the_default_layout() {
+    let (f, _) = Fixture::binding(&[CLIENT], "Quit", Layout::Loaded);
+    let read = |line: &str, folder: &str| {
+        let text = format!(
+            r#"default_layout "dev"; keybinds {{ normal {{ bind "Alt d" {{ {line}; }}; }}; }}"#
+        );
+        Config::from_kdl_in(&text, None, Some(&f.folder(folder))).unwrap()
+    };
+    let alt_d =
+        |config: &Config| bound(&config.keybinds, InputMode::Normal, "Alt d").unwrap()[0].clone();
+    let default = "OverrideLayout { apply_only_to_active_tab true; }";
+    let other = r#"OverrideLayout { layout "other"; apply_only_to_active_tab true; }"#;
+    std::fs::write(f.folder("layouts/other.kdl"), DEV).unwrap();
+    for (line, is_same) in [(default, true), (other, false)] {
+        let mut saved = read(default, "other");
+        let unresolved = alt_d(&saved);
+        assert!(!is_loaded(&unresolved));
+        let disk = read(line, "layouts");
+        let change = KeybindingChange {
+            mode: InputMode::Normal,
+            key: key("Alt d"),
+            actions: Some(vec![unresolved.clone()]),
+        };
+        take_loaded_layouts(&mut saved.keybinds, &[change], &disk.keybinds);
+        let expected = if is_same { alt_d(&disk) } else { unresolved };
+        assert_eq!(alt_d(&saved), expected, "{line}");
     }
 }
 
@@ -518,6 +535,279 @@ fn a_binding_sent_back_by_an_older_plugin_keeps_its_layout() {
     assert!(matches!(outcome, RebindOutcome::Saved), "{outcome:?}");
     assert_eq!(f.action(CLIENT, "Alt d"), before);
     assert_eq!(f.action(CLIENT, "Alt e"), Action::Quit);
+}
+
+/// An event never says where a loaded override came from, and another layout can have the same
+/// contents. Each binding must be saved with the one that it names.
+#[test]
+fn a_loaded_override_sent_back_by_a_plugin_keeps_the_layout_that_it_names() {
+    let bind = |chord: &str, action: &Action| {
+        let wire = serde_json::to_value(action.for_plugin_event()).unwrap();
+        let received: Action = serde_json::from_value(wire).unwrap();
+        (InputMode::Normal, key(chord), vec![received])
+    };
+    for guarded in [false, true] {
+        for moved in [false, true] {
+            let context = format!("guarded {guarded}, moved {moved}");
+            let (f, _) = Fixture::binding(&[CLIENT], "Quit", Layout::Loaded);
+            std::fs::write(f.folder("layouts/twin.kdl"), DEV).unwrap();
+            f.seed(
+                r#"keybinds { normal {
+                    bind "Alt a" { OverrideLayout { layout "dev"; }; }
+                    bind "Alt b" { OverrideLayout { layout "twin"; }; }
+                }; }"#,
+            );
+            let (dev, twin) = (f.action(CLIENT, "Alt a"), f.action(CLIENT, "Alt b"));
+            assert!(is_loaded(&dev) && is_loaded(&twin));
+            assert_ne!(dev, twin);
+            // The plugin sends its whole set of bindings, or moves one of them.
+            let (bindings, unbind, expected) = if moved {
+                let unbind = vec![(InputMode::Normal, key("Alt b"))];
+                (
+                    vec![bind("Alt c", &twin)],
+                    unbind,
+                    [Some(dev), None, Some(twin)],
+                )
+            } else {
+                let mut bindings = vec![bind("Alt a", &dev), bind("Alt b", &twin)];
+                bindings.push((InputMode::Normal, key("Alt c"), vec![Action::Quit]));
+                (
+                    bindings,
+                    vec![],
+                    [Some(dev), Some(twin), Some(Action::Quit)],
+                )
+            };
+            if guarded {
+                let outcome = f.guarded(CLIENT, (bindings, unbind), true, f.expected(CLIENT));
+                assert_eq!(outcome, RebindOutcome::Saved, "{context}");
+            } else {
+                f.rebind(CLIENT, bindings, unbind, true).unwrap();
+            }
+            for keybinds in [f.client_config(CLIENT).keybinds, f.reload().keybinds] {
+                for (chord, expected) in ["Alt a", "Alt b", "Alt c"].iter().zip(&expected) {
+                    let now = bound(&keybinds, InputMode::Normal, chord);
+                    let expected = expected.clone().map(|action| vec![action]);
+                    assert_eq!(now, expected, "{context} {chord}");
+                }
+            }
+        }
+    }
+}
+
+/// Two overrides with the same contents look identical to a plugin. Yinz restores the layout that
+/// a moved one names when only one is possible, and otherwise refuses to save a guess.
+#[test]
+fn moved_overrides_that_look_the_same_are_never_saved_with_each_others_layout() {
+    const QUIT: &str = "Quit";
+    // The layouts of Alt a and Alt b, the edits, and the layouts of Alt a to Alt d after a save.
+    // "=" sends the form that the plugin received.
+    type Case = (
+        &'static str,
+        [&'static str; 2],
+        &'static [(&'static str, &'static str)],
+        &'static [&'static str],
+        Option<[Option<&'static str>; 4]>,
+    );
+    let cases: [Case; 9] = [
+        (
+            "both moved",
+            ["dev", "twin"],
+            &[("Alt c", "="), ("Alt d", "=")],
+            &["Alt a", "Alt b"],
+            None,
+        ),
+        (
+            "one moved and the other removed",
+            ["dev", "twin"],
+            &[("Alt c", "=")],
+            &["Alt a", "Alt b"],
+            None,
+        ),
+        (
+            "one moved and the other replaced",
+            ["dev", "twin"],
+            &[("Alt b", QUIT), ("Alt c", "=")],
+            &["Alt a"],
+            None,
+        ),
+        ("copied", ["dev", "twin"], &[("Alt c", "=")], &[], None),
+        (
+            "both moved, with one layout",
+            ["twin", "twin"],
+            &[("Alt c", "="), ("Alt d", "=")],
+            &["Alt a", "Alt b"],
+            Some([None, None, Some("twin"), Some("twin")]),
+        ),
+        (
+            "one moved to two keys",
+            ["dev", "twin"],
+            &[("Alt c", "="), ("Alt d", "=")],
+            &["Alt b"],
+            Some([Some("dev"), None, Some("twin"), Some("twin")]),
+        ),
+        (
+            "one moved and the other sent back",
+            ["dev", "twin"],
+            &[("Alt c", "="), ("Alt a", "=")],
+            &["Alt b"],
+            Some([Some("dev"), None, Some("twin"), None]),
+        ),
+        (
+            "every key removed and the new set bound",
+            ["dev", "twin"],
+            &[("Alt c", "="), ("Alt a", "=")],
+            &["Alt a", "Alt b"],
+            Some([Some("dev"), None, Some("twin"), None]),
+        ),
+        (
+            "one moved over the other",
+            ["dev", "twin"],
+            &[("Alt b", QUIT), ("Alt c", "=")],
+            &[],
+            Some([Some("dev"), Some(QUIT), Some("twin"), None]),
+        ),
+    ];
+    for (name, before, rebind, unbind, after) in cases {
+        for guarded in [false, true] {
+            let context = format!("{name}, guarded {guarded}");
+            let (f, _) = Fixture::binding(&[CLIENT], QUIT, Layout::Loaded);
+            std::fs::write(f.folder("layouts/twin.kdl"), DEV).unwrap();
+            let line = |layout: &str| match layout {
+                QUIT => QUIT.to_owned(),
+                layout => format!(r#"OverrideLayout {{ layout "{layout}"; }}"#),
+            };
+            f.seed(&format!(
+                r#"keybinds {{ normal {{
+                    bind "Alt a" {{ {}; }}
+                    bind "Alt b" {{ {}; }}
+                }}; }}"#,
+                line(before[0]),
+                line(before[1]),
+            ));
+            let wire = serde_json::to_value(f.action(CLIENT, "Alt a").for_plugin_event()).unwrap();
+            let received: Action = serde_json::from_value(wire).unwrap();
+            let slot = |chord: &str| (InputMode::Normal, key(chord));
+            let rebind = rebind.iter().map(|(chord, action)| {
+                let action = match *action {
+                    QUIT => Action::Quit,
+                    _ => received.clone(),
+                };
+                (InputMode::Normal, key(chord), vec![action])
+            });
+            let edit = (
+                rebind.collect::<Vec<_>>(),
+                unbind.iter().map(|chord| slot(chord)).collect::<Vec<_>>(),
+            );
+            let untouched = f.client_config(CLIENT).keybinds;
+            let error = if guarded {
+                match f.guarded(CLIENT, edit, true, f.expected(CLIENT)) {
+                    RebindOutcome::Saved => None,
+                    outcome => Some(format!("{outcome:?}")),
+                }
+            } else {
+                f.rebind(CLIENT, edit.0, edit.1, true)
+                    .err()
+                    .map(|error| error.to_string())
+            };
+            let Some(after) = after else {
+                let error = error.expect(&context);
+                assert!(
+                    error.contains("no reference to the layout"),
+                    "{context}: {error}"
+                );
+                for keybinds in [f.client_config(CLIENT).keybinds, f.reload().keybinds] {
+                    assert_eq!(keybinds, untouched, "{context}");
+                }
+                continue;
+            };
+            assert_eq!(error, None, "{context}");
+            for keybinds in [f.client_config(CLIENT).keybinds, f.reload().keybinds] {
+                for (chord, layout) in ["Alt a", "Alt b", "Alt c", "Alt d"].iter().zip(after) {
+                    let expected = layout.map(|layout| match layout {
+                        QUIT => vec![Action::Quit],
+                        layout => vec![loaded(&f, &line(layout))],
+                    });
+                    let now = bound(&keybinds, InputMode::Normal, chord);
+                    assert_eq!(now, expected, "{context} {chord}");
+                }
+            }
+        }
+    }
+}
+
+/// What a plugin may have meant does not matter until a save has to name the layout.
+#[test]
+fn moved_overrides_that_look_the_same_run_unsaved_and_keep_their_order_on_one_key() {
+    let (f, _) = Fixture::binding(&[CLIENT], "Quit", Layout::Loaded);
+    std::fs::write(f.folder("layouts/twin.kdl"), DEV).unwrap();
+    f.seed(
+        r#"keybinds { normal {
+            bind "Alt a" {
+                OverrideLayout { layout "dev"; }
+                OverrideLayout { layout "twin"; }
+            }
+            bind "Alt b" { OverrideLayout { layout "twin"; }; }
+        }; }"#,
+    );
+    let slot = |chord| (InputMode::Normal, key(chord));
+    let on = |chord| bound(&f.client_config(CLIENT).keybinds, InputMode::Normal, chord);
+    let both = on("Alt a").unwrap();
+    assert_ne!(both[0], both[1]);
+    let wire = serde_json::to_value(both[0].for_plugin_event()).unwrap();
+    let received: Action = serde_json::from_value(wire).unwrap();
+    let bind = |chord, count| (InputMode::Normal, key(chord), vec![received.clone(); count]);
+
+    f.rebind(CLIENT, vec![bind("Alt a", 2)], vec![], true)
+        .unwrap();
+    assert_eq!(on("Alt a"), Some(both.clone()));
+    f.rebind(CLIENT, vec![bind("Alt c", 2)], vec![slot("Alt a")], true)
+        .unwrap();
+    assert_eq!(on("Alt c"), Some(both.clone()));
+    assert_eq!(
+        bound(&f.reload().keybinds, InputMode::Normal, "Alt c"),
+        Some(both)
+    );
+
+    let unbind = vec![slot("Alt b"), slot("Alt c")];
+    f.rebind(CLIENT, vec![bind("Alt d", 1)], unbind, false)
+        .unwrap();
+    assert_eq!(on("Alt d"), Some(vec![received.clone()]));
+    assert!(validate_action_layout(&received).is_ok());
+    // It still names no layout when the plugin sends it back to be saved.
+    let error = f
+        .rebind(CLIENT, vec![bind("Alt d", 1)], vec![], true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no reference to the layout"), "{error}");
+}
+
+/// The saved configuration still binds the key that the client has cleared. The plugin never saw
+/// that binding, so the one that it moves there is its own.
+#[test]
+fn a_moved_override_ignores_a_saved_binding_that_the_client_cleared() {
+    let (f, _) = Fixture::binding(&[CLIENT], "Quit", Layout::Loaded);
+    std::fs::write(f.folder("layouts/twin.kdl"), DEV).unwrap();
+    f.seed(
+        r#"keybinds { normal {
+            bind "Alt a" { OverrideLayout { layout "dev"; }; }
+            bind "Alt b" { OverrideLayout { layout "twin"; }; }
+        }; }"#,
+    );
+    let dev = f.action(CLIENT, "Alt a");
+    let slot = |chord| (InputMode::Normal, key(chord));
+    f.rebind(CLIENT, vec![], vec![slot("Alt b")], false)
+        .unwrap();
+    let wire = serde_json::to_value(dev.for_plugin_event()).unwrap();
+    let received = serde_json::from_value(wire).unwrap();
+    let rebind = vec![(InputMode::Normal, key("Alt b"), vec![received])];
+    f.rebind(CLIENT, rebind, vec![slot("Alt a")], true).unwrap();
+    for keybinds in [f.client_config(CLIENT).keybinds, f.reload().keybinds] {
+        assert_eq!(bound(&keybinds, InputMode::Normal, "Alt a"), None);
+        assert_eq!(
+            bound(&keybinds, InputMode::Normal, "Alt b"),
+            Some(vec![dev.clone()])
+        );
+    }
 }
 
 #[test]

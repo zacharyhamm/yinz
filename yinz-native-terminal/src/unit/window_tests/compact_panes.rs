@@ -829,6 +829,126 @@ fn compact_pane_drag_keeps_the_text_it_covered_when_its_grid_ends() {
     }
 }
 
+/// Output in a pane with its own cells changes what Copy has only while the drag goes on.
+#[test]
+fn compact_pane_output_leaves_a_finished_selection_its_text() {
+    let write = |fixture: &mut Fixture, col: usize, character: char| {
+        fixture.grids.panes[PANE].cells[col].ch = character as u32;
+        fixture.frame();
+    };
+    let mut fixture = Fixture::new();
+    fixture.point_at_cell(0, 0);
+    fixture.app.modifiers = ModifiersState::SHIFT;
+    left_button(&mut fixture.app, ElementState::Pressed);
+    fixture.point_at_cell(0, 3);
+    write(&mut fixture, 1, 'x');
+    assert_eq!(fixture.app.selected_text().as_deref(), Some("cxcc"));
+    left_button(&mut fixture.app, ElementState::Released);
+    fixture.app.modifiers = ModifiersState::empty();
+
+    write(&mut fixture, 5, 'y');
+    assert!(fixture.app.has_local_selection());
+    assert_eq!(fixture.app.selected_text().as_deref(), Some("cxcc"));
+    write(&mut fixture, 1, 'z');
+    assert!(!fixture.app.has_local_selection());
+    fixture.assert_retained(Some("cxcc"));
+    // The text that was selected comes back, but not its highlight.
+    write(&mut fixture, 1, 'x');
+    assert!(!fixture.app.has_local_selection());
+    fixture.assert_retained(Some("cxcc"));
+    fixture.end_grid();
+    fixture.assert_frame_only(Some("cxcc"));
+    fixture.app.clear_selection();
+    fixture.assert_retained(None);
+}
+
+/// Losing the focus ends a drag without its release.
+#[test]
+fn compact_pane_output_leaves_a_cancelled_selection_its_text() {
+    let mut fixture = Fixture::new();
+    fixture.point_at_cell(0, 0);
+    fixture.app.modifiers = ModifiersState::SHIFT;
+    left_button(&mut fixture.app, ElementState::Pressed);
+    fixture.point_at_cell(0, 3);
+    fixture.app.cancel_selection_drag();
+    fixture.grids.panes[PANE].cells[1].ch = 'x' as u32;
+    fixture.frame();
+    assert!(!fixture.app.has_local_selection());
+    fixture.assert_retained(Some("cccc"));
+}
+
+/// After a press in the session, Copy has a local selection only while it is highlighted. The
+/// text that the press selects there is then the only highlight, and Copy is the session's.
+#[test]
+fn a_press_in_the_session_leaves_copy_no_text_without_a_highlight() {
+    fn output(fixture: &mut Fixture, in_pane: bool) {
+        if in_pane {
+            fixture.grids.panes[PANE].cells[1].ch = 'x' as u32;
+            return fixture.frame();
+        }
+        fixture.seq += 1;
+        fixture.grids.metrics.epoch = fixture.seq;
+        let mut builder = FrameBuilder::new(20, 6, fixture.seq);
+        let cell = WireCell {
+            ch: 'x' as u32,
+            ..WireCell::BLANK
+        };
+        builder.push_row(1, 3, &[cell]);
+        builder.push_geometry(&fixture.geometry);
+        builder.push_pane_grids(&fixture.grids);
+        fixture.apply(&builder.finish());
+        fixture.app.sync_pane_surfaces();
+    }
+    fn click(fixture: &mut Fixture) {
+        point_at(&mut fixture.app, 4, 4);
+        left_button(&mut fixture.app, ElementState::Pressed);
+        left_button(&mut fixture.app, ElementState::Released);
+    }
+    let select = |in_pane: bool| {
+        let mut fixture = Fixture::new();
+        if in_pane {
+            fixture.select((0, 0), (0, 2));
+        } else {
+            point_at(&mut fixture.app, 1, 2);
+            fixture.app.modifiers = ModifiersState::SHIFT;
+            left_button(&mut fixture.app, ElementState::Pressed);
+            point_at(&mut fixture.app, 1, 4);
+            left_button(&mut fixture.app, ElementState::Released);
+            fixture.app.modifiers = ModifiersState::empty();
+        }
+        fixture.app.set_clipboard("copied in the session".into());
+        fixture
+    };
+    for (in_pane, text) in [(true, "ccc"), (false, "bbb")] {
+        for output_first in [true, false] {
+            let mut fixture = select(in_pane);
+            if output_first {
+                output(&mut fixture, in_pane);
+                fixture.assert_retained(Some(text));
+                click(&mut fixture);
+            } else {
+                click(&mut fixture);
+                assert!(fixture.app.has_local_selection());
+                assert_eq!(fixture.app.selected_text().as_deref(), Some(text));
+                output(&mut fixture, in_pane);
+            }
+            assert!(!fixture.app.has_local_selection());
+            fixture.assert_retained(None);
+            sent(&mut fixture);
+            let copy = press("c", ModifiersState::CONTROL | ModifiersState::SHIFT);
+            fixture.app.key_pressed(&copy, false).unwrap();
+            let clipboard = fixture.app.clipboard.lock().unwrap().get();
+            assert_eq!(clipboard.as_deref(), Some("copied in the session"));
+            assert_eq!(sent(&mut fixture).len(), 1, "the session gets the key");
+        }
+    }
+    // The highlight also goes with the grid that the selection was made in.
+    let mut fixture = select(true);
+    click(&mut fixture);
+    fixture.end_grid();
+    fixture.assert_frame_only(None);
+}
+
 #[test]
 fn compact_pane_retained_text_is_cleared_like_a_normal_panes() {
     type Clear = fn(&mut Fixture);
@@ -2284,7 +2404,7 @@ fn a_selection_behind_an_app_is_forgotten() {
     assert_eq!(fixture.app.selected_text().as_deref(), Some("cc"));
     fixture.app.drop_pane_selection(&[0, PANE]);
     assert_eq!(fixture.app.selected_text(), None);
-    assert!(!fixture.app.has_selection());
+    assert!(!fixture.app.has_local_selection());
 }
 
 #[test]

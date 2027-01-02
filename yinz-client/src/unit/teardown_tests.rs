@@ -1,7 +1,7 @@
 use crate::terminal_escapes::{
-    ClientTeardown, DISABLE_FOCUS_REPORTING, DISABLE_VISIBILITY_REPORTS, ENABLE_FOCUS_REPORTING,
-    END_SYNCHRONIZED_OUTPUT, ENTER_KITTY_KEYBOARD_MODE, ENTER_KITTY_KEYBOARD_MODE_WITH_MODIFIERS,
-    EXIT_ALTERNATE_SCREEN, EXIT_KITTY_KEYBOARD_MODE,
+    ClientTeardown, DISABLE_BRACKETED_PASTE, DISABLE_FOCUS_REPORTING, DISABLE_VISIBILITY_REPORTS,
+    ENABLE_FOCUS_REPORTING, END_SYNCHRONIZED_OUTPUT, ENTER_KITTY_KEYBOARD_MODE,
+    ENTER_KITTY_KEYBOARD_MODE_WITH_MODIFIERS, EXIT_ALTERNATE_SCREEN, EXIT_KITTY_KEYBOARD_MODE,
 };
 
 #[test]
@@ -11,6 +11,7 @@ fn the_restore_sequences_unwind_everything_the_client_pushed() {
         EXIT_KITTY_KEYBOARD_MODE,
         END_SYNCHRONIZED_OUTPUT,
         crate::os_input_output::DISABLE_MOUSE_SUPPORT,
+        DISABLE_BRACKETED_PASTE,
         DISABLE_FOCUS_REPORTING,
         DISABLE_VISIBILITY_REPORTS,
         EXIT_ALTERNATE_SCREEN,
@@ -206,7 +207,7 @@ mod claiming_the_terminal {
     fn panic_reporting_waits_for_raw_mode_restoration_and_tolerates_a_lost_terminal() {
         for failure in [None, Some(io::ErrorKind::BrokenPipe)] {
             let terminal = RecordingTerminal(Default::default(), failure);
-            crate::terminal_escapes::restore_for_panic(&terminal, || {
+            crate::terminal_escapes::restore_for_panic(&terminal, None, || {
                 terminal.events().push(Event::Report);
             });
             let events = terminal.events();
@@ -220,6 +221,57 @@ mod claiming_the_terminal {
                     &[Event::Flushed, Event::RawModeOff, Event::Report]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_panic_that_ends_the_process_restores_everything_before_its_report() {
+        use crate::terminal_escapes::{
+            DISABLE_BRACKETED_PASTE, DISABLE_FOCUS_REPORTING, DISABLE_HOST_THEME_NOTIFY,
+            EXIT_ALTERNATE_SCREEN, EXIT_KITTY_KEYBOARD_MODE, SHOW_CURSOR,
+        };
+        for failure in [None, Some(io::ErrorKind::BrokenPipe)] {
+            let terminal = RecordingTerminal(Default::default(), failure);
+            crate::terminal_escapes::restore_for_panic(
+                &terminal,
+                Some(&ClientTeardown::new(24, true)),
+                || terminal.events().push(Event::Report),
+            );
+            let events = terminal.events();
+            let position = |expected: &str| {
+                events
+                    .iter()
+                    .position(|event| matches!(event, Event::Wrote(s) if s.contains(expected)))
+                    .unwrap_or_else(|| panic!("{expected:?} missing from {:?}", *events))
+            };
+            let raw_mode_off = events
+                .iter()
+                .position(|event| *event == Event::RawModeOff)
+                .unwrap();
+            for input_report in [
+                DISABLE_VISIBILITY_REPORTS,
+                END_SYNCHRONIZED_OUTPUT,
+                DISABLE_MOUSE_SUPPORT,
+            ] {
+                assert!(position(input_report) < raw_mode_off, "{:?}", *events);
+            }
+            for mode in [
+                EXIT_KITTY_KEYBOARD_MODE,
+                DISABLE_HOST_THEME_NOTIFY,
+                DISABLE_BRACKETED_PASTE,
+                DISABLE_FOCUS_REPORTING,
+                EXIT_ALTERNATE_SCREEN,
+                SHOW_CURSOR,
+            ] {
+                assert!(position(mode) > raw_mode_off, "{:?}", *events);
+            }
+            // Printing to a lost terminal would panic again, inside the hook.
+            assert_eq!(
+                events.last() == Some(&Event::Report),
+                failure.is_none(),
+                "{:?}",
+                *events
+            );
         }
     }
 
@@ -280,7 +332,7 @@ mod claiming_the_terminal {
                     &AtomicU8::new(0),
                 )
             },
-            |terminal| crate::terminal_escapes::restore_for_panic(terminal, || {}),
+            |terminal| crate::terminal_escapes::restore_for_panic(terminal, None, || {}),
             |terminal| terminal.disable_mouse().unwrap(),
         ];
         for (index, exit) in exits.into_iter().enumerate() {

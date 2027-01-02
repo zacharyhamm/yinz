@@ -25,6 +25,8 @@ const Reason = z.enum([
     "busy",
     "lifecycle-owned",
     "checked-out",
+    "target-branch",
+    "symbolic-ref",
 ]);
 const Commit = z.object({ sha: z.string(), subject: z.string() });
 const Changes = z.object({
@@ -62,6 +64,7 @@ export const Result = z.object({
 });
 type Entry = z.infer<typeof Entry>;
 type User = z.infer<typeof User>;
+type Protected = Map<string, z.infer<typeof Reason>>;
 type Listed = {
     path: string;
     head: string;
@@ -100,7 +103,7 @@ async function worktrees(c: Context, repo: string) {
         } else if (!current) continue;
         else if (key === "HEAD") current.head = value;
         else if (key === "branch") {
-            current.branch = value.replace(/^refs\/heads\//, "");
+            current.branch = shortName(value);
         } else if (key === "locked") current.locked = true;
         else if (key === "prunable") current.prunable = true;
     }
@@ -179,6 +182,33 @@ async function cwdUsers(c: Context) {
 async function scanUsers(c: Context) {
     const scan = await cwdUsers(c);
     return scan.check === "unavailable" ? null : scan.users;
+}
+
+const shortName = (ref: string) => ref.replace(/^refs\/heads\//, "");
+
+/** Every local branch, and the ones to keep even when they hold no work. */
+async function branches(c: Context, repo: string, targetBranch: string) {
+    const heads = (await git(c, repo, [
+        "for-each-ref",
+        "--format=%(refname)%00%(objectname)%00%(symref)",
+        "refs/heads/",
+    ])).split("\n").filter(Boolean).map((line) => {
+        const [ref, head, symref] = line.split("\0");
+        return { branch: shortName(ref), head, pointsTo: shortName(symref) };
+    });
+    const target = heads.find((b) => b.branch === targetBranch);
+    if (!target) throw new Error(`no local branch named ${targetBranch}`);
+    const kept: Protected = new Map();
+    // Git lists a checkout of a symbolic branch under the branch it points to,
+    // so neither can be deleted without risking a checkout on a missing branch.
+    for (const { branch, pointsTo } of heads) {
+        if (!pointsTo) continue;
+        kept.set(branch, "symbolic-ref");
+        kept.set(pointsTo, "symbolic-ref");
+    }
+    kept.set(targetBranch, "target-branch");
+    if (target.pointsTo) kept.set(target.pointsTo, "target-branch");
+    return { heads, kept };
 }
 
 const CONFLICTS = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
@@ -280,6 +310,7 @@ async function inspectWorktree(
     c: Context,
     repo: string,
     target: string,
+    kept: Protected,
     listed: Listed,
     users: User[] | null,
 ) {
@@ -312,13 +343,18 @@ async function inspectWorktree(
     if (result.users.length) result.reasons.push("in-use");
     if (!users) result.reasons.push("in-use-unknown");
     if (listed.locked) result.reasons.push("locked");
+    // The target contains all its own commits, so nothing above keeps it.
+    const reason = listed.branch && kept.get(listed.branch);
+    if (reason) result.reasons.push(reason);
     return result;
 }
 
 async function deleteBranch(c: Context, repo: string, e: Entry) {
     // Compare-and-delete: a branch that moved since inspection stays.
+    // If it became symbolic since, --no-deref spares the one it points to.
     await git(c, repo, [
         "update-ref",
+        "--no-deref",
         "-d",
         "refs/heads/" + e.branch,
         e.head,
@@ -335,6 +371,7 @@ async function removeWorktree(
     c: Context,
     repo: string,
     target: string,
+    kept: Protected,
     e: Entry,
     listed: Listed,
     deleteItsBranch: boolean,
@@ -344,6 +381,7 @@ async function removeWorktree(
             c,
             repo,
             target,
+            kept,
             listed,
             await scanUsers(c),
         );
@@ -444,6 +482,8 @@ export async function pruneMerged(
     const users = scan.check === "unavailable" ? null : scan.users;
     const checkedOut = new Set([listed[0], ...live].map((w) => w.branch));
 
+    const { heads, kept } = await branches(c, repo, args.targetBranch);
+
     c.logger.info("Inspecting worktrees");
     const entries: Entry[] = [];
     const removable = new Map<Entry, Listed>();
@@ -465,7 +505,14 @@ export async function pruneMerged(
             continue;
         }
         try {
-            const e = await inspectWorktree(c, repo, target, w, users);
+            const e = await inspectWorktree(
+                c,
+                repo,
+                target,
+                kept,
+                w,
+                users,
+            );
             entries.push(e);
             if (!e.reasons.length) removable.set(e, w);
         } catch (err) {
@@ -480,14 +527,9 @@ export async function pruneMerged(
     }
 
     c.logger.info("Inspecting branches");
-    const refs = await git(c, repo, [
-        "for-each-ref",
-        "--format=%(refname:lstrip=2)%00%(objectname)",
-        "refs/heads/",
-    ]);
-    for (const line of refs.split("\n").filter(Boolean)) {
-        const [branch, head] = line.split("\0");
-        if (branch === args.targetBranch) continue;
+    for (const { branch, head } of heads) {
+        const reason = kept.get(branch);
+        if (reason === "target-branch") continue;
         const primary = listed[0].branch === branch;
         if (checkedOut.has(branch) && !primary) continue;
         try {
@@ -499,6 +541,7 @@ export async function pruneMerged(
             });
             if (e.commits.length) e.reasons.push("unique-commits");
             if (primary) e.reasons.push("checked-out");
+            if (reason) e.reasons.push(reason);
             entries.push(e);
         } catch (err) {
             entries.push(
@@ -541,6 +584,7 @@ export async function pruneMerged(
                         c,
                         repo,
                         target,
+                        kept,
                         e,
                         now,
                         !current.some((item) =>

@@ -106,6 +106,71 @@ fn prepare_agent_uses_shared_project_worktree_default() {
 }
 
 #[test]
+fn launches_ignore_an_inherited_git_repository() {
+    const PROJECT: &str = "YINZ_TEST_INHERITED_GIT_PROJECT";
+    const TEST: &str =
+        "yinz_exports::agent_spawn_tests::launches_ignore_an_inherited_git_repository";
+    if let Some(project) = std::env::var_os(PROJECT) {
+        let root = PathBuf::from(project);
+        let data = DataAccess::sqlite(&root.join("data"));
+        for (branch, worktree) in [("switched", false), ("linked", true)] {
+            super::agent_launch::prepare_agent(
+                &crate::test_env::test_paths(),
+                &AgentSpawnSpec {
+                    command: Some("/usr/bin/true".into()),
+                    branch: Some(branch.into()),
+                    base: Some("main".into()),
+                    worktree: Some(worktree),
+                    allow_outside_worktree: Some(true),
+                    ..Default::default()
+                },
+                root.clone(),
+                None,
+                &data,
+                &"test-session".into(),
+            )
+            .unwrap();
+        }
+        return;
+    }
+
+    let (_project_directory, project, _) = launch_failure_repository();
+    let (_other_directory, other, _) = launch_failure_repository();
+    let git_dir = other.join(".git");
+    // The variables must be inherited, and setting them here would reach every other test.
+    let launched = process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .env(PROJECT, &project)
+        .env("GIT_DIR", &git_dir)
+        .env("GIT_COMMON_DIR", &git_dir)
+        .env("GIT_WORK_TREE", &other)
+        .env("GIT_INDEX_FILE", git_dir.join("index"))
+        .env("GIT_OBJECT_DIRECTORY", git_dir.join("objects"))
+        .output()
+        .unwrap();
+
+    let git = |root: &std::path::Path, args: &[&str]| {
+        let output = process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let branches = ["branch", "--format=%(refname:short)"];
+    assert_eq!(git(&other, &branches), "main\n", "{launched:?}");
+    assert_eq!(git(&other, &["symbolic-ref", "--short", "HEAD"]), "main\n");
+    assert!(launched.status.success(), "{launched:?}");
+    assert_eq!(git(&project, &branches), "linked\nmain\nswitched\n");
+    assert_eq!(
+        git(&project, &["symbolic-ref", "--short", "HEAD"]),
+        "switched\n"
+    );
+}
+
+#[test]
 fn checkout_hooks_receive_current_session_for_plugin_and_agent_launches() {
     let inherited_name = std::env::var_os("YINZ_SESSION_NAME");
     let (_directory, root, data) = launch_failure_repository();
