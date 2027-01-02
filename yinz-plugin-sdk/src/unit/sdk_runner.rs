@@ -592,6 +592,7 @@ mod native {
             Some("watch") => return Ok(run(super::peers::Watch("before departure".into()))?),
             Some("pipe-pane") => return Ok(run(super::peers::PipePane::default())?),
             Some("network") => return Ok(run(super::network::Network::default())?),
+            Some("save-then-launch") => return Ok(run(super::network::SaveThenLaunch)?),
             Some("redraw") => return Ok(run(super::clients::Redraw::default())?),
             Some("failed") => return Err("notification policy failed to start".into()),
             Some("unresponsive") => return Ok(run(super::notifications::Policy(0, true))?),

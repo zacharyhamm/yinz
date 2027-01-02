@@ -101,8 +101,9 @@
 //! late replies but dispatched commands can continue. Up to 4,096 operations
 //! share the driver, including Browse picks automatically added to path forms
 //! (grant `MessageAndLaunchOtherPlugins`). After [palette::Request::close],
-//! dismissal still permits completion feedback without a view. Disconnect,
-//! unregister, BeforeClose and unload revoke outstanding work.
+//! dismissal and disconnect still permit completion feedback without a view.
+//! Disconnect revokes other outstanding work for that client. Unregister,
+//! BeforeClose and unload revoke all of it.
 //!
 //! For raw delivery through [Plugin::palette], manage tokens and handles yourself.
 //! Supply a token to [Host::palette_register]. Use [Host::palette_unregister]

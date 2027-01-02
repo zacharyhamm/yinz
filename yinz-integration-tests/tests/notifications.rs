@@ -1143,6 +1143,73 @@ permissions "ReadApplicationState""#,
     yinz.quit();
 }
 
+/// The client detaches between a palette action's two steps, leaving another client or nobody.
+#[test]
+fn external_fixture_palette_work_that_closed_early_finishes_after_its_client_detaches() {
+    use yinz_integration_tests::keys;
+    for accompanied in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = yinz_test_support::stage_sdk_peer(dir.path(), "policy", "");
+        let observer = yinz_test_support::stage_sdk_peer(
+            dir.path(),
+            "observer",
+            r#"pane
+permissions "ReadApplicationState""#,
+        );
+        let saver = yinz_test_support::stage_sdk_peer(
+            dir.path(),
+            "save-then-launch",
+            r#"permissions "ReadApplicationState" "RunCommands""#,
+        );
+        let gate = saver.join("gate");
+        nix::unistd::mkfifo(&gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let mut yinz = TestRunner::new(TERMINAL_SIZE)
+            .with_config_dir(dir.path().to_owned())
+            .with_config(&format!(
+                "load_plugins clear-defaults=true {{ \"file:{}\" {{ shared true; }}; }}\nhooks {{ notification \"file:{}\"; }}",
+                saver.display(),
+                policy.display()
+            ))
+            .with_layout(LayoutInfo::Stringified(format!(
+                "layout {{ pane {{ plugin location=\"file:{}\" {{ shared true; }}; }}; }}",
+                observer.display()
+            )))
+            .start();
+        yinz.wait_until("observer subscribed", |grid| {
+            grid.contains("observer ready")
+        });
+        yinz.send_stdin(b"\x1b[112;7u");
+        yinz.send_stdin(b"Save then");
+        yinz.wait_until("the shared action is offered", |grid| {
+            grid.contains("› Save then launch")
+        });
+        yinz.send_stdin(&keys::ENTER);
+        yinz.wait_until("the action closed the palette", |grid| {
+            !grid.contains("Save then")
+        });
+        let other = accompanied.then(|| {
+            let client = yinz.attach_client(TERMINAL_SIZE);
+            client.wait_until("the other client is attached", |grid| {
+                grid.contains("observer ready")
+            });
+            client
+        });
+        yinz.detach_main_client();
+        // The writer waits for the command to open its end, so the first step is still running.
+        std::fs::write(&gate, "Saved").unwrap();
+        let agent = yinz.expect_pty_spawn();
+        let client = other.unwrap_or_else(|| yinz.attach_client(TERMINAL_SIZE));
+        client.wait_until("the completion names the pane it launched", |grid| {
+            grid.contains(&format!(
+                "Saved then {{\"Terminal\":{}}}:decision-1:Both",
+                agent.terminal_id()
+            ))
+        });
+        client.quit();
+        yinz.quit();
+    }
+}
+
 #[test]
 fn missing_failed_and_unresponsive_external_fixture_policies_deliver_original_notifications() {
     for mode in ["missing", "failed", "unresponsive"] {

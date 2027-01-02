@@ -747,7 +747,11 @@ impl Tasks {
                 |a, s, closed| a == actor && s.opening == *opening && !closed,
                 |e| &e.actor == actor && e.scope.opening == *opening,
             ),
-            Message::Disconnect => self.forget(|a, _, _| a == actor, |e| &e.actor == actor),
+            // A request that closed its palette has only its completion left to report, and
+            // work such as a launch that follows a save. Detaching must not drop either.
+            Message::Disconnect => {
+                self.forget(|a, _, closed| a == actor && !closed, |e| &e.actor == actor)
+            },
             Message::Cancel { scope }
             | Message::Execute { scope, .. }
             | Message::Discover { scope, .. } => {

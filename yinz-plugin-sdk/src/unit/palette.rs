@@ -1085,14 +1085,15 @@ mod managed {
             t.verify().unwrap();
         }
     }
-    #[test]
-    fn early_close_survives_dismiss_only() {
-        for disconnect in [false, true] {
-            let mut t = opened(|h, r| {
-                r.close(h)?;
-                r.close(h)?;
-                h.sleep(Duration::from_secs(1), move |h| {
-                    r.finish(
+    /// Close early, then run two commands in turn before completing.
+    fn closed_with_two_steps() -> Test {
+        let mut t = opened(|h, r| {
+            r.close(h)?;
+            r.close(h)?;
+            h.run_command(run(0), move |h, _| {
+                let done = r.clone();
+                let next = h.run_command(run(0), move |h, _| {
+                    done.finish(
                         h,
                         Ok(Outcome::Complete {
                             notification: "ok".into(),
@@ -1102,34 +1103,52 @@ mod managed {
                             }),
                         }),
                     )
-                })
-                .map(Outcome::Pending)
-            });
-            command(&mut t, Command::Close { scope: scope() });
-            ack(&mut t, sub(EventType::Timer));
-            ack(&mut t, C::SetTimeout(FractionalSeconds::new(1.0)));
-            choose(&mut t, actor(1), scope());
-            t.palette(actor(1), Message::Dismiss { opening: 2 })
-                .unwrap();
-            if !disconnect {
-                reply(
-                    &mut t,
-                    scope(),
-                    Ok(Reply::Complete {
-                        notification: "ok".into(),
-                        view: None,
-                    }),
-                );
+                });
+                r.finish(h, next.map(Outcome::Pending))
+            })
+            .map(Outcome::Pending)
+        });
+        command(&mut t, Command::Close { scope: scope() });
+        ack(&mut t, sub(EventType::RunCommandResult));
+        ack(&mut t, run(1));
+        choose(&mut t, actor(1), scope());
+        t
+    }
+    #[test]
+    fn early_close_survives_dismiss_and_disconnect() {
+        for leave in [Message::Dismiss { opening: 2 }, Message::Disconnect] {
+            let mut t = closed_with_two_steps();
+            t.palette(actor(1), leave.clone()).unwrap();
+            ack(&mut t, run(2));
+            // The host can deliver a result under another client once the first has left.
+            t.update(actor(2), result(1)).unwrap();
+            t.palette(actor(1), leave).unwrap();
+            reply(
+                &mut t,
+                scope(),
+                Ok(Reply::Complete {
+                    notification: "ok".into(),
+                    view: None,
+                }),
+            );
+            ack(&mut t, unsub(EventType::RunCommandResult));
+            t.update(actor(2), result(2)).unwrap();
+            // Every step ran for the client that chose the action.
+            for sent in &t.commands()[3..] {
+                assert_eq!(sent.call.actor, Some(Some(actor(1))));
             }
-            ack(&mut t, unsub(EventType::Timer));
-            if disconnect {
-                t.palette(actor(1), Message::Disconnect).unwrap();
-            }
-            t.advance(Duration::from_secs(1)).unwrap();
-            t.update(actor(2), Event::Timer(FractionalSeconds::new(1.0)))
-                .unwrap();
             t.verify().unwrap();
         }
+    }
+    #[test]
+    fn unload_revokes_an_early_close_that_outlived_its_client() {
+        let mut t = closed_with_two_steps();
+        t.palette(actor(1), Message::Disconnect).unwrap();
+        ack(&mut t, unsub(EventType::BeforeClose));
+        ack(&mut t, unsub(EventType::RunCommandResult));
+        t.call(Some(actor(2)), Operation::Unload).unwrap();
+        t.update(actor(2), result(1)).unwrap();
+        t.verify_script().unwrap();
     }
     #[test]
     fn message_errors_reach_the_user_without_a_prefix() {

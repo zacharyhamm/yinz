@@ -585,7 +585,9 @@ impl Registry {
         for owner in owners {
             deliver(senders, &owner, client, Message::Disconnect, None);
         }
-        self.closed.retain(|(_, origin, _), _| *origin != client);
+        // A shared provider outlives the client and still reports the requests it closed early.
+        self.closed
+            .retain(|(owner, origin, _), _| *origin != client || owner.client_id.is_none());
     }
 }
 

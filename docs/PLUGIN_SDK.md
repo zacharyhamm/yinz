@@ -223,12 +223,15 @@ actor and scope cancels the previous operation. Use `request.cancelled()`,
 may continue after cancellation. Execute callbacks can suspend and resume
 with `request.suspend(host, bool)` or close early with `request.close(host)`.
 Settlement resumes a suspended execution before replying. Early close
-preserves feedback after dismissal and suppresses the returned page.
+preserves feedback after dismissal and suppresses the returned page. In this
+checkout a shared plugin's closed request also survives a detach. Its callbacks
+keep the departed actor and its notification goes to the history if nobody is
+attached. Close before starting work that must finish.
 
 Handles belong to the registration, opening and full client attachment.
 Release forgets named handles. Dismiss clears one opening and disconnect
-revokes all work for that attachment. Keep the registration token to call
-`registration.unregister(host)` while live. BeforeClose and unload clear
+revokes that attachment's handles and work, except closed requests. Keep
+the registration token to call `registration.unregister(host)` while live. BeforeClose and unload clear
 local providers and work. A skipped lifecycle delivery discards matching
 state without running guest cleanup hooks.
 

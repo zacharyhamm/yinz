@@ -8110,6 +8110,7 @@ fn palette_completion_notifications_are_scoped_and_readable() {
             "cancel",
             "reload",
             "disconnect",
+            "disconnect-shared",
             "form",
             "form-error",
             "nested",
@@ -8125,7 +8126,7 @@ fn palette_completion_notifications_are_scoped_and_readable() {
             let owner = Owner {
                 plugin_id: PluginId::new(50),
                 generation: 9,
-                client_id: Some(CLIENT),
+                client_id: (kind != "disconnect-shared").then_some(CLIENT),
             };
             let command = |command| Instruction::Command {
                 owner: owner.clone(),
@@ -8237,7 +8238,7 @@ fn palette_completion_notifications_are_scoped_and_readable() {
                         generation: owner.generation,
                     });
                 },
-                "disconnect" => {
+                "disconnect" | "disconnect-shared" => {
                     screen.palette.on_client_removed(&mut screen.core, CLIENT);
                 },
                 _ => {},
@@ -8281,7 +8282,7 @@ fn palette_completion_notifications_are_scoped_and_readable() {
                 .collect();
             let expected = match kind {
                 "reload" | "disconnect" => None,
-                "cancel" if !early_close => None,
+                "cancel" | "disconnect-shared" if !early_close => None,
                 "view" if !early_close => None,
                 "custom" => Some("Report saved"),
                 "form" => Some("Completed: Edit report-file"),
