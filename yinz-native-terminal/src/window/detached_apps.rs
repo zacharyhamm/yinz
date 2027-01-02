@@ -45,6 +45,8 @@ pub(super) struct Running {
     /// No window is still opening a pane for the app.
     pub(super) settled: bool,
     pub(super) pane: Pane,
+    /// The attachment whose session last had a pane for the app.
+    placed: Option<u64>,
     /// The app was asked to close.
     closing: bool,
 }
@@ -291,6 +293,7 @@ impl App {
         if answer.question != asked.number {
             return;
         }
+        let mut unexplained = Vec::new();
         for (id, lost) in &asked.apps {
             let Some(place) = answer.apps.get(id) else {
                 // The pane is on its way.
@@ -298,9 +301,12 @@ impl App {
             };
             let missing = *place == AppPanePlace::Missing;
             if let Some(running) = detached.running.get_mut(id) {
-                if !missing && running.pane == Pane::Asked {
-                    running.pane = Pane::Open;
-                    apps.opened(&running.app);
+                if !missing {
+                    running.placed = Some(asked.connection);
+                    if running.pane == Pane::Asked {
+                        running.pane = Pane::Open;
+                        apps.opened(&running.app);
+                    }
                 }
                 if missing && *lost && !running.closing {
                     log::info!(
@@ -309,11 +315,33 @@ impl App {
                     );
                     running.closing = true;
                     apps.close(&running.app);
+                    // Someone closed a pane that was here. Otherwise nobody asked for this.
+                    if running.placed != Some(asked.connection) {
+                        unexplained.push(AppPane::new(*id, &running.program));
+                    }
                 }
             } else if missing && let Some(ended) = detached.ended.remove(id) {
                 apps.forget(&ended.app);
             }
         }
+        for app in unexplained {
+            self.show_closed_app(app.program());
+        }
+    }
+
+    /// Say that the window, and not the user, ended an app. Without a pane, the app could not ask
+    /// about unsaved work.
+    fn show_closed_app(&mut self, program: &str) {
+        let closed = format!(
+            "Closed {program}, because this session has no pane for it{}",
+            bookmarks::DISMISS_HINT
+        );
+        // One that nobody has dismissed yet can say how to recover an update.
+        self.switch_notice = Some(match self.switch_notice.take() {
+            Some(earlier) => format!("{earlier}\n{closed}"),
+            None => closed,
+        });
+        self.pacer.schedule();
     }
 
     /// The attachment ended. If that is because the session is over, its apps have no panes any
@@ -379,6 +407,7 @@ impl Running {
             program,
             settled: false,
             pane,
+            placed: None,
             closing: false,
         }
     }

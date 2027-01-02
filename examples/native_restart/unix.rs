@@ -144,6 +144,7 @@ fn observed(event: &Observed) {
         Observed::Screen { text } => {
             serde_json::json!({ "event": "screen", "pid": pid(), "text": text })
         },
+        Observed::Notice { text } => serde_json::json!({ "event": "notice", "text": text }),
         Observed::App { pane, picture } => serde_json::json!({
             "event": "app",
             "pane": pane,

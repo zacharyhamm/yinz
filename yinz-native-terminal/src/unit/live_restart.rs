@@ -450,7 +450,11 @@ fn visible_text(app: &App) -> String {
 
 /// The fixture's view and hands (#258): report the visible text to an installed observer when
 /// it changed, and give the window the queued input through the production paths.
-fn observe_and_type(app: &mut App, shown: &mut Option<String>) -> Result<()> {
+fn observe_and_type(
+    app: &mut App,
+    shown: &mut Option<String>,
+    noticed: &mut Option<String>,
+) -> Result<()> {
     use super::successor::hooks;
     if hooks::observed() {
         // The surface-free observer shows the entire host, without clipping.
@@ -465,6 +469,12 @@ fn observe_and_type(app: &mut App, shown: &mut Option<String>) -> Result<()> {
         if shown.as_deref() != Some(text.as_str()) {
             hooks::observe(hooks::Observed::Screen { text: text.clone() });
             *shown = Some(text);
+        }
+        if *noticed != app.switch_notice {
+            noticed.clone_from(&app.switch_notice);
+            hooks::observe(hooks::Observed::Notice {
+                text: noticed.clone(),
+            });
         }
     }
     for input in hooks::take_input() {
@@ -505,6 +515,7 @@ fn drive(
     _follow_apps: bool,
 ) -> Result<()> {
     let mut shown = None;
+    let mut noticed = None;
     #[cfg(target_os = "linux")]
     app.check_app_support();
     while !stop.load(Ordering::Relaxed) {
@@ -531,7 +542,7 @@ fn drive(
         app.successor_tick(now);
         app.recovery_tick(now, SystemTime::now());
         app.bookmark_tick(now);
-        observe_and_type(app, &mut shown)?;
+        observe_and_type(app, &mut shown, &mut noticed)?;
         // A simulated exec parks the window forever, so its watcher would recreate
         // .apps when the fixture removes the socket tree.
         #[cfg(target_os = "linux")]

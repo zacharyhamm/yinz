@@ -92,6 +92,9 @@ pub(crate) mod hooks {
         /// and blank trailing rows trimmed. Reported by the fixture driver for source windows
         /// and successors alike, never by the production successor itself.
         Screen { text: String },
+        /// The notice that the surface-free window shows until Esc changed, or is gone. Reported by
+        /// the same driver.
+        Notice { text: Option<String> },
         /// The app in the pane with this reference sent a picture, by its width, height and first
         /// pixel, or has nothing to show (#1393).
         App {

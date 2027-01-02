@@ -652,11 +652,14 @@ impl Screen {
                     // The process is already released. Never send ClosePane for
                     // a live terminal: that would terminate its supervisor.
                     let pane_id = pane.pid();
-                    // A held pane went to the new server with its scrollback dump, if any.
+                    // A held pane went to the new server with its scrollback dump, if any, and an
+                    // app's pane without one. This server can get either back under the same ID.
                     let retire = match pane_id {
                         PaneId::Plugin(_) => Some(PtyInstruction::ClosePane(pane_id, None)),
                         PaneId::Terminal(_)
-                            if pane.terminal().is_some_and(|term| term.is_held()) =>
+                            if pane
+                                .terminal()
+                                .is_some_and(|term| term.is_held() || term.app().is_some()) =>
                         {
                             Some(PtyInstruction::CloseDepartedPane(pane_id))
                         },
@@ -1873,7 +1876,10 @@ impl Screen {
                         terminal
                             .restore_migration_state(saved.clone())
                             .map_err(|e| anyhow!("restore {source_id}: {e}"))?;
-                        if let Some(held) = held.filter(|_| !terminal.is_held()) {
+                        // An app's pane is never held, and its app still runs.
+                        if let Some(held) =
+                            held.filter(|held| held.app.is_none() && !terminal.is_held())
+                        {
                             // Its supervisor died after this state was captured, so the state is
                             // of a running program. It ends like one whose exit arrives during
                             // the handoff: once this commits, so that a failed attempt runs no

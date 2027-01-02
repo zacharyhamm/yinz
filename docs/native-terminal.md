@@ -199,6 +199,10 @@ a session says starts an app or shows one of another session.
 - **Layouts.** Saved and dumped layouts leave the pane out, and a tab that has
   nothing else. The panes beside it get its space there. A restored session
   has no placeholder, so the next window closes an app that still runs.
+  Unsaved work in the app is then lost.
+- **Notice.** The window says so when it closes an app although nobody closed
+  the pane while the window was there: after such a restore, or if the session
+  could not open a pane. `Esc` dismisses the notice.
 - **Moves.** The pane moves between tabs as any other. It cannot move to
   another session, nor can its stack or its tab. [Update](features/sessions.md#update-while-programs-run)
   of the session takes it along, unless the new server is too old for it. The

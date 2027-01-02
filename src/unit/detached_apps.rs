@@ -578,8 +578,57 @@ fn app_pane_comes_back_to_a_forwarded_session() {
     app_pane_comes_back(Restart::start_remote(""));
 }
 
+/// An update that fails gives the session its terminals back, and the app's pane with them.
+#[test]
+fn app_pane_returns_to_its_session_after_a_failed_update() {
+    let mut restart = Restart::start("", 0);
+    let mut window = take_window(&mut restart);
+    let app = DetachedApp::open(&restart.fixture, &mut window);
+    let shown = app.shown_in(&restart.fixture, SESSION);
+    let last = shown.goes_on(&window, shown.picture(&window, None, |_| true));
+
+    let operation = uuid::Uuid::new_v4().to_string();
+    let snapshot = restart.fixture.root.path().join("failed-update.json");
+    let mut source =
+        crate::live_update::transport::Connection::connect(&restart.fixture.socket()).unwrap();
+    settled_session::prepare_update(
+        Instant::now() + TIMEOUT,
+        |command| source.request(&operation, command).unwrap(),
+        |_| {},
+    );
+    for command in [
+        SessionCommand::ReleaseMigration {
+            snapshot: snapshot.clone(),
+            forward_agent_reports: false,
+            destination_pane_metadata: true,
+            destination_app_panes: true,
+        },
+        // No other server took it.
+        SessionCommand::AdoptMigration { snapshot },
+        SessionCommand::FinishMigration,
+    ] {
+        source.request(&operation, command).unwrap();
+    }
+
+    app.assert_runs();
+    assert_eq!(app.shown_in(&restart.fixture, SESSION).pane(), shown.pane());
+    shown.goes_on(&window, last);
+    let list = ["--session", SESSION, "action", "list-panes", "--json"];
+    let panes: Value = serde_json::from_slice(&restart.fixture.success(&list)).unwrap();
+    let mut panes = panes.as_array().unwrap().iter();
+    let first = panes.find(|pane| pane["title"] == "first").unwrap();
+    let first = format!("terminal_{}", first["id"]);
+    let write = ["action", "write-chars", "--pane-id", &first, "usable\n"];
+    restart
+        .fixture
+        .success(&[&["--session", SESSION][..], &write].concat());
+    restart.first.wait_for("ECHO-first:usable");
+    app.close(&restart.fixture, SESSION, &window);
+    assert!(window.named("notice").is_empty(), "the user closed it");
+}
+
 /// The saved session does not have the pane. When it starts again, the next window therefore ends
-/// the app, which still ran.
+/// the app, which still ran, and says so.
 #[test]
 fn app_pane_is_in_no_saved_session() {
     let restart = Restart::start("", 0);
@@ -620,6 +669,12 @@ fn app_pane_is_in_no_saved_session() {
     app.is_found(&next, None);
     app.hears(&next, "app-ended", None);
     app.assert_gone(&restart.fixture, SESSION);
+    let notice = next.event("notice").value["text"].clone();
+    let expected = format!("Closed {PROGRAM}, because this session has no pane for it");
+    assert!(
+        notice.as_str().is_some_and(|text| text.contains(&expected)),
+        "{notice}"
+    );
 }
 
 /// Closing the last pane ends the session, which then has no answer for the window.

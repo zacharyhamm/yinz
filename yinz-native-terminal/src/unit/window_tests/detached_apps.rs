@@ -167,6 +167,16 @@ impl Window {
         }
     }
 
+    /// The window says that it ended the app with the last answer, and so does not say it again.
+    #[track_caller]
+    fn says_closed(&mut self) {
+        let notice = self.app.switch_notice.take();
+        assert_eq!(
+            notice.as_deref(),
+            Some("Closed editor, because this session has no pane for it · Esc dismisses")
+        );
+    }
+
     /// Make this window the one that started the app.
     fn start(&mut self, app: u64) {
         let running = &mut self.app.detached_apps.running;
@@ -246,6 +256,7 @@ fn app_pane_that_is_gone_closes_its_app() {
     // It can take a while to close, and is not asked twice.
     window.answer(question, &[(1, Missing), (2, HIDDEN), (3, Missing)]);
     window.keeps(&mut apps);
+    assert_eq!(window.app.switch_notice, None, "the user closed the pane");
 
     // The third one's pane came after the question.
     apps[2].settle();
@@ -267,6 +278,33 @@ fn app_pane_that_is_gone_closes_its_app() {
     window.answer(last, &[(2, HIDDEN), (3, Missing)]);
     assert_eq!(apps[2].request(), Request::Close);
     window.keeps(&mut apps[..2]);
+    window.says_closed();
+}
+
+/// A restored session has no pane for any app. Nobody closed those, so the window explains itself.
+#[test]
+fn app_pane_that_a_restored_session_lost_is_explained() {
+    let mut window = Window::open();
+    let mut apps = [1, 2].map(|number| FakeApp::new(&window, number, None, "main"));
+    window.show(&[]);
+    window.attach(session::Endpoint::Local, "main");
+    window.has(&mut apps, &[(1, true), (2, true)]);
+    let question = window.question(&[1, 2]);
+    window.answer(question, &[(1, HIDDEN), (2, HIDDEN)]);
+    window.keeps(&mut apps);
+
+    window.attach(session::Endpoint::Local, "main");
+    window.app.switch_notice = Some("Reattached to main".into());
+    let question = window.question(&[1, 2]);
+    window.answer(question, &[(1, Missing), (2, Missing)]);
+    for app in &mut apps {
+        assert_eq!(app.request(), Request::Close);
+    }
+    let closed = "Closed editor, because this session has no pane for it · Esc dismisses";
+    let expected = format!("Reattached to main\n{closed}\n{closed}");
+    assert_eq!(window.app.switch_notice.take(), Some(expected));
+    window.answer(question, &[(1, Missing), (2, Missing)]);
+    assert_eq!(window.app.switch_notice, None, "once is enough");
 }
 
 /// A window that is back in the session finds the pane, or that it was closed meanwhile.
@@ -299,6 +337,7 @@ fn app_pane_is_asked_for_only_once() {
     // The user closed it before any window knew that the app had settled.
     window.answer(question, &[(1, Missing), (2, Missing)]);
     assert_eq!(apps[0].request(), Request::Close);
+    assert_eq!(window.app.switch_notice, None);
 
     // The session had no pane for it, or lost the request with the connection.
     window.start(2);
@@ -312,6 +351,7 @@ fn app_pane_is_asked_for_only_once() {
     window.answer(question, &[(2, Missing)]);
     assert_eq!(apps[1].request(), Request::Close);
     window.keeps(&mut apps);
+    window.says_closed();
 }
 
 /// The app can end in the window that shows it, or before this window came.

@@ -1762,37 +1762,46 @@ fn readopt_with_attached_clients(mirrored: bool, clients: [(ClientId, usize, Inp
 
 /// A supervisor that dies before its release makes the source queue an ordinary exit. The pane that
 /// is given up for it ends once, when the handoff commits, and stays. A pane that was already held
-/// does not end again.
+/// does not end again, and neither does the pane of an app, which still runs. Both have no supervisor,
+/// so the source gives up their terminals itself. Otherwise it could not take the session back.
 #[test]
 fn lost_terminal_is_held_once_and_not_closed_by_its_queued_exit() {
     use crate::screen::thread_main::{process_instruction, EventLoopState};
     use yinz_bus::pty::{AdoptedPane, AdoptedTabPanes};
+    use yinz_types::app_pane::{AppPane, AppPaneId};
+    #[derive(Clone, Copy, PartialEq)]
+    enum Was {
+        Running,
+        Held,
+        App,
+    }
     let id = PaneId::Terminal(TerminalId::new(1));
     let close = ScreenInstruction::ClosePane(id, None, None, Some(3));
     let hold = ScreenInstruction::HoldPane(id, Some(3), RunCommand::default());
     let cases = [
-        (false, None, vec![("HoldPane", None)]),
-        (false, Some(close), vec![("HoldPane", Some(3))]),
-        (false, Some(hold), vec![("HoldPane", Some(3))]),
-        (true, None, vec![]),
+        (Was::Running, None, vec![("HoldPane", None)]),
+        (Was::Running, Some(close), vec![("HoldPane", Some(3))]),
+        (Was::Running, Some(hold), vec![("HoldPane", Some(3))]),
+        (Was::Held, None, vec![]),
+        (Was::App, None, vec![]),
     ];
-    for (already_held, queued, expected) in cases {
+    for (was, queued, expected) in cases {
         let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
         let (plugin_tx, _plugin_rx) = channels::unbounded();
         screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(plugin_tx));
         let (screen_tx, screen_rx) = channels::unbounded();
         screen.core.bus.senders.to_screen = Some(SenderWithContext::new(screen_tx));
+        let (pty_tx, pty_rx) = channels::unbounded();
+        screen.core.bus.senders.to_pty = Some(SenderWithContext::new(pty_tx));
         let tab = TabId::new(3);
         new_tab(&mut screen, 1, tab);
-        if already_held {
-            screen
-                .core
-                .tabs
-                .get_mut(&tab)
-                .unwrap()
-                .get_terminal_mut(id)
-                .unwrap()
-                .hold(Some(0), false, RunCommand::default());
+        let pane = screen.core.tabs.get_mut(&tab).unwrap();
+        let pane = pane.get_terminal_mut(id).unwrap();
+        let app = AppPane::new(AppPaneId::new(7), "editor");
+        match was {
+            Was::Running => {},
+            Was::Held => pane.hold(Some(0), false, RunCommand::default()),
+            Was::App => pane.set_app(app.clone()),
         }
         let client = ClientId::new(1);
         let directory = tempfile::tempdir().unwrap();
@@ -1806,7 +1815,7 @@ fn lost_terminal_is_held_once_and_not_closed_by_its_queued_exit() {
             deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
             forward_agent_reports: false,
             destination_pane_metadata: false,
-            destination_app_panes: false,
+            destination_app_panes: true,
             reply,
         });
         if let Some(event) = queued {
@@ -1816,11 +1825,11 @@ fn lost_terminal_is_held_once_and_not_closed_by_its_queued_exit() {
         let held = yinz_types::data::HeldTerminal {
             launch_settings: Default::default(),
             command: RunCommand::default(),
-            first_run: false,
-            exit_status: already_held.then_some(0),
-            app: None,
+            first_run: was == Was::App,
+            exit_status: (was == Was::Held).then_some(0),
+            app: (was == Was::App).then_some(app),
         };
-        let address = if already_held {
+        let address = if was != Was::Running {
             ReleasedPane::Held(held.clone())
         } else {
             ReleasedPane::Local(ReleasedPtyHost {
@@ -1844,6 +1853,11 @@ fn lost_terminal_is_held_once_and_not_closed_by_its_queued_exit() {
             )],
         });
         let mut snapshot = released.try_recv().unwrap().unwrap();
+        let given_up = pty_rx
+            .try_iter()
+            .filter(|(event, _)| matches!(event, PtyInstruction::CloseDepartedPane(pane) if *pane == id))
+            .count();
+        assert_eq!(given_up, usize::from(was != Was::Running));
         let (reply, adopted) = crossbeam::channel::bounded(1);
         screen.session_migration(ScreenRequest::Adopt {
             operation: operation.clone(),
@@ -1863,7 +1877,7 @@ fn lost_terminal_is_held_once_and_not_closed_by_its_queued_exit() {
                     terminal_id: terminal,
                     cmd: RunCommand::default(),
                     buffered: vec![],
-                    child_exit_status: Some(held.exit_status),
+                    child_exit_status: (!held.first_run).then_some(held.exit_status),
                 }],
                 floating: vec![],
             }]),
@@ -1925,7 +1939,8 @@ fn lost_terminal_is_held_once_and_not_closed_by_its_queued_exit() {
             .unwrap()
             .get_terminal_mut(id)
             .unwrap();
-        assert!(pane.is_held());
+        assert_eq!(pane.is_held(), was != Was::App);
+        assert_eq!(pane.app(), held.app.as_ref());
     }
 }
 
