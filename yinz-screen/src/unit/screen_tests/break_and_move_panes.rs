@@ -2033,9 +2033,10 @@ fn moving_a_pane_into_a_full_tab_leaves_it_in_its_own_tab() {
             .expect("TEST")
             .current_geom();
 
-        screen
+        let refusal = screen
             .break_pane_to_new_tab(Direction::Right, client_id)
             .expect("a refused move is not an error");
+        assert_eq!(refusal, Some("that tab has no room for the pane"));
 
         assert_eq!(
             all_pane_ids(&screen),
@@ -2085,9 +2086,10 @@ fn moving_a_pane_into_a_tab_with_room_still_moves_it() {
         };
         let before = all_pane_ids(&screen);
 
-        screen
+        let refusal = screen
             .break_pane_to_new_tab(Direction::Right, client_id)
             .expect("TEST");
+        assert_eq!(refusal, None);
 
         assert_eq!(all_pane_ids(&screen), before);
         assert!(!screen.core.tabs[&source].has_pane_with_pid(&moved));

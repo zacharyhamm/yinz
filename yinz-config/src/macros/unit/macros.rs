@@ -298,8 +298,32 @@ fn body_text_reads_back() {
     let text = review.body_text().unwrap();
     let read = Macro::from_text(&review.description, &text, &Options::default()).unwrap();
     assert_eq!(&read, review);
-    let error = Macro::from_text("", "new-tab \"", &Options::default()).unwrap_err();
-    assert!(error.contains("not valid KDL"), "{error}");
+}
+
+#[test]
+fn a_mistake_in_the_editor_names_its_line() {
+    for (text, expected) in [
+        ("new-tab \"", "Line 1: The commands are not valid KDL: "),
+        (
+            "new-tab\n\nsplit-right \"top\nclose-pane",
+            "Line 3: The commands are not valid KDL: ",
+        ),
+        (
+            "detach\nsplit-right \"top\nnew-tab \"logs\"",
+            "Line 2: The commands are not valid KDL: ",
+        ),
+        ("detach\n  // why\n  detahc", "Line 3: Unknown command "),
+        ("arg \"ü\"\ndetach", "Line 1: arg \"ü\" must start with "),
+        ("detach; detach\nFly", "Line 2: Unknown action \"Fly\""),
+        // The line that has to move, not the one after it.
+        (
+            "new-tab\nagents\nnew-tab\nnew-tab",
+            "Line 2: A command that opens a palette page must be the last one",
+        ),
+    ] {
+        let error = Macro::from_text("", text, &Options::default()).unwrap_err();
+        assert!(error.starts_with(expected), "{text}: {error}");
+    }
 }
 
 #[test]

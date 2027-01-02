@@ -115,6 +115,11 @@ pub(super) struct CommandPaletteState {
     warp_source: Option<SessionName>,
     /// The macro whose form is open for a command that waits for the run, and the answer to it.
     macro_caller: Option<(String, yinz_bus::route::NotificationEnd)>,
+    /// The arguments that the fields of the open macro form stand for. A reload of the
+    /// configuration can change those of the macro.
+    macro_args: Vec<String>,
+    /// The change of the macros that a page waits for, and that page.
+    macro_edit: Option<(uuid::Uuid, PageId)>,
     painted: Option<CellRect>,
     backing: TranslucentOverlayBacking,
     watcher_backing: TranslucentOverlayBacking,
@@ -166,6 +171,7 @@ impl CommandPaletteState {
         self.set_suspended(false);
         self.plugins.end_launch();
         self.macro_caller = None;
+        self.macro_edit = None;
         self.widget = CommandPalette::default();
     }
 
@@ -314,6 +320,8 @@ impl Screen {
                 actions: HashMap::new(),
                 warp_source: None,
                 macro_caller: None,
+                macro_args: vec![],
+                macro_edit: None,
                 painted: None,
                 backing: TranslucentOverlayBacking::default(),
                 watcher_backing: TranslucentOverlayBacking::default(),

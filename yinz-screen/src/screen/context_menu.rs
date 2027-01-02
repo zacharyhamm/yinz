@@ -65,8 +65,8 @@ pub(super) enum Origin {
         tab: yinz_types::internal_ids::TabId,
         label: String,
     },
-    /// A change of the configuration that the palette made, with its name.
-    Edit { label: String },
+    /// A change of the macros that the palette made, and who to tell how it went.
+    Edit(Box<yinz_bus::macros::MacroEdit>),
     /// One step of a macro, and the macro to continue after it.
     Macro(Box<yinz_bus::macros::MacroRun>),
 }
@@ -554,6 +554,7 @@ impl Screen {
                     _ => ActionCaller::Interactive,
                 };
                 let mut failure = None;
+                let mut confirmed = false;
                 // A menu item's actions are a batch like a key's, and "Copy" is a stock item: the
                 // action that copies must not also tell the plugins it was input, or the status
                 // bar drops the message the copy just put up. See
@@ -561,7 +562,8 @@ impl Screen {
                 let leaves_clipboard_message = actions_leave_clipboard_message(&actions);
                 for action in actions {
                     let name = match &origin {
-                        Origin::Palette { label, .. } | Origin::Edit { label } => label.clone(),
+                        Origin::Palette { label, .. } => label.clone(),
+                        Origin::Edit(edit) => edit.label.clone(),
                         Origin::Menu | Origin::Macro(_) => action.to_string(),
                     };
                     let departure = matches!(action, Action::Detach | Action::SwitchSession { .. });
@@ -646,7 +648,7 @@ impl Screen {
                         leaves_clipboard_message,
                         caller,
                     );
-                    let confirmed =
+                    confirmed =
                         matches!(&result, Ok((_, Some(completion))) if completion.confirmed);
                     let error = match result {
                         Err(error) => Some(format!("{error:#}")),
@@ -703,6 +705,10 @@ impl Screen {
                             failure = Some(format!("{name}: {error}"));
                             break;
                         }
+                        if matches!(origin, Origin::Edit(_)) {
+                            failure = Some(error);
+                            break;
+                        }
                         senders
                             .send_to_screen(ScreenInstruction::Notify(
                                 if matches!(&default_shell, Some(TerminalAction::RunCommand(cmd))
@@ -721,8 +727,7 @@ impl Screen {
                             .non_fatal();
                         break;
                     }
-                    if matches!(origin, Origin::Palette { .. } | Origin::Edit { .. }) && !departure
-                    {
+                    if matches!(origin, Origin::Palette { .. }) && !departure {
                         let message = if confirmed {
                             format!("Completed: {name}")
                         } else {
@@ -731,13 +736,23 @@ impl Screen {
                         super::command_palette::notify(&senders, message);
                     }
                 }
-                if let Origin::Macro(mut run) = origin {
-                    run.error = failure;
-                    run.confirm_if_done();
-                    senders
-                        .send_to_screen(ScreenInstruction::ContinueMacro(run))
-                        .context("continuing a macro")
-                        .non_fatal();
+                match origin {
+                    Origin::Macro(mut run) => {
+                        run.error = failure;
+                        run.confirm_if_done();
+                        senders
+                            .send_to_screen(ScreenInstruction::ContinueMacro(run))
+                            .context("continuing a macro")
+                            .non_fatal();
+                    },
+                    Origin::Edit(mut edit) => {
+                        edit.result = failure.map_or(Ok(confirmed), Err);
+                        senders
+                            .send_to_screen(ScreenInstruction::MacroEditDone(edit))
+                            .context("reporting a change of the macros")
+                            .non_fatal();
+                    },
+                    Origin::Menu | Origin::Palette { .. } => {},
                 }
             });
         // A thread that will not spawn means the item silently did nothing - worth a log line, not

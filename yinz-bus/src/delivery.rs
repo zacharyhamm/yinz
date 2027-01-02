@@ -125,6 +125,7 @@ impl ScreenInstruction {
             | Self::OpenSessions(..)
             | Self::RunMacro { .. }
             | Self::ContinueMacro(..)
+            | Self::MacroEditDone(..)
             | Self::CommandPalette(..)
             | Self::SetPaneFrameStyle(..)
             | Self::SetSelectable(..)

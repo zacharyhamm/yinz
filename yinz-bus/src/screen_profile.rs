@@ -553,6 +553,7 @@ impl ScreenInstruction {
             | I::OpenSessions(..)
             | I::RunMacro { .. }
             | I::ContinueMacro(..)
+            | I::MacroEditDone(..)
             | I::CommandPalette(..)
             | I::SetPaneFrameStyle(..)
             | I::UpdatePaneName(..)

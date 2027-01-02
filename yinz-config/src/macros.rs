@@ -144,7 +144,7 @@ impl Macro {
                     .map_err(|error| format!("Step {}: {error}", index + 1))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        check_order(steps.iter().map(Some))?;
+        check_order(steps.iter().map(Some)).map_err(|(_, error)| error)?;
         Ok(steps)
     }
 
@@ -183,7 +183,6 @@ impl Macro {
             });
         }
         check_order(read.iter().map(Option::as_ref))
-            .map_err(|error| (read.len().saturating_sub(1), error))
     }
 
     /// The macro as configuration, under the name that it is stored by.
@@ -236,14 +235,26 @@ impl Macro {
 
     /// Read what [`Self::body_text`] wrote and a user may have changed.
     pub fn from_text(description: &str, body: &str, options: &Options) -> Result<Self, String> {
-        let document: KdlDocument =
-            body.parse()
-                .map_err(|error: ::kdl::KdlError| match &error.help {
-                    Some(help) => format!("The commands are not valid KDL: {help}"),
-                    None => format!("The commands are not valid KDL: {error}"),
-                })?;
-        let mut read = Self::from_nodes(document.nodes(), options)
-            .map_err(|(_, error)| error)?
+        let at_line = |offset: usize, error: String| {
+            let before = body.bytes().take(offset);
+            let line = before.filter(|byte| *byte == b'\n').count() + 1;
+            format!("Line {line}: {error}")
+        };
+        let document: KdlDocument = body.parse().map_err(|error: ::kdl::KdlError| {
+            let reason = match &error.help {
+                Some(help) => (*help).to_owned(),
+                None => error.to_string(),
+            };
+            // The parser stops at the end if a quote is never closed. The command that is wrong
+            // starts where the text before it still reads.
+            let starts = body.match_indices('\n').map(|(end, _)| end + 1);
+            let reads = |end: &usize| body[..*end].parse::<KdlDocument>().is_ok();
+            let start = starts.rev().find(reads).unwrap_or(0);
+            at_line(start, format!("The commands are not valid KDL: {reason}"))
+        })?;
+        let nodes = document.nodes();
+        let mut read = Self::from_nodes(nodes, options)
+            .map_err(|(index, error)| at_line(nodes[index].span().offset(), error))?
             .ok_or("Add at least one command")?;
         if !description.trim().is_empty() {
             read.description = one_line(description)?;
@@ -420,15 +431,21 @@ fn read_step(step: &Node, options: &Options) -> Result<Step, String> {
         .map_err(|error| format!("{}: {}", step.name, editor::validation_error(error)))
 }
 
-/// Nothing can follow a step that waits for the user in the palette.
-fn check_order<'a>(steps: impl DoubleEndedIterator<Item = Option<&'a Step>>) -> Result<(), String> {
-    if steps.rev().skip(1).flatten().any(Step::opens_palette) {
-        return Err(
+/// Nothing can follow a step that waits for the user in the palette. `Err` also says which step
+/// does.
+fn check_order<'a>(
+    steps: impl ExactSizeIterator<Item = Option<&'a Step>>,
+) -> Result<(), (usize, String)> {
+    let last = steps.len().saturating_sub(1);
+    let opens = |step: Option<&Step>| step.is_some_and(Step::opens_palette);
+    match steps.take(last).position(opens) {
+        Some(index) => Err((
+            index,
             "A command that opens a palette page must be the last one. Give it a name to run it at once, if it takes one"
                 .into(),
-        );
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 #[derive(Default)]
@@ -626,7 +643,8 @@ pub(crate) fn to_kdl(macros: &Macros) -> Result<Option<KdlNode>, String> {
 }
 
 /// A configuration fragment that stores `definition` under `name`, or that only removes the macro
-/// `replaces`. It changes macros of any configuration file, because later edits win.
+/// `replaces`. It is saved to `config.d/yinz-managed.kdl`, so it also changes macros of the files
+/// that are read before that one. A file that is read later still wins.
 pub fn edit_fragment(
     replaces: Option<&str>,
     definition: Option<(&str, &Macro)>,

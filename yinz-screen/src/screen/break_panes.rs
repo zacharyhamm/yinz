@@ -16,6 +16,9 @@ use yinz_types::input::layout::Layout;
 use yinz_types::pane_size::PaneGeom;
 use {yinz_types::input::command::RunCommand, yinz_types::input::command::TerminalAction};
 
+/// Why a pane stayed in its tab.
+const NO_ROOM: &str = "that tab has no room for the pane";
+
 /// A pane taken out of its tab on the way to another: where it sat, the pane itself, and the
 /// respawn it had pending, carried along so the move loses nothing.
 type ExtractedPane = (
@@ -433,17 +436,19 @@ impl Screen {
             ))?;
         Ok(tab_index)
     }
+    /// Move the focused pane to the tab beside this one. Returns why it stayed, if it did.
     pub fn break_pane_to_new_tab(
         &mut self,
         direction: Direction,
         client_id: ClientId,
-    ) -> Result<()> {
+    ) -> Result<Option<&'static str>> {
         let err_context = || "failed break pane out of tab".to_string();
         let active_tab = self.get_active_tab(client_id).with_context(err_context)?;
         // The source can be empty while a last-pane breakout waits for its layout.
         if active_tab.get_active_pane_id(client_id).is_none() {
-            return Ok(());
+            return Ok(Some("no pane has focus"));
         }
+        let mut refusal = None;
         if self.navigation_tabs(active_tab.id()).len() > 1 {
             let tab = self.get_active_tab(client_id)?;
             let destination_position = self
@@ -459,7 +464,7 @@ impl Screen {
             if active_tab.pane_is_overlay(active) {
                 self.switch_active_tab(destination_position, None, true, client_id)?;
                 let destination = self.get_active_tab_mut(client_id)?.id();
-                self.break_multiple_panes_to_tab_with_id(
+                let outcome = self.break_multiple_panes_to_tab_with_id(
                     vec![active],
                     destination,
                     false,
@@ -467,7 +472,7 @@ impl Screen {
                 )?;
                 self.get_active_tab_mut(client_id)?
                     .focus_pane_with_id(active, false, false, client_id)?;
-                return Ok(());
+                return Ok((!outcome.moved.contains(&active)).then_some(NO_ROOM));
             }
             // Everything that can fail is settled before the pane leaves its tab. From the
             // extraction on, a `?` would drop the box: the pane would vanish from both tabs
@@ -499,7 +504,7 @@ impl Screen {
                 );
                 self.report_no_room_for_moved_pane(active);
                 self.render()?;
-                return Ok(());
+                return Ok(Some(NO_ROOM));
             }
             let Some(extracted) = self.extract_pane_for_transfer(source_tab_id, active) else {
                 return Err(anyhow!("pane {active:?} could not be taken out of its tab"))
@@ -516,8 +521,11 @@ impl Screen {
                 // Focusing also raises or lowers the floating layer to match the pane.
                 self.get_active_tab_mut(client_id)?
                     .focus_pane_with_id(pane_id, false, false, client_id)?;
-            } else if outcome.returned_to_source.contains(&pane_id) {
-                self.report_no_room_for_moved_pane(pane_id);
+            } else {
+                refusal = Some(NO_ROOM);
+                if outcome.returned_to_source.contains(&pane_id) {
+                    self.report_no_room_for_moved_pane(pane_id);
+                }
             }
 
             self.refresh_agent_worktrees();
@@ -539,9 +547,10 @@ impl Screen {
                     "No other tabs to add pane to!".into(),
                 ))
                 .with_context(err_context)?;
+            refusal = Some("there is no other tab");
         }
         self.render()?;
-        Ok(())
+        Ok(refusal)
     }
     /// Put a pane extracted for a move back into the tab it came from, or close it properly if
     /// even that tab refuses it. Never drops it.

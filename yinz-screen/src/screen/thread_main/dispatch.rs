@@ -538,6 +538,10 @@ pub(super) fn dispatch(
             screen.continue_macro(*run);
             screen.render()?;
         },
+        ScreenInstruction::MacroEditDone(edit) => {
+            screen.macro_edit_done(*edit);
+            screen.render()?;
+        },
         ScreenInstruction::ResetAgentEscape(client_id) => {
             screen.forget_agent_escapes_for(client_id);
         },
@@ -1773,11 +1777,11 @@ pub(super) fn dispatch(
             let default_layout = screen.core.default_layout.clone();
             screen.break_pane(default_shell, default_layout, client_id, completion_tx)?;
         },
-        ScreenInstruction::BreakPaneRight(client_id, _completion_tx) => {
-            screen.break_pane_to_new_tab(Direction::Right, client_id)?;
+        ScreenInstruction::BreakPaneRight(client_id, completion_tx) => {
+            tabs::break_pane_beside(screen, Direction::Right, client_id, completion_tx)?;
         },
-        ScreenInstruction::BreakPaneLeft(client_id, _completion_tx) => {
-            screen.break_pane_to_new_tab(Direction::Left, client_id)?;
+        ScreenInstruction::BreakPaneLeft(client_id, completion_tx) => {
+            tabs::break_pane_beside(screen, Direction::Left, client_id, completion_tx)?;
         },
         ScreenInstruction::UpdateSessionInfos(new_session_infos, resurrectable_sessions) => {
             screen.update_session_infos(new_session_infos, resurrectable_sessions)?;

@@ -59,8 +59,11 @@ yinz action run-macro "Review branch" --arg branch=main --arg side=right
 
 The palette asks for values you leave out. The shell command waits for the
 last step. It fails if the macro does, or if you close the palette without
-filling them in. `RunMacro` also works in `context_menu`, but not inside
-another macro.
+filling them in. If the last step opens the palette, as `spawn-agent`,
+`duplicate-agent` and `plugin-action` do, success means only that the page
+opened. The page shows what happens after that.
+
+`RunMacro` also works in `context_menu`, but not inside another macro.
 
 ### Palette commands
 
@@ -104,8 +107,10 @@ plugins have these:
 | `plugins` | `plugins`, `focus`, `reload`, `close`, `load` |
 | `configuration` | `configuration` |
 
-A `config.d` file replaces a macro of the same name. The **Configuration**
-pages do not list macros.
+A `config.d` file replaces a macro of the same name. The palette saves to
+`config.d/yinz-managed.kdl`, so it cannot change a macro that a later file
+defines, and says so. The **Configuration** pages do not list macros or offer
+`RunMacro` for a key or menu item. Write those bindings in `config.kdl`.
 
 ## Keyboard modes and shortcuts
 

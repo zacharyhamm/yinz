@@ -346,6 +346,22 @@ pub(super) fn close_tab_with_id(
     Ok(())
 }
 
+/// A pane that stays where it is fails the action, so that no step of a macro takes the old tab
+/// for the new one.
+pub(super) fn break_pane_beside(
+    screen: &mut Screen,
+    direction: Direction,
+    client_id: ClientId,
+    completion: Option<NotificationEnd>,
+) -> Result<()> {
+    let refusal = screen.break_pane_to_new_tab(direction, client_id)?;
+    if let (Some(refusal), Some(mut completion)) = (refusal, completion) {
+        completion.set_exit_status(1);
+        completion.set_error_message(refusal.into());
+    }
+    Ok(())
+}
+
 pub(super) fn break_panes_to_tab_with_id(
     screen: &mut Screen,
     pane_ids: Vec<PaneId>,

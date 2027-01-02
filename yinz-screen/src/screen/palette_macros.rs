@@ -9,7 +9,7 @@ use crate::ui::command_palette::{Entry, Field, Form, FormAction, Outcome};
 use crate::ClientId;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use yinz_bus::macros::MacroRun;
+use yinz_bus::macros::{MacroEdit, MacroRun};
 use yinz_bus::route::NotificationEnd;
 use yinz_bus::screen::ScreenInstruction;
 use yinz_bus::ServerInstruction;
@@ -241,6 +241,7 @@ impl Screen {
         let Some(it) = self.core.macros.get(name) else {
             return;
         };
+        let names = it.args.iter().map(|arg| arg.name.clone()).collect();
         let fields = it
             .args
             .iter()
@@ -266,6 +267,7 @@ impl Screen {
         );
         if let Some(state) = self.palette.command_palettes.get_mut(&client) {
             state.widget.open_form(form);
+            state.macro_args = names;
         }
     }
 
@@ -285,8 +287,9 @@ impl Screen {
                 return;
             },
             Some(it) => {
-                let names = it.args.iter().map(|arg| arg.name.clone());
-                let values = names.zip(values.unwrap_or_default()).collect();
+                let asked = self.palette.command_palettes.get(&client);
+                let names = asked.into_iter().flat_map(|state| &state.macro_args);
+                let values = names.cloned().zip(values.unwrap_or_default()).collect();
                 it.instantiate(&values, &self.macro_options())
             },
         };
@@ -509,9 +512,9 @@ impl Screen {
         provider: String,
         action: String,
     ) -> Result<(), String> {
+        let target = self.palette.plugin_action(client, provider, action)?;
         self.open_palette_root(client)?;
-        self.palette
-            .launch_plugin_action(&self.core, client, provider, action);
+        self.palette.launch(&self.core, client, target);
         Ok(())
     }
 
@@ -553,17 +556,17 @@ impl Screen {
         values: &[String],
     ) {
         let value = |index: usize| values.get(index).map(String::as_str).unwrap_or_default();
-        let fragment = checked_name(value(0)).and_then(|name| {
+        let edit = checked_name(value(0)).and_then(|name| {
             if replaces.as_ref() != Some(&name) && self.core.macros.contains_key(&name) {
                 return Err(format!("There is already a macro {name:?}"));
             }
             let it = Macro::from_text(value(1), value(2), &self.macro_options())?;
-            let fragment = edit_fragment(replaces.as_deref(), Some((&name, &it)))?;
-            Ok((name, fragment))
+            Ok((name, it))
         });
-        match fragment {
-            Ok((name, fragment)) => {
-                self.store_macros(client, format!("Save macro {name}"), fragment);
+        match edit {
+            Ok((name, it)) => {
+                let label = format!("Save macro {name}");
+                self.store_macros(client, label, replaces, Some((name, it)));
             },
             Err(error) => self.show_palette_error(client, error),
         }
@@ -590,19 +593,33 @@ impl Screen {
         let Some(name) = id.strip_prefix(CONFIRM_DELETE) else {
             return false;
         };
-        match edit_fragment(Some(name), None) {
-            Ok(fragment) => self.store_macros(client, format!("Delete macro {name}"), fragment),
-            Err(error) => self.show_palette_error(client, error),
-        }
+        let label = format!("Delete macro {name}");
+        self.store_macros(client, label, Some(name.to_owned()), None);
         true
     }
 
-    fn store_macros(&mut self, client: ClientId, label: String, config: String) {
-        let Some(state) = self.palette.command_palettes.get(&client) else {
+    /// Save a change of the macros. The page stays open until `macro_edit_done`, so a refusal
+    /// loses nothing that was typed.
+    fn store_macros(
+        &mut self,
+        client: ClientId,
+        label: String,
+        replaces: Option<String>,
+        stored: Option<(String, Macro)>,
+    ) {
+        let definition = stored.as_ref().map(|(name, it)| (name.as_str(), it));
+        let config = match edit_fragment(replaces.as_deref(), definition) {
+            Ok(config) => config,
+            Err(error) => return self.show_palette_error(client, error),
+        };
+        let Some(state) = self.palette.command_palettes.get_mut(&client) else {
             return;
         };
+        let request = uuid::Uuid::new_v4();
+        state.macro_edit = Some((request, state.widget.page()));
+        state.widget.set_busy(true);
         let pane = state.context.pane_id;
-        self.close_command_palette(client);
+        let removed = replaces.filter(|old| definition.is_none_or(|(name, _)| name != old));
         self.run_overlay_actions(
             pane,
             vec![Action::Reconfigure {
@@ -610,9 +627,57 @@ impl Screen {
                 write_to_disk: true,
             }],
             client,
-            Origin::Edit { label },
+            Origin::Edit(Box::new(MacroEdit {
+                client_id: client,
+                request,
+                label,
+                removed,
+                stored,
+                result: Ok(false),
+            })),
             None,
         );
+    }
+
+    /// Close the page that asked for a change of the macros, or show in it why there was none.
+    pub(crate) fn macro_edit_done(&mut self, edit: MacroEdit) {
+        let MacroEdit {
+            client_id: client,
+            request,
+            label,
+            removed,
+            stored,
+            result,
+        } = edit;
+        let macros = &self.core.macros;
+        // What the session has now is what counts. A configuration file that is read after the
+        // one with the edits can still define the macro.
+        let unchanged = stored
+            .filter(|(name, it)| macros.get(name) != Some(it))
+            .map(|(name, _)| name)
+            .or(removed.filter(|name| macros.contains_key(name)));
+        // The user can have left the page meanwhile.
+        let page = self.palette.command_palettes.get_mut(&client);
+        let page = page.filter(|state| state.macro_edit == Some((request, state.widget.page())));
+        let waiting = page.is_some();
+        if let (Err(error), Some(_), Some(state)) = (&result, &unchanged, page) {
+            state.macro_edit = None;
+            state.widget.set_busy(false);
+            state.widget.set_error(error.clone());
+            return;
+        }
+        let message = match (result, unchanged) {
+            (Err(error), _) => format!("{label}: {error}"),
+            (Ok(false), _) => format!("Completion not confirmed: {label}"),
+            (Ok(true), Some(name)) => {
+                format!("{label}: another configuration file still defines {name:?}")
+            },
+            (Ok(true), None) => format!("Completed: {label}"),
+        };
+        if waiting {
+            self.close_command_palette(client);
+        }
+        notify(&self.core.bus.senders, message);
     }
 }
 

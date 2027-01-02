@@ -139,6 +139,39 @@ fn the_form_of_a_macro_keeps_wrong_values_until_they_are_right() {
     );
 }
 
+/// A reload can change the macro while its form is open.
+#[test]
+fn the_values_of_a_form_go_to_the_arguments_that_it_showed() {
+    let body = r#"rename-pane "{x}-{y}";"#;
+    for (args, expected) in [
+        (r#"arg "y"; arg "x";"#, Some("AA-BB")),
+        (r#"arg "y"; arg "z" default=""; arg "x";"#, Some("AA-BB")),
+        (r#"arg "x"; arg "y"; arg "z";"#, None),
+    ] {
+        let (mut screen, receiver) =
+            macro_screen(&format!(r#""Join" {{ arg "x"; arg "y"; {body} }}"#));
+        run(&mut screen, "Join", &[]);
+        screen.command_palette_handles_input(&None, b"AA", false, CLIENT);
+        palette_key(&mut screen, BareKey::Enter);
+        screen.command_palette_handles_input(&None, b"BB", false, CLIENT);
+        let reloaded = format!(r#"macros {{ "Join" {{ {args} {body} }}; }}"#);
+        screen.core.macros = Config::from_kdl(&reloaded, None).unwrap().macros;
+        palette_key(&mut screen, BareKey::Enter);
+        palette_key(&mut screen, BareKey::Enter);
+        let Some(expected) = expected else {
+            let text = frame(&mut screen);
+            assert!(text.contains("z needs a value"), "{text}");
+            assert!(queued(&receiver).is_none());
+            continue;
+        };
+        assert_eq!(
+            queued(&receiver).unwrap().steps[0],
+            yinz_config::macros::Step::Palette(PaletteCommand::RenamePane(expected.into())),
+            "{args}"
+        );
+    }
+}
+
 #[test]
 fn a_run_asks_for_the_arguments_it_lacks_and_keeps_the_others() {
     let (mut screen, receiver) = macro_screen(
@@ -426,6 +459,21 @@ fn a_macro_names_the_plugin_action_that_is_missing() {
     assert!(text.contains("other has no action import now."), "{text}");
 }
 
+#[test]
+fn a_macro_fails_if_no_plugin_has_the_action() {
+    let (mut screen, receiver) =
+        macro_screen(r#""Import" { plugin-action provider="othr" action="import"; }"#);
+    let mut answer = run_and_wait(&mut screen, "Import");
+    let import = queued(&receiver).unwrap();
+    screen.continue_macro(import);
+    assert!(!screen.palette.has_open_palettes());
+    let error = answer.try_recv().unwrap().error_message.unwrap();
+    assert_eq!(
+        error,
+        "Macro \"Import\" stopped at step 1: No plugin provides othr actions. Has it started?"
+    );
+}
+
 /// The configuration change that the palette asked for.
 fn stored(receiver: &Receiver<(ServerInstruction, ErrorContext)>) -> String {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -446,18 +494,132 @@ fn stored(receiver: &Receiver<(ServerInstruction, ErrorContext)>) -> String {
     }
 }
 
+fn submit(screen: &mut Screen, id: &str, values: &[&str]) {
+    screen.handle_palette_outcome(
+        CLIENT,
+        crate::ui::command_palette::Outcome::Submit {
+            id: id.into(),
+            values: values.iter().map(|value| (*value).to_owned()).collect(),
+        },
+    );
+}
+
+/// The change on its way back from the server, which confirmed it.
+fn answered(receiver: &Instructions) -> yinz_bus::macros::MacroEdit {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if let ScreenInstruction::MacroEditDone(edit) =
+            receiver.recv_timeout(left).expect("an answer").0
+        {
+            assert_eq!(edit.result, Ok(true));
+            return *edit;
+        }
+    }
+}
+
+#[test]
+fn a_refused_change_keeps_the_page_and_what_was_typed() {
+    let (mut screen, receiver) = macro_screen(r#""Old" { detach; }"#);
+    screen.toggle_command_palette(CLIENT);
+    submit(&mut screen, "delete-macro:Old", &[]);
+    let server = screen_wired_to_server(&mut screen);
+    submit(&mut screen, "confirm-delete-macro:Old", &[]);
+    stored(&server);
+    let mut edit = answered(&receiver);
+    edit.result = Err("Changes refused".into());
+    screen.macro_edit_done(edit);
+    let text = frame(&mut screen);
+    assert!(
+        text.contains("Delete macro Old?") && text.contains("Changes refused"),
+        "{text}"
+    );
+    screen.close_command_palette(CLIENT);
+
+    palette_search(&mut screen, "Create macro");
+    palette_key(&mut screen, BareKey::Enter);
+    for value in ["New", "Leave", "detach"] {
+        screen.command_palette_handles_input(&None, value.as_bytes(), false, CLIENT);
+        palette_key(&mut screen, BareKey::Enter);
+    }
+    let server = screen_wired_to_server(&mut screen);
+    palette_key(&mut screen, BareKey::Enter);
+    stored(&server);
+    let confirmed = answered(&receiver);
+    let mut refused = confirmed.clone();
+    refused.result = Err("Changes refused".into());
+    screen.macro_edit_done(refused.clone());
+    let text = frame(&mut screen);
+    for shown in ["Create macro", "New", "Leave", "detach", "Changes refused"] {
+        assert!(text.contains(shown), "{shown}: {text}");
+    }
+    assert!(notifications(&receiver).is_empty());
+
+    // The form can be sent again as it is.
+    let server = screen_wired_to_server(&mut screen);
+    palette_key(&mut screen, BareKey::Enter);
+    stored(&server);
+    let again = answered(&receiver);
+    // An answer to the first attempt leaves the page of the second alone.
+    screen.macro_edit_done(refused);
+    assert!(screen.palette.has_open_palettes());
+    assert_eq!(
+        notifications(&receiver),
+        ["Save macro New: Changes refused"]
+    );
+    let (name, it) = again.stored.clone().unwrap();
+    screen.core.macros.insert(name, it);
+    screen.macro_edit_done(again);
+    assert!(!screen.palette.has_open_palettes());
+    assert_eq!(notifications(&receiver), ["Completed: Save macro New"]);
+
+    // The session has the change although the file does not, so nothing is lost.
+    let mut unsaved = confirmed;
+    unsaved.result = Err("Changes applied to the session but not saved.".into());
+    screen.macro_edit_done(unsaved);
+    assert_eq!(
+        notifications(&receiver),
+        ["Save macro New: Changes applied to the session but not saved."]
+    );
+}
+
+#[test]
+fn a_change_that_a_later_file_overrides_is_not_called_completed() {
+    for (id, values, expected) in [
+        (
+            "edit-macro:Old",
+            vec!["Old", "", "close-tab"],
+            "Save macro Old: another configuration file still defines \"Old\"",
+        ),
+        (
+            "edit-macro:Old",
+            vec!["New", "", "detach"],
+            "Save macro New: another configuration file still defines \"Old\"",
+        ),
+        (
+            "confirm-delete-macro:Old",
+            vec![],
+            "Delete macro Old: another configuration file still defines \"Old\"",
+        ),
+    ] {
+        let (mut screen, receiver) = macro_screen(r#""Old" { detach; }"#);
+        screen.toggle_command_palette(CLIENT);
+        let server = screen_wired_to_server(&mut screen);
+        submit(&mut screen, id, &values);
+        stored(&server);
+        let edit = answered(&receiver);
+        if let Some((name, it)) = edit.stored.clone().filter(|(name, _)| name != "Old") {
+            screen.core.macros.insert(name, it);
+        }
+        screen.macro_edit_done(edit);
+        assert!(!screen.palette.has_open_palettes());
+        assert_eq!(notifications(&receiver), [expected]);
+    }
+}
+
 #[test]
 fn the_palette_writes_changes_and_deletes_macros() {
-    let (mut screen, _receiver) = macro_screen(r#""Old" { detach; }"#);
-    let submit = |screen: &mut Screen, id: &str, values: &[&str]| {
-        screen.handle_palette_outcome(
-            CLIENT,
-            crate::ui::command_palette::Outcome::Submit {
-                id: id.into(),
-                values: values.iter().map(|value| (*value).to_owned()).collect(),
-            },
-        );
-    };
+    let (mut screen, receiver) = macro_screen(r#""Old" { detach; }"#);
 
     screen.toggle_command_palette(CLIENT);
     for (values, reason) in [
@@ -472,9 +634,14 @@ fn the_palette_writes_changes_and_deletes_macros() {
     }
     let server = screen_wired_to_server(&mut screen);
     submit(&mut screen, "create-macro", &["New", "Leave", "detach"]);
-    assert!(!screen.palette.has_open_palettes());
+    assert!(screen.palette.has_open_palettes(), "nothing is saved yet");
     let created = Config::from_kdl(&stored(&server), None).unwrap();
     assert_eq!(created.macros["New"].description, "Leave");
+    // What the session reads back is the macro that the form held.
+    screen.core.macros.extend(created.macros);
+    screen.macro_edit_done(answered(&receiver));
+    assert!(!screen.palette.has_open_palettes());
+    assert_eq!(notifications(&receiver), ["Completed: Save macro New"]);
 
     screen.toggle_command_palette(CLIENT);
     submit(&mut screen, "edit-macro:Old", &["Renamed", "", "close-tab"]);
@@ -483,6 +650,7 @@ fn the_palette_writes_changes_and_deletes_macros() {
         renamed.contains("remove") && renamed.contains("\"Old\"") && renamed.contains("Renamed"),
         "{renamed}"
     );
+    screen.close_command_palette(CLIENT);
 
     screen.toggle_command_palette(CLIENT);
     submit(&mut screen, "delete-macro:Old", &[]);

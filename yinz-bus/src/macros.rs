@@ -1,7 +1,7 @@
 //! A running macro on its way between the screen and the thread that performs a step.
 use crate::route::NotificationEnd;
 use std::collections::VecDeque;
-use yinz_config::macros::Step;
+use yinz_config::macros::{Macro, Step};
 use yinz_types::internal_ids::ClientId;
 
 /// The steps that are left. Each one is aimed at what the client has focused when its turn comes,
@@ -62,4 +62,20 @@ impl MacroRun {
             completion: self.completion.take(),
         }
     }
+}
+
+/// A change of the configured macros on its way to the server and back.
+#[derive(Clone, Debug)]
+pub struct MacroEdit {
+    pub client_id: ClientId,
+    /// Identifies the palette page that waits for the answer.
+    pub request: uuid::Uuid,
+    /// What the change is called in messages.
+    pub label: String,
+    /// The macro that is gone afterwards.
+    pub removed: Option<String>,
+    /// The macro that is there afterwards.
+    pub stored: Option<(String, Macro)>,
+    /// Whether the server confirmed the change, or why it refused.
+    pub result: Result<bool, String>,
 }

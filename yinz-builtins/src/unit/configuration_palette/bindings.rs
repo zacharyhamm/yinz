@@ -90,7 +90,7 @@ fn a_new_binding_takes_an_action_and_a_key() {
     let list = editor.view.clone();
     editor.choose("add");
     assert_eq!(editor.title(), "Key bindings / Normal / choose an action");
-    for name in RETIRED.iter().chain(&["OverrideLayout"]) {
+    for name in RETIRED.iter().chain(&["OverrideLayout", "RunMacro"]) {
         assert!(!editor.offers(&format!("action:{name}")), "{name}");
     }
     // Other programs call this a split.
@@ -271,6 +271,23 @@ fn a_key_changes_its_keys_action_and_mode() {
     ];
     let modes = &editor.state.clients["1"][0].children;
     assert_eq!(modes[1].children, [bound("Alt w", expected)]);
+}
+
+/// No form can write the name and values of a macro, but one that is there stays.
+#[test]
+fn the_key_of_a_macro_keeps_it_when_the_key_changes() {
+    let mut run = action("RunMacro", vec![json!("Review")]);
+    run.properties.insert("branch".into(), json!("main"));
+    let state = normal(vec![bound("Alt r", vec![run.clone()])]);
+    let mut editor = editing(state, "normal", "Alt r");
+    let shown = "Run macro: Run a macro of your configuration by its name.";
+    assert!(editor.description().starts_with(shown));
+    editor.submit(json!({"key": "Alt z", "mode": "Normal"}));
+    editor.written();
+    assert_eq!(
+        editor.state.clients["1"][0].children[0].children,
+        [bound("Alt z", vec![run])]
+    );
 }
 
 #[test]

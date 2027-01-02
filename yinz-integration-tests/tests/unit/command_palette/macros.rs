@@ -198,3 +198,77 @@ fn a_macro_written_in_the_palette_is_saved_and_can_be_renamed_and_deleted() {
     assert!(macros(&text).is_empty(), "{text}");
     yinz.quit();
 }
+
+/// The step after the move must not act on the tab that the pane was meant to leave.
+#[test]
+fn a_macro_stops_if_its_pane_cannot_move() {
+    let mut yinz = start(
+        r#"
+        macros {
+            "Next" { move-pane-next; rename-pane "wrong pane"; }
+            "Previous" { move-pane-previous; rename-pane "wrong pane"; }
+            "Key next" { BreakPaneRight; rename-pane "wrong pane"; }
+            "Key previous" { BreakPaneLeft; rename-pane "wrong pane"; }
+            "Back" { new-tab; move-pane-previous; rename-pane "moved pane"; }
+        }
+        "#,
+    );
+    let root = yinz.expect_pty_spawn();
+    root.output(PROMPT);
+    yinz.wait_until("shell ready", |grid| grid.contains("$"));
+    let run = |name: &str| {
+        yinz.run_cli_action(CliAction::RunMacro {
+            name: name.into(),
+            args: vec![],
+        })
+    };
+    for name in ["Next", "Previous", "Key next", "Key previous"] {
+        assert_ne!(run(name), 0, "{name}");
+    }
+    assert_eq!(run("Back"), 0);
+    let moved = yinz.expect_pty_spawn();
+    moved.output(b"MOVED SHELL");
+    yinz.wait_until("the new pane is beside the first", |grid| {
+        grid.contains("MOVED SHELL")
+            && grid.contains("moved pane")
+            && grid.contains("$")
+            && !grid.contains("wrong pane")
+    });
+    yinz.quit();
+}
+
+#[test]
+fn a_macro_that_cannot_be_saved_stays_in_its_form() {
+    let config_dir = yinz_integration_tests::test_env::init()
+        .join("config")
+        .join("palette-macros-refused");
+    let managed = config_dir.join("config.d").join("yinz-managed.kdl");
+    std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true {}\npane_frame_style \"full\"")
+        .with_config_dir(config_dir.clone())
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start();
+    let root = yinz.expect_pty_spawn();
+    root.output(PROMPT);
+    yinz.wait_until("shell ready", |grid| grid.contains("$"));
+
+    std::fs::write(&managed, "macros {").unwrap();
+    palette_query(&yinz, "Create macro…");
+    yinz.wait_until("editor opened", |grid| grid.contains("Commands:"));
+    yinz.send_stdin(b"Mark pane\rNames it\rrename-pane \"marked\"\r\r");
+    yinz.wait_until("the form says why", |grid| {
+        grid.contains("Changes refused")
+            && grid.contains("Mark pane")
+            && grid.contains("rename-pane \"marked\"")
+    });
+
+    std::fs::write(&managed, "").unwrap();
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("macro saved", |grid| {
+        palette_closed(grid) && grid.contains("Completed: Save macro Mark pane")
+    });
+    let text = std::fs::read_to_string(&managed).unwrap();
+    assert!(text.contains("rename-pane \"marked\""), "{text}");
+    yinz.quit();
+}

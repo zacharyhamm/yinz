@@ -24,7 +24,7 @@ use yinz_plugin_sdk::{
 };
 
 /// Actions that no form can give the values they need.
-const NOT_OFFERED: [&str; 1] = ["OverrideLayout"];
+const NOT_OFFERED: [&str; 2] = ["OverrideLayout", "RunMacro"];
 const ALL_MODES: &str = "Every mode except Locked";
 const STAY: &str = "Stay in this mode";
 const NORMAL: &str = "Go to Normal mode";

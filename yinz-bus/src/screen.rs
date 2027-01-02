@@ -392,6 +392,8 @@ pub enum ScreenInstruction {
     },
     /// Perform the next step of a macro, now that the one before it is done.
     ContinueMacro(Box<crate::macros::MacroRun>),
+    /// Tell the user how a change of the macros went, now that the screen has the result.
+    MacroEditDone(Box<crate::macros::MacroEdit>),
     CommandPalette(crate::command_palette::Instruction),
     SetPaneFrameStyle(PaneFrameStyle, Option<NotificationEnd>),
     SetSelectable(PaneId, bool),
