@@ -18,6 +18,15 @@ struct Desk {
     size: (u32, u32),
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Corner,
+}
+
 /// The app's pane in the middle, over another pane. Its cells start at column 10 and row 3.
 fn middle(flags: u8) -> [(Option<[u8; 12]>, PaneRect); 2] {
     [
@@ -94,6 +103,23 @@ impl Desk {
         );
     }
 
+    /// Move the pointer into the window's margin, just past this edge of the grid.
+    fn move_beside(&mut self, side: Edge) {
+        let cell = self.window.app.cache.metrics();
+        let origin = self.window.app.content_origin((0, 0));
+        let (cols, rows) = self.window.size;
+        let width = f64::from(cell.width) * cols as f64;
+        let height = f64::from(cell.height) * rows as f64;
+        let (x, y) = match side {
+            Edge::Left => (-2.0, height / 2.0),
+            Edge::Right => (width + 2.0, height / 2.0),
+            Edge::Top => (width / 2.0, -2.0),
+            Edge::Bottom => (width / 2.0, height + 2.0),
+            Edge::Corner => (width + 2.0, height + 2.0),
+        };
+        self.point_at(x + f64::from(origin.0), y + f64::from(origin.1));
+    }
+
     fn button(&mut self, button: MouseButton, state: ElementState) {
         self.event(WindowEvent::MouseInput {
             device_id: DeviceId::dummy(),
@@ -125,6 +151,12 @@ impl Desk {
 
     fn hold(&mut self, held: ModifiersState) {
         self.event(WindowEvent::ModifiersChanged(held.into()));
+    }
+
+    fn enter(&mut self) {
+        self.event(WindowEvent::CursorEntered {
+            device_id: DeviceId::dummy(),
+        });
     }
 
     fn leave(&mut self) {
@@ -621,6 +653,163 @@ fn the_pointer_leaves_the_side_that_has_it() {
         &[],
         &["press 0x110", "move 21,1", "release 0x110", "leave"],
     );
+}
+
+#[test]
+fn a_pointer_that_comes_back_elsewhere_is_not_on_the_app_first() {
+    let mut desk = Desk::open(&middle(PANE_FOCUSED));
+    desk.move_to(15, 4);
+    desk.leave();
+    desk.expect("it left from the app", &["left"], &["move 5,1", "leave"]);
+    desk.enter();
+    desk.window.app.follow_pane_apps();
+    desk.expect("it has not said where it is", &[], &[]);
+    desk.move_to(5, 4);
+    desk.expect("over the other pane", &["move 5,4"], &[]);
+    desk.leave();
+    desk.enter();
+    desk.move_to(15, 4);
+    desk.expect("over the app", &["left", "left"], &["move 5,1"]);
+}
+
+/// The session has the pointer in the nearest cell there, which is on the hidden text.
+#[test]
+fn a_click_in_the_margin_beside_an_app_does_not_reach_its_text() {
+    let whole = |flags| [(Some(PANE), area(0, 0, 30, 9, flags))];
+    let mut desk = Desk::open(&whole(PANE_FOCUSED));
+    for (edge, cell) in [
+        (Edge::Left, "0,4"),
+        (Edge::Right, "29,4"),
+        (Edge::Top, "15,0"),
+        (Edge::Bottom, "15,8"),
+        (Edge::Corner, "29,8"),
+    ] {
+        let what = format!("{edge:?}");
+        desk.window.show(&whole(PANE_FOCUSED));
+        desk.move_to(15, 4);
+        desk.expect(&what, &["left"], &["move 15,4"]);
+        desk.move_beside(edge);
+        desk.expect(&what, &[&format!("move {cell}")], &["leave"]);
+        for button in [LEFT, RIGHT, MIDDLE] {
+            desk.click(button);
+        }
+        desk.wheel(MouseScrollDelta::LineDelta(0.0, 1.0));
+        desk.hold(ModifiersState::SHIFT);
+        desk.click(LEFT);
+        desk.hold(ModifiersState::empty());
+        desk.expect(&what, &[], &[]);
+        assert!(!desk.window.app.has_local_selection());
+
+        // A press there is not the app's later either.
+        desk.press(LEFT);
+        desk.move_to(15, 4);
+        desk.expect(&what, &[], &[]);
+        desk.release(LEFT);
+        desk.expect(&what, &["left"], &["move 15,4"]);
+
+        desk.window.show(&whole(0));
+        desk.move_beside(edge);
+        desk.click(RIGHT);
+        desk.wheel(MouseScrollDelta::LineDelta(0.0, 1.0));
+        desk.expect(&what, &[&format!("move {cell}"), "focus 4"], &["leave"]);
+    }
+
+    // Beside another pane, or something that covers the app there, the session gets it.
+    let other = (Some(OTHER), area(0, 0, 20, 9, 0));
+    let app = (Some(PANE), area(20, 0, 10, 9, PANE_FOCUSED));
+    let toast = (None, area(25, 3, 5, 3, PANE_POPUP));
+    let mut desk = Desk::open(&[other, app]);
+    desk.move_beside(Edge::Bottom);
+    desk.click(RIGHT);
+    desk.expect(
+        "beside the other pane",
+        &["move 15,8", "press right 15,8", "release right 15,8"],
+        &[],
+    );
+    desk.window.show(&[other, app, toast]);
+    desk.move_beside(Edge::Right);
+    desk.click(LEFT);
+    desk.expect(
+        "beside a notification",
+        &["move 29,4", "press left 29,4", "release left 29,4"],
+        &[],
+    );
+    // A click beside an open menu closes it, here as well.
+    desk.window.show(&[other, app, popup(5, 2, 10, 5)]);
+    desk.click(RIGHT);
+    desk.expect(
+        "with a menu open",
+        &["press left 29,4", "release left 29,4"],
+        &[],
+    );
+}
+
+/// The desktop can take the pointer away during a press, and then no release comes.
+#[test]
+fn a_click_in_an_app_ends_a_press_that_the_session_still_has() {
+    let mut desk = Desk::open(&middle(PANE_FOCUSED));
+    for (button, name, code) in [(LEFT, "left", "0x110"), (RIGHT, "right", "0x111")] {
+        desk.window.show(&middle(PANE_FOCUSED));
+        desk.move_to(5, 4);
+        desk.press(button);
+        desk.leave();
+        desk.move_to(15, 4);
+        desk.expect(
+            name,
+            &["move 5,4", &format!("press {name} 5,4"), "left", "left"],
+            &["move 5,1"],
+        );
+        desk.click(button);
+        desk.expect(
+            name,
+            &[&format!("release {name} 5,4"), "left"],
+            &[&format!("press {code}"), &format!("release {code}")],
+        );
+        desk.move_to(5, 5);
+        desk.expect(name, &["move 5,5"], &["leave"]);
+
+        // The click that only focuses the app ends it too.
+        desk.press(button);
+        desk.leave();
+        desk.window.show(&middle(0));
+        desk.move_to(15, 4);
+        desk.click(button);
+        desk.move_to(5, 5);
+        desk.expect(
+            name,
+            &[
+                &format!("press {name} 5,5"),
+                "left",
+                &format!("move {name} 15,4"),
+                &format!("release {name} 15,4"),
+                "focus 5",
+                "move 5,5",
+            ],
+            &[],
+        );
+    }
+
+    // A local selection does not go on, and the session knows nothing of its press.
+    desk.window.show(&middle(PANE_FOCUSED));
+    desk.hold(ModifiersState::SHIFT);
+    desk.move_to(0, 1);
+    desk.press(LEFT);
+    desk.move_to(3, 1);
+    desk.leave();
+    desk.hold(ModifiersState::empty());
+    let selected = desk.window.app.selected_text();
+    assert_eq!(selected.as_deref(), Some("MMMM"));
+    desk.move_to(15, 4);
+    desk.session();
+    desk.app();
+    desk.click(LEFT);
+    desk.move_to(8, 1);
+    desk.expect(
+        "after a local selection",
+        &["move 8,1"],
+        &["press 0x110", "release 0x110", "leave"],
+    );
+    assert_eq!(desk.window.app.selected_text(), selected);
 }
 
 #[test]

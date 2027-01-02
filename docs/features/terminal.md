@@ -53,6 +53,8 @@ make it fullscreen.
 Use the mouse in the app as on the desktop while its pane has the focus. The
 first click on an app in another pane only focuses that pane. Yinz opens no
 right-click menu over an app. Click the pane's frame or another pane for that.
+The app's own menus, drop-down lists and dialogs
+[do not open yet](../native-terminal.md#graphical-apps-in-a-pane).
 
 You cannot type in the app yet. Keys go to the terminal behind it, where
 `Ctrl+c` asks the app to close. You cannot see other text that you type there,

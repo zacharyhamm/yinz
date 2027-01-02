@@ -2,8 +2,9 @@
 //!
 //! An app has the pointer while it is over the part of the app that is drawn and the app's pane
 //! has the focus. Everything else goes to the session as if there were no apps, except that
-//! nothing over a drawn app reaches the text behind it. Each button belongs to the side that got
-//! its press, and while one is held all of the pointer's input goes to that side.
+//! nothing over a drawn app, or in the window's margin beside it, reaches the text behind it. Each
+//! button belongs to the side that got its press, and while one is held all of the pointer's input
+//! goes to that side.
 use super::*;
 use crate::render::scene::{CellRect, PixelRect};
 use winit::{
@@ -18,7 +19,7 @@ use yinz_types::{
 
 #[derive(Default)]
 pub(super) struct AppPointer {
-    /// The pointer is in the window.
+    /// The pointer is in the window, and has said where.
     inside: bool,
     /// The buttons that are down, with who got the press.
     presses: Vec<(MouseButton, Side)>,
@@ -62,7 +63,7 @@ pub(super) enum Route {
     SessionAt((f64, f64)),
 }
 
-/// The app that is drawn below the pointer.
+/// The app that is drawn below the pointer, or in the cell that the session has for it.
 struct Hit {
     connection: u64,
     /// From the corner of the app's picture.
@@ -70,13 +71,15 @@ struct Hit {
     terminal: Option<TerminalId>,
     /// Its pane has the focus, and no popup has it.
     focused: bool,
+    /// The pointer is in the margin beside the app. The app does not get it there, and for the
+    /// session it would be on the text behind the app's edge.
+    beside: bool,
 }
 
 impl App {
     /// Decide who gets this event, and give it to the app if that is who gets it.
     pub(super) fn route_to_app(&mut self, event: &WindowEvent, now: Instant) -> Result<Route> {
         match event {
-            WindowEvent::CursorEntered { .. } => self.app_pointer.inside = true,
             WindowEvent::CursorMoved { position, .. } => {
                 self.app_pointer.inside = true;
                 self.pointer = (position.x, position.y);
@@ -138,10 +141,9 @@ impl App {
     }
 
     fn route_press(&mut self, button: MouseButton, now: Instant) -> Result<Route> {
-        if let Some(Side::Session(_)) = self.app_pointer.release(button) {
-            // Its release never came, so nothing else ends what it started.
-            self.forget_session_press(button);
-        }
+        // If this button is still down, its release never came. Nothing else ends what it started.
+        self.app_pointer.release(button);
+        let unreleased = self.forget_session_press(button);
         let hit = self.app_under_pointer();
         let holder = self.app_pointer.holder();
         let side = match (holder, &hit) {
@@ -150,10 +152,13 @@ impl App {
             (Some(Side::Session(_)) | None, None) => {
                 Side::Session(self.pane_under_pointer().map(|pane| pane.supervisor))
             },
-            (None, Some(hit)) if hit.focused => Side::App,
+            (None, Some(hit)) if hit.focused && !hit.beside => Side::App,
             (None, Some(_)) => Side::Nobody,
         };
         self.app_pointer.presses.push((button, side));
+        if unreleased && !matches!(side, Side::Session(_)) {
+            self.release_in_session(button)?;
+        }
         match side {
             Side::Session(_) => {
                 self.app_pointer.session_at = self.pointer;
@@ -276,7 +281,7 @@ impl App {
                 .map(|(at, app)| (app.latest.connection, at)),
             (None, _) => self
                 .app_under_pointer()
-                .filter(|hit| hit.focused)
+                .filter(|hit| hit.focused && !hit.beside)
                 .map(|hit| (hit.connection, hit.at)),
             _ => None,
         }
@@ -367,6 +372,10 @@ impl App {
     /// The first click on an app gives its pane the focus. It does nothing else, in the app or in
     /// the text behind it. If a popup has the focus instead, the click is one beside that popup.
     fn click_unfocused_app(&mut self, hit: &Hit) -> Result<()> {
+        if hit.focused {
+            // A click in the margin beside it.
+            return Ok(());
+        }
         let popups: Vec<_> = self.focused_popups().copied().collect();
         if popups.is_empty() {
             let Some(pane_id) = hit.terminal else {
@@ -394,18 +403,41 @@ impl App {
         clicked
     }
 
-    /// End what a press in the session started in this window.
-    fn forget_session_press(&mut self, button: MouseButton) {
+    /// End what a press in the session started in this window. Returns whether the session got
+    /// that press and no release.
+    fn forget_session_press(&mut self, button: MouseButton) -> bool {
         match button {
             MouseButton::Left => {
-                self.buttons.0 = false;
-                self.local_left_press = false;
                 self.cancel_selection_drag();
+                let local = std::mem::take(&mut self.local_left_press);
+                std::mem::take(&mut self.buttons.0) && !local
             },
-            MouseButton::Right => self.buttons.1 = false,
-            MouseButton::Middle => self.buttons.2 = false,
-            _ => {},
+            MouseButton::Right => std::mem::take(&mut self.buttons.1),
+            MouseButton::Middle => std::mem::take(&mut self.buttons.2),
+            _ => false,
         }
+    }
+
+    /// Give the session a release that never came, where it last saw the pointer.
+    fn release_in_session(&mut self, button: MouseButton) -> Result<()> {
+        if !self.mouse_mode {
+            return Ok(());
+        }
+        let released = (
+            button == MouseButton::Left,
+            button == MouseButton::Right,
+            button == MouseButton::Middle,
+        );
+        let buttons = std::mem::replace(&mut self.buttons, released);
+        let pointer = std::mem::replace(&mut self.pointer, self.app_pointer.session_at);
+        let sent = self.mouse(MouseEventType::Release, (false, false, false, false));
+        self.buttons = buttons;
+        self.pointer = pointer;
+        sent?;
+        if self.app_pointer.over.is_some() {
+            self.tell_session_pointer_left()?;
+        }
+        Ok(())
     }
 
     fn app_modifiers(&self) -> Modifiers {
@@ -447,15 +479,22 @@ impl App {
         })
     }
 
-    /// The app that is drawn where the pointer is.
+    /// The app that is drawn where the pointer is. In the margin that is the one in the nearest
+    /// cell, which is where the session has the pointer.
     fn app_under_pointer(&self) -> Option<Hit> {
         if !self.app_pointer.inside {
             return None;
         }
-        let pointer = self.pointer_in_grid();
+        let (x, y) = self.pointer_in_grid();
+        let (cell, size) = (self.cache.metrics(), self.state.size());
+        let last = |cells: usize, size: u32| (cells as f64 * f64::from(size) - 1.0).max(0.0);
+        let nearest = (
+            x.clamp(0.0, last(size.cols, cell.width)),
+            y.clamp(0.0, last(size.rows, cell.height)),
+        );
         let (at, app) = self
             .apps_below_pointer()
-            .find(|(_, app)| app.space.regions.iter().any(|part| holds(part, pointer)))?;
+            .find(|(_, app)| app.space.regions.iter().any(|part| holds(part, nearest)))?;
         let panes = &self.state.geometry().panes;
         Some(Hit {
             connection: app.latest.connection,
@@ -463,6 +502,7 @@ impl App {
             terminal: self.pane_source(app.pane).map(|source| source.terminal),
             // A menu leaves the flag on the pane below it, and comes after that pane.
             focused: panes.iter().rposition(|pane| pane.focused()) == Some(app.pane),
+            beside: self.pointer_past_grid(),
         })
     }
 
