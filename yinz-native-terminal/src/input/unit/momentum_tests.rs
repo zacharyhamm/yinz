@@ -76,6 +76,29 @@ fn momentum_speed_covers_only_the_last_tenth_of_a_second() {
 }
 
 #[test]
+fn momentum_needs_a_fast_swipe_even_if_its_last_events_come_together() {
+    let start = Instant::now();
+    // 0.1 lines every 10 ms is half the speed that starts a glide.
+    for (lines, glides) in [(0.1, false), (2.0, true)] {
+        for apart in [Duration::ZERO, Duration::from_micros(20), ms(1)] {
+            let mut momentum = Momentum::default();
+            momentum.touch(touch(TouchPhase::Started, lines, start), TICK);
+            for step in 1..30 {
+                let at = start + ms(10 * step);
+                momentum.touch(touch(TouchPhase::Moved, lines, at), TICK);
+            }
+            momentum.note_frame(PANE, true);
+            // The window was busy for longer than the speed is measured over.
+            let late = start + ms(290 + 150);
+            momentum.touch(touch(TouchPhase::Moved, lines, late), TICK);
+            momentum.touch(touch(TouchPhase::Moved, lines, late + apart), TICK);
+            momentum.touch(touch(TouchPhase::Ended, 0.0, late + apart * 2), TICK);
+            assert_eq!(momentum.is_gliding(), glides, "{lines} {apart:?}");
+        }
+    }
+}
+
+#[test]
 fn momentum_goes_as_far_at_any_refresh_rate_and_slows_down() {
     let start = Instant::now();
     for (lines, friction) in [(2.0, 2.0), (-2.0, 2.0), (2.0, 0.5), (2.0, 10.0)] {

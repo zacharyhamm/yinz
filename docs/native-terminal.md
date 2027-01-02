@@ -464,6 +464,8 @@ What counts as a hidden window depends on the platform:
   `smooth_scrolling`. A key, a click, another scroll or leaving the pane stops
   the movement. Programs that read the mouse, full-screen programs, plugins and
   apps in panes get none, and neither does a flick with `Ctrl` or `Alt` held.
+  On a slow remote connection a short flick can stop at once, because momentum
+  starts only after the session has reported movement.
 
   | Platform | Momentum |
   |---|---|

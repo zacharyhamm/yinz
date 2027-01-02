@@ -9,6 +9,9 @@ use crate::window::ScrollTarget;
 
 /// The speed of a swipe is its movement in this time before the fingers lift.
 const HISTORY: Duration = Duration::from_millis(100);
+/// The shortest time to measure a speed over. Events that waited for a busy window are handled
+/// together, and the time between them says nothing about the fingers.
+const MIN_SPAN: Duration = Duration::from_millis(10);
 const START_LINES_PER_SECOND: f64 = 20.0;
 const STOP_LINES_PER_SECOND: f64 = 5.0;
 /// How long a glide goes on without a report that the scrollback moved. A session does not say
@@ -36,13 +39,13 @@ impl Speed {
         else {
             return 0.0;
         };
-        let span = last.saturating_duration_since(*first).as_secs_f64();
-        if now.saturating_duration_since(*last) > HISTORY || span <= 0.0 {
+        if now.saturating_duration_since(*last) > HISTORY {
             return 0.0;
         }
+        let span = last.saturating_duration_since(*first).max(MIN_SPAN);
         // The first sample moved before the span began.
         let moved: f64 = self.samples.iter().skip(1).map(|(_, lines)| lines).sum();
-        moved / span
+        moved / span.as_secs_f64()
     }
 }
 
