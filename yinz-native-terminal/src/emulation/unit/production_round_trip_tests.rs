@@ -1355,6 +1355,192 @@ mod shifts {
         let held = animations.held_out(&trip.viewers[0].state);
         assert_eq!(held.len(), 1);
     }
+
+    const SCROLLED: u32 = 1;
+    const NEIGHBOUR: u32 = 2;
+    const REPLACEMENT: u32 = 3;
+    const PANE_COLS: usize = 12;
+    const PANE_ROWS: usize = 6;
+
+    /// Panes of one size side by side, in a window that animates what it receives.
+    struct Animated {
+        grids: HashMap<u32, Grid>,
+        links: Rc<RefCell<LinkHandler>>,
+        /// The panes shown, from left to right.
+        shown: Vec<u32>,
+        states: HashMap<ClientId, NativeRenderState>,
+        viewer: TerminalState,
+        animations: ScrollAnimations,
+        now: Instant,
+    }
+
+    impl Animated {
+        /// Shows `shown` with scrollback in every pane, `features` agreed on.
+        fn new(shown: &[u32], features: u32) -> Self {
+            let mut offer = Offer::reader(None);
+            offer.features |= caps::PANE_GRIDS;
+            let mut agreement = offer.select(None).unwrap();
+            agreement.features &= features;
+            let links = Rc::new(RefCell::new(LinkHandler::new()));
+            let grids = [SCROLLED, NEIGHBOUR, REPLACEMENT]
+                .into_iter()
+                .map(|pane| {
+                    let mut trip = RoundTrip::new(PANE_ROWS, PANE_COLS, wide(PANE_COLS, PANE_ROWS));
+                    trip.feed(&lines(0..20));
+                    (pane, trip.grid)
+                })
+                .collect();
+            let size = wide(shown.len() * PANE_COLS, PANE_ROWS);
+            let mut viewer = TerminalState::new(size.rows, size.cols);
+            viewer.negotiate(agreement.clone(), None);
+            let mut state = NativeRenderState::default();
+            state.agreement = agreement;
+            state.negotiated = true;
+            let mut animated = Animated {
+                grids,
+                links,
+                shown: shown.to_vec(),
+                states: HashMap::from([(CLIENT, state)]),
+                viewer,
+                animations: ScrollAnimations::default(),
+                now: Instant::now(),
+            };
+            assert!(animated.pass(true), "the first frame is a full repaint");
+            animated
+        }
+
+        fn scroll(&mut self, pane: u32, lines: usize) {
+            self.grids.get_mut(&pane).unwrap().move_viewport_up(lines);
+        }
+
+        /// Shows `panes` instead, as a replacement in place does: they paint every row.
+        fn show(&mut self, panes: &[u32]) {
+            self.shown = panes.to_vec();
+            for pane in panes {
+                self.grids.get_mut(pane).unwrap().render_full_viewport();
+            }
+        }
+
+        /// Sends one frame, without geometry if the tab did not render. Returns whether it clears.
+        fn pass(&mut self, geometry: bool) -> bool {
+            let mut output = Output::default();
+            output.add_clients(&HashSet::from([CLIENT]), self.links.clone(), None);
+            let mut rects = vec![];
+            let mut scroll = vec![];
+            for (index, pane) in self.shown.iter().enumerate() {
+                let x = index * PANE_COLS;
+                let grid = self.grids.get_mut(pane).unwrap();
+                if let Some((chunks, ..)) = grid.render(x, 0, &Style::default()).unwrap() {
+                    output
+                        .add_character_chunks_to_client(CLIENT, chunks, None)
+                        .unwrap();
+                }
+                rects.push(PaneRect {
+                    x: x as u16,
+                    cols: PANE_COLS as u16,
+                    rows: PANE_ROWS as u16,
+                    ..Default::default()
+                });
+                scroll.push(NativePaneScroll {
+                    header_rows: 0,
+                    pane: yinz_terminal::panes::PaneId::Terminal(
+                        yinz_types::internal_ids::TerminalId::new(*pane),
+                    ),
+                    supervisor: None,
+                    state: grid.viewport_scroll_state(),
+                });
+            }
+            if geometry {
+                output.set_native_geometry(CLIENT, GeometryRecord { panes: rects }, scroll);
+            }
+            let size = wide(self.shown.len() * PANE_COLS, PANE_ROWS);
+            let frames = output.serialize_native(
+                &mut self.states,
+                &HashMap::from([(CLIENT, size)]),
+                &HashMap::new(),
+            );
+            let bytes = &frames[&CLIENT];
+            let view = decode(bytes).unwrap();
+            let settings = ScrollSettings {
+                enabled: true,
+                duration: Duration::from_millis(100),
+            };
+            self.viewer
+                .apply_frame_with(bytes, |before, view| {
+                    self.animations
+                        .note_frame(before, view, settings, 16, self.now)
+                })
+                .unwrap();
+            view.header().full_repaint() || view.header().clear()
+        }
+
+        /// Which of the shown panes are animated, by position.
+        fn animated(&self) -> Vec<usize> {
+            (0..self.shown.len())
+                .filter(|index| self.animations.animating(*index))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn native_scroll_replaced_pane_ends_its_animation() {
+        let mut window = Animated::new(&[SCROLLED], all());
+        window.scroll(SCROLLED, 2);
+        assert!(!window.pass(true));
+        assert_eq!(window.animated(), [0]);
+
+        window.show(&[REPLACEMENT]);
+        assert!(!window.pass(true), "nothing but the pane token changes");
+        assert_eq!(window.animated(), [] as [usize; 0]);
+
+        window.scroll(REPLACEMENT, 1);
+        window.pass(true);
+        assert_eq!(window.animated(), [0], "the new pane animates on its own");
+    }
+
+    #[test]
+    fn native_scroll_replaced_pane_leaves_its_neighbours_animation_running() {
+        let mut window = Animated::new(&[NEIGHBOUR, SCROLLED], all());
+        window.scroll(SCROLLED, 2);
+        window.scroll(NEIGHBOUR, 2);
+        window.pass(true);
+        assert_eq!(window.animated(), [0, 1]);
+        let offset = window.animations.offset_of(0, window.now);
+
+        window.show(&[NEIGHBOUR, REPLACEMENT]);
+        assert!(!window.pass(true));
+        assert_eq!(window.animated(), [0]);
+        assert_eq!(window.animations.offset_of(0, window.now), offset);
+    }
+
+    #[test]
+    fn native_scroll_replaced_pane_is_noticed_after_a_frame_without_pane_grids() {
+        let mut window = Animated::new(&[SCROLLED], all());
+        window.scroll(SCROLLED, 2);
+        window.pass(true);
+        window.pass(false);
+        assert!(window.viewer.pane_grids.is_none());
+        assert_eq!(window.animated(), [0], "such a frame names no other pane");
+
+        window.scroll(SCROLLED, 1);
+        window.pass(true);
+        assert_eq!(window.animated(), [0], "the same pane scrolls on");
+        window.pass(false);
+        window.show(&[REPLACEMENT]);
+        window.pass(true);
+        assert_eq!(window.animated(), [] as [usize; 0]);
+    }
+
+    #[test]
+    fn native_scroll_replaced_pane_keeps_animating_without_pane_grids_agreed() {
+        let mut window = Animated::new(&[SCROLLED], !caps::PANE_GRIDS);
+        window.scroll(SCROLLED, 2);
+        window.pass(true);
+        window.show(&[REPLACEMENT]);
+        window.pass(true);
+        assert!(window.viewer.pane_grids.is_none());
+        assert_eq!(window.animated(), [0], "the window cannot tell");
+    }
 }
 
 #[test]

@@ -455,6 +455,7 @@ What counts as a hidden window depends on the platform:
   scroll three lines at a time there.
 - `smooth_scrolling` animates reported scrollback movements by default.
   `scroll_animation_duration` accepts 1–1000 ms (default 100).
+  Panes with their own text size jump instead of animating.
 
 ### Links and clipboard
 

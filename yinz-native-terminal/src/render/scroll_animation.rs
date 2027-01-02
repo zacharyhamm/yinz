@@ -49,7 +49,10 @@ struct Strip {
 }
 
 struct PaneAnimation {
+    /// The pane's geometry index.
     pane: usize,
+    /// The pane that scrolled, if the server names panes. Another one can take its index.
+    token: Option<u64>,
     content: CellRect,
     covers: Vec<CellRect>,
     grid_cols: usize,
@@ -242,6 +245,14 @@ impl ScrollAnimations {
             self.cancel();
             return;
         }
+        // `before` still has the last frame's grids. A frame without any names no other pane.
+        if let Some(grids) = &view.pane_grids {
+            self.panes.retain(|animation| {
+                let incoming = grids.panes.get(animation.pane).map(|grid| grid.token);
+                animation.token.is_none() || animation.token == incoming
+            });
+        }
+        let grids = view.pane_grids.as_ref().or(before.pane_grids.as_ref());
         let scroll = view.scroll();
         let geometry = before.geometry();
         let grid_cols = before.size().cols;
@@ -277,6 +288,9 @@ impl ScrollAnimations {
             };
             self.panes[at].covers = held.covers;
             let animation = &mut self.panes[at];
+            if let Some(grid) = grids.and_then(|grids| grids.panes.get(index)) {
+                animation.token = Some(grid.token);
+            }
             animation.shift(before, lines);
             animation.from = target;
             animation.since = now;
@@ -297,6 +311,7 @@ impl ScrollAnimations {
     ) -> usize {
         self.panes.push(PaneAnimation {
             pane,
+            token: None,
             content,
             covers: Vec::new(),
             grid_cols,

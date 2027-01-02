@@ -22,6 +22,7 @@ use {yinz_types::data::ContextMenuContext, yinz_types::data::ContextMenuItem};
 
 mod compact_panes;
 mod pane_pan;
+mod scrolled_pane;
 
 const SIZE: Size = Size { cols: 80, rows: 20 };
 const NATIVE: ClientId = ClientId::new(1);
