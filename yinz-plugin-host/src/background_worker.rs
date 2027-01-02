@@ -90,6 +90,8 @@ pub(crate) struct Workers {
     pub parent_generation: u64,
     pub parent_custom_message: bool,
     pub parent_intercepted_key: bool,
+    /// The actions that this plugin's message revisions cannot carry.
+    pub(crate) hidden_actions: &'static [yinz_types::input::actions::ActionKind],
     #[cfg(test)]
     pub pause_order: yinz_test_support::Watched<Vec<u64>>,
     #[cfg(test)]
@@ -151,6 +153,7 @@ impl Workers {
             parent_generation,
             parent_custom_message: codec.supports_update(EventType::CustomMessage),
             parent_intercepted_key: codec.supports_update(EventType::InterceptedKeyPress),
+            hidden_actions: codec.hidden_actions(),
             #[cfg(test)]
             pause_order: Default::default(),
             #[cfg(test)]

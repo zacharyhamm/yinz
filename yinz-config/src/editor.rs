@@ -320,7 +320,7 @@ pub(crate) fn number_to_kdl(value: &serde_json::Number) -> Option<KdlValue> {
         .or_else(|| value.as_f64().map(KdlValue::from))
 }
 
-fn from_kdl(node: &KdlNode) -> Node {
+pub(crate) fn from_kdl(node: &KdlNode) -> Node {
     fn value(v: &KdlValue) -> Value {
         if let Some(v) = v.as_string() {
             Value::from(v)
@@ -373,6 +373,7 @@ fn takes_children(ancestors: &[&str], name: &str) -> bool {
                 | "hooks"
                 | "keybinds"
                 | "context_menu"
+                | "macros"
         ),
         ["keybinds"] => name != "unbind",
         ["keybinds", _] => name == "bind",
@@ -383,7 +384,7 @@ fn takes_children(ancestors: &[&str], name: &str) -> bool {
 }
 
 /// `ancestors` are the names of the nodes that `node` is written below.
-fn to_kdl(node: &Node, ancestors: &[&str]) -> Result<KdlNode, String> {
+pub(crate) fn to_kdl(node: &Node, ancestors: &[&str]) -> Result<KdlNode, String> {
     if ancestors.len() > 32 || node.name.is_empty() {
         return Err("Configuration nesting is too deep or a name is empty".into());
     }
@@ -692,6 +693,7 @@ enum Root {
     PluginTextSizes,
     Hooks,
     ContextMenu,
+    Macros,
     Env,
     Ui,
     Web,
@@ -710,6 +712,7 @@ impl Root {
         ("plugin_text_sizes", Self::PluginTextSizes),
         ("hooks", Self::Hooks),
         ("context_menu", Self::ContextMenu),
+        (crate::macros::SECTION, Self::Macros),
         ("env", Self::Env),
         ("ui", Self::Ui),
         ("web", Self::Web),
@@ -859,7 +862,7 @@ pub(crate) fn apply_with(
     // Actions name plugins, and find their layouts with the options.
     roots.sort_by_key(|root| match root.as_str() {
         "plugins" => 0,
-        "keybinds" | "context_menu" => 2,
+        "keybinds" | "context_menu" | crate::macros::SECTION => 2,
         _ => 1,
     });
     for root in roots {
@@ -885,6 +888,7 @@ pub(crate) fn apply_with(
             Root::PluginTextSizes => section.plugin_text_sizes = config.plugin_text_sizes.clone(),
             Root::Hooks => section.hooks = config.hooks.clone(),
             Root::ContextMenu => section.context_menu = config.context_menu.clone(),
+            Root::Macros => section.macros = config.macros.clone(),
             Root::Env => section.env = config.env.clone(),
             Root::Ui => section.ui = config.ui,
             Root::Web => section.web = config.web.clone(),
@@ -987,6 +991,7 @@ pub(crate) fn apply_with(
             Root::PluginTextSizes => result.plugin_text_sizes = parsed.plugin_text_sizes,
             Root::Hooks => result.hooks = parsed.hooks,
             Root::ContextMenu => result.context_menu = parsed.context_menu,
+            Root::Macros => result.macros = parsed.macros,
             Root::Env => result.env = parsed.env,
             Root::Ui => result.ui = parsed.ui,
             Root::Web => result.web = parsed.web,
@@ -1911,6 +1916,7 @@ pub const ACTION_NAMES: &[&str] = &[
     "ToggleCommandPalette",
     "OpenAgents",
     "OpenSessions",
+    "RunMacro",
     "ToggleMother",
     "ToggleActiveSyncTab",
     "TogglePaneEmbedOrFloating",

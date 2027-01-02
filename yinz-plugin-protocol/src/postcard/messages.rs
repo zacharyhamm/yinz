@@ -3,7 +3,10 @@
 //! discriminants contribute to a key. Worker events add 200 to the parent
 //! ID. Success and error IDs add 1000 and 2000 to the command ID.
 use super::*;
-use yinz_types::data::{CommandType, EventType};
+use yinz_types::{
+    data::{CommandType, EventType},
+    input::actions::ActionKind,
+};
 
 macro_rules! events {
     ($($id:literal $name:ident),+) => {
@@ -555,6 +558,29 @@ fn pair_layout<'a, A: Wire<'a>, B: Wire<'a>>(out: &mut String) {
     B::write_layout(out);
 }
 
+const ACTION_EVENTS: [EventType; 4] = [
+    EventType::ModeUpdate,
+    EventType::UserAction,
+    EventType::ActionComplete,
+    EventType::InitialKeybinds,
+];
+const ACTION_COMMANDS: [CommandType; 5] = [
+    CommandType::RunAction,
+    CommandType::RebindKeys,
+    CommandType::RebindKeysGuarded,
+    CommandType::SetInputLayer,
+    CommandType::SetContextMenu,
+];
+
+/// Whether revision 2 of this message replaces ActionV1 with ActionV2 and changes nothing else.
+pub(super) fn carries_actions(id: u16) -> bool {
+    ACTION_EVENTS.iter().any(|kind| {
+        [false, true]
+            .map(|worker| event_id(*kind, worker))
+            .contains(&id)
+    }) || ACTION_COMMANDS.iter().any(|kind| command_id(*kind) == id)
+}
+
 /// Only the selected leaf contributes to a message identity. Shared record
 /// and nested enum layouts are expanded by the same code as the wire reader.
 fn layout(entry: &Definition, out: &mut String) {
@@ -580,6 +606,9 @@ fn layout(entry: &Definition, out: &mut String) {
         Route::Event(_, kind) => event_layout(kind, out),
         Route::Command(kind) => command_layout(kind, out),
         Route::Success(kind) => success_layout(kind, out),
+    }
+    if entry.revision == 2 && carries_actions(entry.id) {
+        later_layout(out);
     }
 }
 
@@ -627,7 +656,8 @@ pub(super) static DEFINITIONS: LazyLock<Vec<Definition>> = LazyLock::new(|| {
             if matches!(
                 kind,
                 EventType::PaneUpdate | EventType::AgentProvidersChanged
-            ) {
+            ) || carries_actions(id)
+            {
                 add(id, title, 2, route, false);
             }
         }
@@ -636,7 +666,7 @@ pub(super) static DEFINITIONS: LazyLock<Vec<Definition>> = LazyLock::new(|| {
         let id = command_id(kind);
         add(id, name, 1, Route::Command(kind), false);
         add(id + SUCCESS, success, 1, Route::Success(kind), false);
-        if kind == CommandType::RegisterAgentProvider {
+        if kind == CommandType::RegisterAgentProvider || carries_actions(id) {
             add(id, name, 2, Route::Command(kind), false);
         }
         if crate::reply_model(&kind) == crate::ReplyModel::AgentProviders {
@@ -722,7 +752,7 @@ impl<'a> Individual<'a> {
                 *kind == expected
                     && body.case() == family(expected)
                     && name == entry.name
-                    && entry.revision == 1
+                    && (entry.revision == 1 || entry.revision == 2 && carries_actions(entry.id))
             },
             (Body::Success(kind, header, body), Some(Route::Success(expected))) => {
                 let name = match body {
@@ -755,7 +785,11 @@ impl<'a> Individual<'a> {
                 };
                 *worker == role
                     && event_name(kind) == branch
-                    && entry.revision == if kind == EventType::PaneUpdate { 2 } else { 1 }
+                    && match kind {
+                        EventType::PaneUpdate => entry.revision == 2,
+                        _ if carries_actions(entry.id) => entry.revision <= 2,
+                        _ => entry.revision == 1,
+                    }
             },
             _ => false,
         };
@@ -786,13 +820,22 @@ fn encode_pair<'a, A: Wire<'a>, B: Wire<'a>>(
     entry: &Definition,
     pair: (&A, &B),
 ) -> Result<Vec<u8>> {
-    let mut budget = Budget::for_message(entry.id);
+    let mut budget = Budget::for_message(entry.id, entry.revision);
     pair.0.check(&mut budget, 0)?;
     pair.1.check(&mut budget, 0)?;
     encode_checked(entry, &pair)
 }
 
 impl Codec {
+    /// The actions that this runner sees as NoOp in its keybindings. The negotiation is the same
+    /// for a parent and its workers, which run one program.
+    pub fn hidden_actions(&self) -> &'static [ActionKind] {
+        match self {
+            Self::Postcard(n) => n.hidden_actions(event_id(EventType::InitialKeybinds, false)),
+            Self::Json => &[],
+        }
+    }
+
     /// A worker cannot determine the parent's independently selected updates.
     pub fn supports_update(&self, kind: EventType) -> bool {
         match self {
@@ -813,6 +856,14 @@ impl Negotiated {
         self.revision(id)
             .map(|rev| (id, rev))
             .with_context(|| format!("missing negotiated message {id}"))
+    }
+    /// The actions that this message's selected revision cannot carry.
+    pub(super) fn hidden_actions(&self, id: u16) -> &'static [ActionKind] {
+        if carries_actions(id) && self.has(id, 1) {
+            &LATER_ACTIONS
+        } else {
+            &[]
+        }
     }
     pub(super) fn message(&self, id: u16, body: Body<'_>) -> Result<Vec<u8>> {
         let key = self.selected(id)?;

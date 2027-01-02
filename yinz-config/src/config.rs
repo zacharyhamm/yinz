@@ -201,6 +201,9 @@ pub struct Config {
     /// The items a right-click menu offers before its hook plugin has had its say; see
     /// `input::context_menu`.
     pub context_menu: ContextMenu,
+    /// Command palette actions that the user wrote; see `crate::macros`.
+    #[serde(default)]
+    pub macros: crate::macros::Macros,
     /// The mobile web interface; see `input::web`. Read at session start.
     #[serde(default)]
     pub web: WebConfig,
@@ -794,8 +797,12 @@ pub fn merge_kdl_fragment(managed: &mut kdl::KdlDocument, fragment: &kdl::KdlDoc
     if let Some(root) = managed.get_mut("plugin_runners") {
         crate::kdl::runners::quote_strings(root);
     }
-    // Both edits and terminal image overrides can have user-chosen node names.
-    for name in [crate::editor::EDITS_BLOCK, "terminal"] {
+    // Edits, macros and terminal image overrides can have user-chosen node names.
+    for name in [
+        crate::editor::EDITS_BLOCK,
+        crate::macros::SECTION,
+        "terminal",
+    ] {
         if let Some(children) = managed
             .get_mut(name)
             .and_then(|block| block.children_mut().as_mut())
@@ -2118,6 +2125,9 @@ impl Config {
         }
         if self.context_menu != parsed.context_menu {
             return Err("the context menu is not what its saved form loads".to_owned());
+        }
+        if self.macros != parsed.macros {
+            return Err("the macros are not what their saved form loads".to_owned());
         }
         Ok(())
     }

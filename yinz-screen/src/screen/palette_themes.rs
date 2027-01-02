@@ -179,6 +179,9 @@ impl Screen {
         request: uuid::Uuid,
         result: Result<String, String>,
     ) {
+        if self.macro_theme_saved(request, &result) {
+            return;
+        }
         if self
             .palette
             .theme_preview

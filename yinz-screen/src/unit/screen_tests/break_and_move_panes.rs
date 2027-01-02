@@ -546,7 +546,7 @@ fn breaking_last_selectable_pane_preserves_work_while_its_layout_loads() {
         let destination = screen.get_new_tab_id();
 
         screen
-            .break_pane(None, screen.core.default_layout.clone(), client_id)
+            .break_pane(None, screen.core.default_layout.clone(), client_id, None)
             .unwrap();
         assert!(screen.core.tabs[&destination].is_pending());
         assert!(screen.core.tabs[&destination].has_pane_with_pid(&moved));

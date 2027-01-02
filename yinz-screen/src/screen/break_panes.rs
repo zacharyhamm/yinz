@@ -9,6 +9,7 @@ use crate::plugins::PluginInstruction;
 use crate::pty::PtyInstruction;
 use crate::tab::{AcceptedPane, ExtractedPanePlacement, Pane};
 use crate::ClientId;
+use yinz_bus::route::NotificationEnd;
 use yinz_types::data::Event;
 use yinz_types::geometry::Direction;
 use yinz_types::input::layout::Layout;
@@ -153,11 +154,13 @@ impl Screen {
         outcome
     }
 
+    /// `completion` is answered once the client is in the new tab.
     pub fn break_pane(
         &mut self,
         default_shell: Option<TerminalAction>,
         default_layout: Box<Layout>,
         client_id: ClientId,
+        completion: Option<NotificationEnd>,
     ) -> Result<()> {
         let err_context = || "failed break pane out of tab".to_string();
         let active_tab = self.get_active_tab_mut(client_id)?;
@@ -165,12 +168,13 @@ impl Screen {
             return Ok(());
         };
         if active_tab.pane_is_overlay(active_pane_id) {
-            let tab_id = self.break_multiple_panes_to_new_tab(
+            let tab_id = self.move_panes_to_new_tab(
                 vec![active_pane_id],
                 default_shell,
                 true,
                 None,
                 client_id,
+                completion,
             )?;
             if let Some(tab) = self.core.tabs.get_mut(&tab_id) {
                 tab.focus_pane_with_id(active_pane_id, false, false, client_id)?;
@@ -280,7 +284,7 @@ impl Screen {
                 false, // block_on_first_terminal
                 should_change_focus_to_new_tab,
                 client_id,
-                Some(self.layout_completion(tab_index, None)?),
+                Some(self.layout_completion(tab_index, completion)?),
             ))?;
         Ok(())
     }
@@ -291,6 +295,24 @@ impl Screen {
         should_change_focus_to_new_tab: bool,
         new_tab_name: Option<String>,
         client_id: ClientId,
+    ) -> Result<TabId> {
+        self.move_panes_to_new_tab(
+            pane_ids,
+            default_shell,
+            should_change_focus_to_new_tab,
+            new_tab_name,
+            client_id,
+            None,
+        )
+    }
+    fn move_panes_to_new_tab(
+        &mut self,
+        pane_ids: Vec<PaneId>,
+        default_shell: Option<TerminalAction>,
+        should_change_focus_to_new_tab: bool,
+        new_tab_name: Option<String>,
+        client_id: ClientId,
+        completion: Option<NotificationEnd>,
     ) -> Result<TabId> {
         let err_context = || "failed break multiple panes to a new tab".to_string();
 
@@ -407,7 +429,7 @@ impl Screen {
                 false, // block_on_first_terminal
                 should_change_focus_to_new_tab,
                 client_id,
-                Some(self.layout_completion(tab_index, None)?),
+                Some(self.layout_completion(tab_index, completion)?),
             ))?;
         Ok(tab_index)
     }

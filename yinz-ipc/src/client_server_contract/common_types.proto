@@ -359,6 +359,7 @@ message Action {
     OpenSessionsAction open_sessions = 194;
     // A server predating explicit targets must never fall back to replacing the caller.
     NewInPlacePluginPaneAction targeted_in_place_plugin_pane = 195;
+    RunMacroAction run_macro = 196;
   }
 }
 
@@ -413,6 +414,10 @@ message TogglePaneFramesAction {}
 message ToggleCommandPaletteAction {}
 message OpenAgentsAction {}
 message OpenSessionsAction {}
+message RunMacroAction {
+  string name = 1;
+  map<string, string> args = 2;
+}
 message SetPaneFrameStyleAction {
   string style = 1;
 }

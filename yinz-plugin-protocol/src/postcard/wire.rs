@@ -19,12 +19,15 @@ pub(super) struct Budget {
     json: usize,
     bytes: usize,
     event_bytes: usize,
+    /// Whether the message's revision carries the action tags that ActionV2 added.
+    later_actions: bool,
 }
 
 impl Budget {
-    pub(super) fn for_message(id: u16) -> Self {
+    pub(super) fn for_message(id: u16, revision: u16) -> Self {
         Self {
             command: (1000..2000).contains(&id),
+            later_actions: revision >= 2 && super::messages::carries_actions(id),
             ..Default::default()
         }
     }

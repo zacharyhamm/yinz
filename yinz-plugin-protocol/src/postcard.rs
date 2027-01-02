@@ -167,7 +167,7 @@ registry! {
 }
 
 fn encode_body<'a>(entry: &Definition, body: &impl Wire<'a>) -> Result<Vec<u8>> {
-    body.check(&mut Budget::for_message(entry.id), 0)
+    body.check(&mut Budget::for_message(entry.id, entry.revision), 0)
         .context("check Postcard value")?;
     encode_checked(entry, body)
 }
@@ -250,7 +250,7 @@ impl Negotiated {
         )?;
         let mut input = Reader {
             bytes,
-            budget: Budget::for_message(entry.id),
+            budget: Budget::for_message(entry.id, entry.revision),
         };
         let packet = (entry.decode)(entry, &mut input).context("decode negotiated packet")?;
         ensure!(input.bytes.is_empty(), "trailing Postcard bytes");

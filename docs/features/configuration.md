@@ -14,6 +14,99 @@ Try `find pane` to [jump to work](sessions.md#switch-sessions-or-find-a-pane),
 preview colors. Some actions depend on enabled features or
 [background plugins](plugins.md#explore-the-builtins).
 
+## Create your own palette actions
+
+A macro is a row in the palette that runs the commands you choose. Use
+**Create macro…** to write one. **Edit macro…** changes, renames or deletes it.
+You can also write macros in `config.kdl`:
+
+```kdl
+macros {
+    "Review branch" {
+        description "Check out a branch beside its log"
+        aliases "pr" "checkout"
+        arg "branch" default="main" label="Branch"
+        arg "side" { choices "right" "down"; }
+        new-tab name="{branch}"
+        WriteChars "git switch {branch}\n"
+        new-pane "git" "log" "{branch}" placement="{side}"
+    }
+}
+```
+
+Each line is one step. A step is a command from the table below, or any
+action that [a key can run](../../yinz-config/assets/config/default.kdl), such
+as `WriteChars` or `GoToTab`. Steps run in order on the pane that has focus
+then, so the text above goes to the new tab. A macro stops at the first step
+that fails and says why.
+
+`arg` declares a value that the palette asks for. `{branch}` stands for it in
+any text. Add `default`, `label`, `type="number"` or `choices` as needed.
+**Values are not escaped.** In a shell command, such as
+`WriteChars` or `new-pane "sh" "-c" …`, a value can contain shell syntax.
+
+### Run a macro with a key or from a script
+
+```kdl
+keybinds {
+    normal { bind "Alt r" { RunMacro "Review branch" branch="main" side="right"; }; }
+}
+```
+
+```sh
+yinz action run-macro "Review branch" --arg branch=main --arg side=right
+```
+
+The palette asks for values you leave out. The shell command waits for the
+last step. It fails if the macro does, or if you close the palette without
+filling them in. `RunMacro` also works in `context_menu`, but not inside
+another macro.
+
+### Palette commands
+
+Every argument is optional unless marked. `new-tab "logs"` is short for
+`new-tab name="logs"`. Pane commands also take a program to run, such as
+`split-right "htop"`.
+
+| Command | Arguments |
+| --- | --- |
+| `new-pane` | program, `placement` (`automatic`, `tiled`, `right`, `down`, `floating`), `name`, `cwd` |
+| `floating`, `split-right`, `split-down` | program, `name`, `cwd` |
+| `new-tab` | `name`, `cwd` |
+| `rename-pane`, `rename-tab`, `rename-tab-group` | `name` |
+| `close-pane`, `close-tab`, `close-tab-group` | None. **They do not ask first.** |
+| `new-tab-group` | |
+| `switch-tab-group`, `switch-project` | `name` |
+| `fullscreen`, `float`, `floating-visible` | |
+| `move-pane-new`, `move-pane-previous`, `move-pane-next` | |
+| `move-tab-left`, `move-tab-right` | |
+| `change-theme` | `name`, `save` (`true` keeps it for new sessions) |
+| `detach` | |
+| `spawn-agent` | `kind` (required, such as `claude`), `in` (`directory`, `project`, `worktree`, `new-tab`, `new-tab-group`) |
+| `duplicate-agent`, `fork-agent` | |
+| `agents`, `archived-agents`, `resume-past-agent`, `resume-agent-by-worktree`, `agent-filters` | |
+| `create-project`, `adopt-project` | |
+| `warp-tab`, `warp-pane` | |
+| `create-macro`, `edit-macro` | |
+| `plugin-action` | `provider`, `action` (both required) |
+
+A rename, switch or theme command without a name opens its palette page.
+So do the agent, project, warp, macro and plugin commands. Such a step must
+be the last one.
+
+`plugin-action` runs a palette action of a plugin by its ID. The built-in
+plugins have these:
+
+| `provider` | `action` |
+| --- | --- |
+| `sessions` | `switch-session`, `find-tab`, `find-pane`, `new-session`, `new-remote-session`, `resurrect`, `rename` |
+| `layouts` | `layouts`, `save-layout`, `import-layout` |
+| `plugins` | `plugins`, `focus`, `reload`, `close`, `load` |
+| `configuration` | `configuration` |
+
+A `config.d` file replaces a macro of the same name. The **Configuration**
+pages do not list macros.
+
 ## Keyboard modes and shortcuts
 
 The status bar shows the current mode's shortcuts. Press the prefix,

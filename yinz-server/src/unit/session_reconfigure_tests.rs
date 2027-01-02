@@ -2321,6 +2321,27 @@ overlay_tab_plugins {{ tool; }}"#
     }
 
     #[test]
+    fn plugin_runners_mixed_save_shadowed_macro() {
+        let f = Fixture::new(&[CLIENT, ClientId::new(2)]);
+        let clients = f.state.read().unwrap().interactive_client_ids();
+        assert_eq!(clients.len(), 2);
+        let overlay = f.dir.path().join("config.d");
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::write(overlay.join("zz.kdl"), r#"macros { "Leave" { detach; }; }"#).unwrap();
+        f.seed(A);
+        let saved = r#"macros { "Leave" { close-tab; }; }"#;
+        f.apply(clients[0], &format!("{B}\n{saved}"), true, true)
+            .unwrap();
+        let resolved = f.dirs().observe(None).unwrap().resolved;
+        assert_eq!(resolved.plugin_runners["demo"].program, "B");
+        assert_eq!(resolved.macros["Leave"].steps[0].name, "detach");
+        for client in clients {
+            let live = f.client_config(client);
+            assert_eq!(live.macros, resolved.macros, "{client:?}");
+        }
+    }
+
+    #[test]
     fn plugin_runners_mixed_save_shadowed_predictive_echo() {
         let f = Fixture::new(&[CLIENT, ClientId::new(2)]);
         let clients = f.state.read().unwrap().interactive_client_ids();

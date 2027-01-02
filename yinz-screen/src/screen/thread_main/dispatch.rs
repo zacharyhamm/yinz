@@ -525,6 +525,19 @@ pub(super) fn dispatch(
         ScreenInstruction::OpenSessions(client_id, completion) => {
             input::open_sessions(screen, client_id, completion)?;
         },
+        ScreenInstruction::RunMacro {
+            client_id,
+            name,
+            args,
+            completion,
+        } => {
+            screen.run_macro(client_id, name, args, completion);
+            screen.render()?;
+        },
+        ScreenInstruction::ContinueMacro(run) => {
+            screen.continue_macro(*run);
+            screen.render()?;
+        },
         ScreenInstruction::ResetAgentEscape(client_id) => {
             screen.forget_agent_escapes_for(client_id);
         },
@@ -1756,9 +1769,9 @@ pub(super) fn dispatch(
             *adopted,
             client_id,
         )?,
-        ScreenInstruction::BreakPane(default_shell, client_id, _completion_tx) => {
+        ScreenInstruction::BreakPane(default_shell, client_id, completion_tx) => {
             let default_layout = screen.core.default_layout.clone();
-            screen.break_pane(default_shell, default_layout, client_id)?;
+            screen.break_pane(default_shell, default_layout, client_id, completion_tx)?;
         },
         ScreenInstruction::BreakPaneRight(client_id, _completion_tx) => {
             screen.break_pane_to_new_tab(Direction::Right, client_id)?;

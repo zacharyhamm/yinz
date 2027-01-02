@@ -11,7 +11,7 @@ fn session(worker: bool) -> v1::Session {
     s
 }
 
-use crate::postcard::tests::messages;
+use crate::postcard::{messages::carries_actions, tests::messages};
 
 fn request(command: PluginCommand) -> v1::HostCall<Request> {
     v1::HostCall {
@@ -572,7 +572,15 @@ fn postcard_inventory_command_families_and_granted_results() -> Result<()> {
         assert!(Granted::new(kind, wrong).is_err(), "{kind}");
         let expected = crate::encode_host_reply(&kind, sample(kind))?;
         // Freeze the earlier revision of the messages that have a later one.
-        let revised = (reply_model(&kind) == ReplyModel::AgentProviders).then_some(&first);
+        let has_actions = carries_actions(crate::postcard::messages::command_id(kind));
+        // An unrevised request can still name a revised reply or completion.
+        let unrevised = matches!(
+            kind,
+            CommandType::GetAgentProviders | CommandType::OverrideLayout
+        );
+        let revised =
+            (reply_model(&kind) == ReplyModel::AgentProviders || has_actions || unrevised)
+                .then_some(&first);
         for codec in [&Codec::Json, &individual].into_iter().chain(revised) {
             for raw in [false, true] {
                 let (sent, bytes) = codec
@@ -582,9 +590,7 @@ fn postcard_inventory_command_families_and_granted_results() -> Result<()> {
                     assert!(matches!(sent.command,ExpectedReply::Individual(k) if k==kind));
                 }
                 let record = matches!(sent.command, ExpectedReply::Individual(_)) && !raw;
-                // A request names its reply revision, so the frozen frame of an unrevised
-                // request belongs to the earlier selection.
-                let unrevised = kind == CommandType::GetAgentProviders;
+                // The frozen frame of an unrevised request belongs to the earlier selection.
                 if record && (!unrevised || std::ptr::eq(codec, &first)) {
                     crate::postcard::tests::golden(&bytes);
                 }
@@ -806,7 +812,11 @@ fn postcard_inventory_effects_require_exact_destination_events() -> Result<()> {
             cases.push((C::InterceptKeyPresses, vec![141]));
         }
         for (command, events) in cases {
-            let expected: Vec<_> = events.iter().map(|id| (id + offset, 1)).collect();
+            let expected: Vec<_> = events
+                .iter()
+                .map(|id| id + offset)
+                .map(|id| (id, 1 + u16::from(carries_actions(id))))
+                .collect();
             let (_, frame) =
                 full.prepare_callback(&session, request(command.clone()), v::MAX_FRAME)?;
             let admit = |codec: &Codec, frame: &[u8]| -> Result<PluginCommand> {

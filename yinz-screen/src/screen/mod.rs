@@ -993,6 +993,7 @@ struct ScreenCore {
     /// reconfigure can tell a changed pin from an unchanged one.
     configured_explicit_theme_hue: Option<ThemeHue>,
     themes: BTreeMap<String, Styling>,
+    macros: yinz_config::macros::Macros,
     terminal_themes: BTreeMap<String, yinz_types::style::TerminalTheme>,
     theme_name: Option<String>,
     theme_dark_name: Option<String>,
@@ -1490,6 +1491,7 @@ impl Screen {
             scrollback_lines_to_serialize,
             notification_position,
             notification_timeout_secs,
+            macros,
         } = config;
         // Shared applications and pane rendering start on the session baseline, not on
         // the creating client's chrome styling alone.
@@ -1762,6 +1764,7 @@ impl Screen {
                 application_pin: None,
                 configured_explicit_theme_hue: None,
                 themes,
+                macros,
                 theme_name,
                 theme_dark_name,
                 theme_light_name,

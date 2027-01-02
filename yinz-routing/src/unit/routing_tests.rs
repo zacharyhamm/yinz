@@ -947,7 +947,7 @@ fn route_and_hold(action: Action, caller: ActionCaller) -> HeldRoute {
             action,
             ClientId::new(1),
             // The router passes the ID for an interactive client's request as well.
-            (!is_plugin).then_some(ClientId::new(2)),
+            (!is_plugin && caller != ActionCaller::Macro).then_some(ClientId::new(2)),
             is_plugin.then_some(PaneId::Plugin(PluginId::new(7))),
             ThreadSenders {
                 to_screen: Some(SenderWithContext::new(screen_tx)),
@@ -973,7 +973,11 @@ fn route_and_hold(action: Action, caller: ActionCaller) -> HeldRoute {
         ScreenInstruction::Notify(_, _, _, completion)
         | ScreenInstruction::PluginNotify { completion, .. }
         | ScreenInstruction::GoToTabName(_, _, _, _, completion)
-        | ScreenInstruction::StartOrReloadPluginPane(_, _, _, completion) => completion,
+        | ScreenInstruction::StartOrReloadPluginPane(_, _, _, completion)
+        | ScreenInstruction::RenameSession(_, _, completion)
+        | ScreenInstruction::TabGroup(_, _, completion) => completion,
+        ScreenInstruction::LaunchPlugin(request) => request.completion_tx,
+        ScreenInstruction::LaunchOrFocusPlugin(request) => request.completion_tx,
         _ => panic!("{name}: unexpected screen instruction"),
     }
     .expect("the request carries a completion");
@@ -1055,6 +1059,58 @@ fn only_the_cli_waits_longer_for_a_slow_action() {
         assert_eq!(result.confirmed, waits, "{what}");
         assert_eq!(result.error_message, None, "{what}");
         assert_eq!(*held.client.0.lock().unwrap(), [], "{what}");
+        held.thread.join().unwrap();
+    }
+}
+
+/// The next step of a macro needs what these start. Only the macro waits, so a step that is slow
+/// has not failed.
+#[test]
+fn a_macro_waits_for_a_slow_step() {
+    let routes: Vec<_> = [
+        Action::LaunchPlugin {
+            plugin: Default::default(),
+            should_float: true,
+            should_open_in_place: false,
+            close_replaced_pane: false,
+            skip_cache: false,
+            cwd: None,
+            no_focus: false,
+            tab_id: None,
+        },
+        Action::LaunchOrFocusPlugin {
+            plugin: Default::default(),
+            should_float: true,
+            move_to_focused_tab: true,
+            should_open_in_place: false,
+            close_replaced_pane: false,
+            skip_cache: false,
+            tab_id: None,
+        },
+        Action::RenameSession {
+            name: "work".into(),
+        },
+        Action::NewTabGroup,
+        new_tab(None),
+    ]
+    .into_iter()
+    .map(|action| {
+        let what = action.to_string();
+        (what, route_and_hold(action, ActionCaller::Macro))
+    })
+    .collect();
+    assert!(nothing_arrives_for(
+        completion::ACTION_COMPLETION_TIMEOUT + std::time::Duration::from_millis(500)
+    ));
+    for (what, held) in routes {
+        assert!(held.result.try_recv().is_err(), "{what} gave up early");
+        drop(held.completion);
+        let result = held
+            .result
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert!(result.confirmed, "{what}");
+        assert_eq!(result.error_message, None, "{what}");
         held.thread.join().unwrap();
     }
 }

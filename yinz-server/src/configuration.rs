@@ -2318,17 +2318,22 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
             alias.initial_cwd.clone_from(&winner.initial_cwd);
         }
     }
-    if replayed.plugin_text_sizes != disk.plugin_text_sizes {
-        live.plugin_text_sizes.retain(|name, _| {
-            disk.plugin_text_sizes.contains_key(name)
-                || !replayed.plugin_text_sizes.contains_key(name)
-        });
-        for (name, winner) in &disk.plugin_text_sizes {
-            if replayed.plugin_text_sizes.get(name) != Some(winner) {
-                live.plugin_text_sizes.insert(name.clone(), *winner);
+    macro_rules! named {
+        ($section:ident) => {
+            if replayed.$section != disk.$section {
+                live.$section.retain(|name, _| {
+                    disk.$section.contains_key(name) || !replayed.$section.contains_key(name)
+                });
+                for (name, winner) in &disk.$section {
+                    if replayed.$section.get(name) != Some(winner) {
+                        live.$section.insert(name.clone(), winner.clone());
+                    }
+                }
             }
-        }
+        };
     }
+    named!(plugin_text_sizes);
+    named!(macros);
     entries!(env, EnvironmentVariables, inner());
     entries!(themes, Themes, inner());
     entries!(hooks, Hooks, inner());

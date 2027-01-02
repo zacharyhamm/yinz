@@ -278,7 +278,7 @@ pub(super) fn hook(name: &str) -> Option<&'static Named> {
 
 /// Every action that a key or a menu item can run, by topic.
 #[rustfmt::skip]
-pub(super) const ACTIONS: [Named; 108] = [
+pub(super) const ACTIONS: [Named; 109] = [
     named("NewPane", "New pane", "Split this pane to the side or below, stack a new one, or open it where there is most room."),
     named("CloseFocus", "Close pane", "Close the focused pane and the program in it."),
     named("MoveFocus", "Move focus", "Focus the next pane in a direction."),
@@ -362,6 +362,7 @@ pub(super) const ACTIONS: [Named; 108] = [
     named("ToggleCommandPalette", "Command palette", "Open or close the command palette."),
     named("OpenAgents", "Find agent", "Open the command palette with the list of agents."),
     named("OpenSessions", "Find session", "Open the command palette with the list of sessions."),
+    named("RunMacro", "Run macro", "Run a macro of your configuration by its name."),
     named("SwitchSession", "Switch session", "Go to another session by name. Creates it if it does not exist."),
     named("RenameSession", "Rename session", "Give this session another name."),
     named("Detach", "Detach", "Leave the session. Its programs keep running."),

@@ -29,6 +29,7 @@ pub mod delivery;
 pub mod frame_color_override;
 pub mod global_async_runtime;
 pub mod loading_indication;
+pub mod macros;
 pub mod nested_guest;
 pub mod os_input_output;
 pub mod plugin_replies;

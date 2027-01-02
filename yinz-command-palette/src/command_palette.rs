@@ -61,6 +61,8 @@ pub enum EntryKind {
     Project,
     Theme,
     TabGroup,
+    /// A macro to edit. The rows that run macros are commands.
+    Macro,
 }
 
 impl EntryKind {
@@ -72,6 +74,7 @@ impl EntryKind {
             Self::WarpPane => Some("Warp pane"),
             Self::TabGroup => Some("Switch tab group"),
             Self::Theme => Some("Change theme"),
+            Self::Macro => Some("Edit macro"),
             Self::Project => Some("Switch current project"),
             Self::Command | Self::Plugin => None,
             Self::Agent => Some("Agents"),
@@ -1451,6 +1454,7 @@ impl CommandPalette {
                     !matches!(
                         entry.kind,
                         EntryKind::Theme
+                            | EntryKind::Macro
                             | EntryKind::TabGroup
                             | EntryKind::Project
                             | EntryKind::WarpTabSession

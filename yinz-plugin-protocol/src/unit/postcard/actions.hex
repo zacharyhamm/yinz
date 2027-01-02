@@ -188,3 +188,4 @@ bb01 Write
 bc01 WriteChars
 bd01 WriteCharsToPaneId
 be01 WriteToPaneId
+bf01 RunMacro

@@ -1247,6 +1247,11 @@ impl Config {
         if let Some(kdl_context_menu) = single_top_level_block(&kdl_config, "context_menu")? {
             config.context_menu = context_menu_from_kdl(kdl_context_menu, &parse_options, mode)?;
         }
+        if let Some(block) = single_top_level_block(&kdl_config, crate::macros::SECTION)? {
+            config
+                .macros
+                .extend(crate::macros::from_kdl(block, &parse_options)?);
+        }
         if let Some(kdl_hooks) = single_top_level_block(&kdl_config, "hooks")? {
             let parsed_hooks = hooks_from_kdl(kdl_hooks, &mut config.hooks)?;
             config.hooks.merge(parsed_hooks);
@@ -1385,6 +1390,12 @@ impl Config {
         document
             .nodes_mut()
             .push(context_menu_to_kdl_with(&self.context_menu, notes)?);
+        // A name or a step that has no KDL spelling cannot have been read from one.
+        if let Some(macros) = crate::macros::to_kdl(&self.macros)
+            .map_err(|error| ConfigError::new_kdl_error(error, 0, 0))?
+        {
+            document.nodes_mut().push(macros);
+        }
 
         if let Some(ui_config) = self.ui.to_kdl() {
             document.nodes_mut().push(ui_config);

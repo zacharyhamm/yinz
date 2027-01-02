@@ -2574,6 +2574,7 @@ impl TryFrom<yinz_types::input::actions::Action>
             ResizeByPaneIdAction,
             ReturnFromNotificationAction,
             RunAction,
+            RunMacroAction,
             SaveSessionAction,
             ScrollDownAction,
             ScrollDownAtAction,
@@ -2896,6 +2897,12 @@ impl TryFrom<yinz_types::input::actions::Action>
             },
             yinz_types::input::actions::Action::OpenSessions => {
                 ActionType::OpenSessions(OpenSessionsAction {})
+            },
+            yinz_types::input::actions::Action::RunMacro { name, args } => {
+                ActionType::RunMacro(RunMacroAction {
+                    name,
+                    args: args.into_iter().collect(),
+                })
             },
             yinz_types::input::actions::Action::TogglePaneFrames => {
                 ActionType::TogglePaneFrames(TogglePaneFramesAction {})
@@ -4078,6 +4085,10 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
             },
             ActionType::OpenAgents(_) => Ok(yinz_types::input::actions::Action::OpenAgents),
             ActionType::OpenSessions(_) => Ok(yinz_types::input::actions::Action::OpenSessions),
+            ActionType::RunMacro(run) => Ok(yinz_types::input::actions::Action::RunMacro {
+                name: run.name,
+                args: run.args.into_iter().collect(),
+            }),
             ActionType::TogglePaneFrames(_) => {
                 Ok(yinz_types::input::actions::Action::TogglePaneFrames)
             },

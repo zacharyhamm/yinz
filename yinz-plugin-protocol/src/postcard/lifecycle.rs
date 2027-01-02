@@ -209,7 +209,7 @@ fn strings(entries: Vec<Pair<'_>>) -> Result<std::collections::BTreeMap<String, 
 
 impl Negotiated {
     fn typed(&self, call: Call<'_>, worker: bool, event: &Event) -> Result<Vec<u8>> {
-        let view;
+        let (shown, view);
         let id = event_id(event.into(), worker);
         let (_, revision) = self.selected(id)?;
         let body = if let Event::PaneUpdate(panes) = event
@@ -221,7 +221,9 @@ impl Negotiated {
         {
             IndividualBody::ProvidersChanged(worker, call, Vec::project(list)?)
         } else {
-            view = event_view(event)?;
+            // An earlier revision cannot carry the later actions, so its reader sees NoOp.
+            shown = crate::withhold_actions(event, self.hidden_actions(id));
+            view = event_view(&shown)?;
             IndividualBody::Event(
                 worker,
                 DeliveryV6 {

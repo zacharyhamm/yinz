@@ -9316,6 +9316,7 @@ Config {
             },
         ],
     },
+    macros: {},
     web: WebConfig {
         enabled: None,
         address: None,

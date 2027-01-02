@@ -384,6 +384,24 @@ mod props {
             ("ToggleCommandPalette;", Action::ToggleCommandPalette),
             ("OpenAgents;", Action::OpenAgents),
             ("OpenSessions;", Action::OpenSessions),
+            (
+                "RunMacro \"Tidy up\";",
+                Action::RunMacro {
+                    name: "Tidy up".into(),
+                    args: Default::default(),
+                },
+            ),
+            (
+                "RunMacro \"Review\" branch=\"main\" lines=5;",
+                Action::RunMacro {
+                    name: "Review".into(),
+                    args: [
+                        ("branch".to_owned(), "main".to_owned()),
+                        ("lines".to_owned(), "5".to_owned()),
+                    ]
+                    .into(),
+                },
+            ),
             ("ToggleFocusFullscreen;", Action::ToggleFocusFullscreen),
             (
                 "MoveFocusOrTab \"Left\";",

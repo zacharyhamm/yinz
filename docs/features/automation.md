@@ -14,7 +14,8 @@ To act on the calling terminal, keep the full **`YINZ_PANE_REF`** across
 helpers and retries. Focus can change while a script runs. Actions such
 as `close-pane --pane-ref "$YINZ_PANE_REF"` check the reference at execution.
 
-Use `yinz action open-sessions` for the interactive picker. In scripts,
+Use `yinz action run-macro NAME` to run [a macro](configuration.md#create-your-own-palette-actions)
+and `yinz action open-sessions` for the interactive picker. In scripts,
 list sessions and replace `work` with the session you want to control.
 
 ```sh

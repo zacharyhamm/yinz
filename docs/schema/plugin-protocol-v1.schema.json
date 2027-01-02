@@ -620,6 +620,33 @@
         {
           "additionalProperties": false,
           "properties": {
+            "RunMacro": {
+              "additionalProperties": false,
+              "properties": {
+                "args": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "RunMacro"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "SetPaneFrameStyle": {
               "$ref": "#/definitions/PaneFrameStyle"
             }
@@ -24050,6 +24077,33 @@
         {
           "const": "OpenSessions",
           "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "RunMacro": {
+              "additionalProperties": false,
+              "properties": {
+                "args": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "RunMacro"
+          ],
+          "type": "object"
         },
         {
           "additionalProperties": false,

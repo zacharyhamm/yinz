@@ -813,6 +813,10 @@ pub fn action_of_kind(tc: &hegel::TestCase, kind: ActionKind) -> Action {
         ActionKind::ToggleCommandPalette => Action::ToggleCommandPalette,
         ActionKind::OpenAgents => Action::OpenAgents,
         ActionKind::OpenSessions => Action::OpenSessions,
+        ActionKind::RunMacro => Action::RunMacro {
+            name: strings(tc),
+            args: optional_non_empty_context(tc).unwrap_or_default(),
+        },
         ActionKind::SetPaneFrameStyle => Action::SetPaneFrameStyle(pane_frame_styles(tc)),
         ActionKind::ToggleActiveSyncTab => Action::ToggleActiveSyncTab,
         ActionKind::NewPane => Action::NewPane {

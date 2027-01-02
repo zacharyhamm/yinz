@@ -879,6 +879,10 @@ pub fn actions_from_cli(
         CliAction::SetLightTheme => Action::SetLightTheme,
         CliAction::ToggleTheme => Action::ToggleTheme,
         CliAction::OpenSessions => Action::OpenSessions,
+        CliAction::RunMacro { name, args } => Action::RunMacro {
+            name,
+            args: args.into_iter().collect(),
+        },
         CliAction::SwitchSession {
             name,
             tab_position,

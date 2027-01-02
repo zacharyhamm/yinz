@@ -61,7 +61,10 @@ fn dispatch(
         assert_eq!(client_id, client);
         assert_eq!(
             rebind.withheld_actions,
-            [yinz_types::input::actions::ActionKind::OpenSessions]
+            [
+                yinz_types::input::actions::ActionKind::OpenSessions,
+                yinz_types::input::actions::ActionKind::RunMacro
+            ]
         );
         let sent = PluginCommand::RebindKeysGuarded {
             keys_to_rebind: rebind.keys_to_rebind,

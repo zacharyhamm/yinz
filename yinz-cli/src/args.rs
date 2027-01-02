@@ -1344,6 +1344,13 @@ pub enum Agent {
     },
 }
 
+fn parse_macro_arg(value: &str) -> Result<(String, String), String> {
+    value
+        .split_once('=')
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .ok_or_else(|| "expected NAME=VALUE".to_owned())
+}
+
 fn parse_configuration_json(value: &str) -> Result<PluginUserConfiguration, serde_json::Error> {
     serde_json::from_str(value)
 }
@@ -2968,6 +2975,14 @@ tail -f /tmp/my-live-logfile | yinz action pipe --name logs --plugin file:/path/
     ToggleTheme,
     /// Open the session list in the command palette
     OpenSessions,
+    /// Run a macro of the configuration. The command palette asks for arguments left out here
+    RunMacro {
+        /// Name of the macro
+        name: String,
+        /// Value of an argument. Can be repeated
+        #[clap(long = "arg", value_name = "NAME=VALUE", value_parser = parse_macro_arg)]
+        args: Vec<(String, String)>,
+    },
     /// Switch to a different session
     SwitchSession {
         /// Name of the session to switch to

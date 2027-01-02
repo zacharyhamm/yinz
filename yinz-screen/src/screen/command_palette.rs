@@ -3,6 +3,8 @@ use yinz_command_palette::command_palette::escape_literal;
 pub(super) mod agents;
 #[path = "palette_history.rs"]
 pub(super) mod history;
+#[path = "palette_macros.rs"]
+pub(super) mod macros;
 #[path = "palette_plugins.rs"]
 pub(super) mod plugins;
 
@@ -14,6 +16,7 @@ use std::time::{Duration, Instant};
 use yinz_bus::command_palette::{HistoryAction, ResumeScope};
 use yinz_bus::screen::ScreenInstruction;
 use yinz_bus::ServerInstruction;
+use yinz_config::macros::commands::{agent_entry, spec_of, PaletteCommand, Placement};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{InputMode, KeybindsVec, NewPanePlacement, PaneId, PaneInfo};
 use yinz_types::geometry::Direction;
@@ -26,6 +29,7 @@ use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::Viewport;
 use yinz_types::position::Position;
 
+use super::context_menu::Origin;
 use super::Screen;
 use crate::output::{Output, TranslucentOverlayBacking};
 use crate::panes::terminal_pane::{BRACKETED_PASTE_BEGIN, BRACKETED_PASTE_END};
@@ -53,6 +57,8 @@ pub(super) struct CommandPaletteController {
     palette_providers: plugins::Registry,
     theme_preview: Option<themes::Preview>,
     client_projects: HashMap<ClientId, ClientProject>,
+    /// Macros that wait for the server to change the theme.
+    macro_themes: HashMap<uuid::Uuid, yinz_bus::macros::MacroRun>,
 }
 
 impl CommandPaletteController {
@@ -107,6 +113,8 @@ pub(super) struct CommandPaletteState {
     context: PaletteContext,
     actions: HashMap<String, Builtin>,
     warp_source: Option<SessionName>,
+    /// The macro whose form is open for a command that waits for the run, and the answer to it.
+    macro_caller: Option<(String, yinz_bus::route::NotificationEnd)>,
     painted: Option<CellRect>,
     backing: TranslucentOverlayBacking,
     watcher_backing: TranslucentOverlayBacking,
@@ -157,6 +165,7 @@ impl CommandPaletteState {
         self.agents.cancel();
         self.set_suspended(false);
         self.plugins.end_launch();
+        self.macro_caller = None;
         self.widget = CommandPalette::default();
     }
 
@@ -172,6 +181,10 @@ impl CommandPaletteState {
 impl CommandPaletteState {
     pub(super) fn widget(&self) -> &CommandPalette {
         &self.widget
+    }
+
+    pub(super) fn has_action(&self, id: &str) -> bool {
+        self.actions.contains_key(id)
     }
 
     pub(super) fn widget_mut(&mut self) -> &mut CommandPalette {
@@ -300,6 +313,7 @@ impl Screen {
                 },
                 actions: HashMap::new(),
                 warp_source: None,
+                macro_caller: None,
                 painted: None,
                 backing: TranslucentOverlayBacking::default(),
                 watcher_backing: TranslucentOverlayBacking::default(),
@@ -884,6 +898,9 @@ enum Builtin {
     Picker(EntryKind),
     Project(String),
     Form(FormKind),
+    Macro(String),
+    /// The form that changes this macro, or writes a new one.
+    EditMacro(Option<String>),
     WarpSource(SessionName, EntryKind),
     Warp(SessionName, WarpTarget),
 }
@@ -919,194 +936,104 @@ impl Screen {
         use yinz_types::agent::control::AgentPlacement;
         use Action::*;
         let mut entries = Vec::new();
-        let mut command = |id: &str, label: &str, aliases: &[&str], activation: Builtin| {
-            entries.push((
-                Entry {
-                    id: id.into(),
-                    label: label.into(),
-                    shortcut: String::new(),
-                    description: String::new(),
-                    aliases: aliases.iter().map(|s| (*s).into()).collect(),
-                    kind: EntryKind::Command,
-                },
-                activation,
-            ));
+        let mut command = |entry: Entry, activation: Builtin| entries.push((entry, activation));
+        let row = |command: PaletteCommand| {
+            self.palette_action(&command, pane_id, tab_id)
+                .map(Builtin::Action)
         };
-        command(
-            "new-pane",
-            "New pane",
-            &["create terminal"],
-            Builtin::Action(new_pane(
-                None,
-                None,
-                None,
-                self.core
-                    .tabs
-                    .get(&tab_id)
-                    .is_some_and(|tab| tab.are_floating_panes_visible()),
-            )),
-        );
-        command(
-            "new-tab",
-            "New tab",
-            &["create tab"],
-            Builtin::Action(new_tab(None, None)),
-        );
-        command(
-            "switch-project",
-            "Switch current project…",
-            &["project context"],
-            Builtin::Picker(EntryKind::Project),
-        );
+        let pane_row = |placement| {
+            row(PaletteCommand::NewPane {
+                placement,
+                name: None,
+                cwd: None,
+                program: vec![],
+            })
+        };
+        let new_tab_row = row(PaletteCommand::NewTab {
+            name: None,
+            cwd: None,
+        });
         let project_actions = [
-            (
-                "create-project",
-                "Create new project…",
-                "new init git repository folder",
-                AgentAction::CreateProject,
-            ),
-            (
-                "adopt-project",
-                "Adopt existing project…",
-                "remember project add existing folder directory repository",
-                AgentAction::AdoptProject(None),
-            ),
+            ("create-project", AgentAction::CreateProject),
+            ("adopt-project", AgentAction::AdoptProject(None)),
         ];
-        for (id, label, alias, action) in &project_actions {
-            command(id, label, &[alias], Builtin::Agent(action.clone()));
+        let [create_project, adopt_project] = project_actions
+            .clone()
+            .map(|(id, action)| (id, Ok(Builtin::Agent(action))));
+        for (id, activation) in [
+            ("new-pane", pane_row(Placement::Automatic)),
+            ("new-tab", new_tab_row),
+            ("switch-project", Ok(Builtin::Picker(EntryKind::Project))),
+            create_project,
+            adopt_project,
+            ("agents", Ok(Builtin::Picker(EntryKind::Agent))),
+            ("archived-agents", Ok(Builtin::Archive(None))),
+            (
+                "resume-past-agent",
+                Ok(Builtin::Archive(Some(ResumeScope::All))),
+            ),
+            (
+                "resume-agent-by-worktree",
+                Ok(Builtin::Archive(Some(ResumeScope::Worktrees))),
+            ),
+            ("agent-filters", Ok(Builtin::AgentFilters)),
+            ("floating", pane_row(Placement::Floating)),
+            ("split-right", pane_row(Placement::Right)),
+            ("split-down", pane_row(Placement::Down)),
+        ] {
+            if let Ok(activation) = activation {
+                command(native_entry(id), activation);
+            }
         }
-        command(
-            "agents",
-            "Agents…",
-            &["find live agents"],
-            Builtin::Picker(EntryKind::Agent),
-        );
-        command(
-            "archived-agents",
-            "Archived agents…",
-            &["history resume"],
-            Builtin::Archive(None),
-        );
-        command(
-            "resume-past-agent",
-            "Resume past agent…",
-            &[
-                "resume agent",
-                "search agent history",
-                "continue conversation",
-            ],
-            Builtin::Archive(Some(ResumeScope::All)),
-        );
-        command(
-            "resume-agent-by-worktree",
-            "Resume agent by worktree…",
-            &["resume past agent by directory", "checkout folder"],
-            Builtin::Archive(Some(ResumeScope::Worktrees)),
-        );
-        command(
-            "agent-filters",
-            "Agent filters…",
-            &["filter agents"],
-            Builtin::AgentFilters,
-        );
-        command(
-            "floating",
-            "New floating pane",
-            &["create floating terminal"],
-            Builtin::Action(new_pane(None, None, None, true)),
-        );
-        command(
-            "split-right",
-            "Split right",
-            &["vertical split"],
-            Builtin::Action(new_pane(Some(Direction::Right), None, None, false)),
-        );
-        command(
-            "split-down",
-            "Split down",
-            &["horizontal split"],
-            Builtin::Action(new_pane(Some(Direction::Down), None, None, false)),
-        );
         for (id, label, form) in [
             ("new-pane-form", "New pane…", FormKind::NewPane),
             ("new-tab-form", "New tab…", FormKind::NewTab),
-            ("rename-pane", "Rename pane…", FormKind::RenamePane),
-            ("rename-tab", "Rename tab…", FormKind::RenameTab),
-            ("close-pane", "Close pane…", FormKind::ClosePane),
-            ("close-tab", "Close tab…", FormKind::CloseTab),
         ] {
-            command(id, label, &[], Builtin::Form(form));
+            command(command_entry(id, label, &[]), Builtin::Form(form));
+        }
+        for (id, form) in [
+            ("rename-pane", FormKind::RenamePane),
+            ("rename-tab", FormKind::RenameTab),
+            ("close-pane", FormKind::ClosePane),
+            ("close-tab", FormKind::CloseTab),
+        ] {
+            command(native_entry(id), Builtin::Form(form));
         }
         if self.tab_groups_enabled() {
+            command(native_entry("new-tab-group"), Builtin::Action(NewTabGroup));
             command(
-                "new-tab-group",
-                "New tab group",
-                &["create group workspace"],
-                Builtin::Action(NewTabGroup),
-            );
-            command(
-                "switch-tab-group",
-                "Switch tab group…",
-                &["workspace"],
+                native_entry("switch-tab-group"),
                 Builtin::Picker(EntryKind::TabGroup),
             );
             if let Some(group) = self.core.tab_group_ids.get(&tab_id) {
-                command(
-                    "rename-tab-group",
-                    "Rename tab group…",
-                    &[],
-                    Builtin::Form(FormKind::RenameTabGroup(*group)),
-                );
-                command(
-                    "close-tab-group",
-                    "Close tab group…",
-                    &[],
-                    Builtin::Form(FormKind::CloseTabGroup(*group)),
-                );
+                for (id, form) in [
+                    ("rename-tab-group", FormKind::RenameTabGroup(*group)),
+                    ("close-tab-group", FormKind::CloseTabGroup(*group)),
+                ] {
+                    command(native_entry(id), Builtin::Form(form));
+                }
             }
         }
-        for (id, label, action) in [
-            (
-                "fullscreen",
-                "Fullscreen/restore pane",
-                ToggleFocusFullscreenByPaneId { pane_id },
-            ),
-            (
-                "float",
-                "Float/embed pane",
-                TogglePaneEmbedOrFloatingByPaneId { pane_id },
-            ),
-            (
-                "floating-visible",
-                "Show/hide floating panes",
-                ToggleFloatingPanesByTabId { id: tab_id },
-            ),
-            ("move-pane-new", "Move pane to new tab", BreakPane),
+        for (id, action) in [
+            ("fullscreen", PaletteCommand::ToggleFullscreen),
+            ("float", PaletteCommand::ToggleFloating),
+            ("floating-visible", PaletteCommand::ToggleFloatingVisible),
+            ("move-pane-new", PaletteCommand::MovePane(None)),
             (
                 "move-pane-previous",
-                "Move pane to previous tab",
-                BreakPaneLeft,
-            ),
-            ("move-pane-next", "Move pane to next tab", BreakPaneRight),
-            (
-                "move-tab-left",
-                "Move tab left",
-                MoveTabByTabId {
-                    id: tab_id,
-                    direction: Direction::Left,
-                },
+                PaletteCommand::MovePane(Some(Direction::Left)),
             ),
             (
-                "move-tab-right",
-                "Move tab right",
-                MoveTabByTabId {
-                    id: tab_id,
-                    direction: Direction::Right,
-                },
+                "move-pane-next",
+                PaletteCommand::MovePane(Some(Direction::Right)),
             ),
-            ("detach", "Detach", Detach),
+            ("move-tab-left", PaletteCommand::MoveTab(Direction::Left)),
+            ("move-tab-right", PaletteCommand::MoveTab(Direction::Right)),
+            ("detach", PaletteCommand::Detach),
         ] {
-            command(id, label, &[], Builtin::Action(action));
+            if let Ok(activation) = row(action) {
+                command(native_entry(id), activation);
+            }
         }
         let offered_agents = yinz_agent_runtime::launch::offered();
         for kind in &offered_agents {
@@ -1116,7 +1043,7 @@ impl Screen {
                     placement,
                 })
             };
-            for (suffix, label, aliases, action) in [
+            for (place, label, aliases, action) in [
                 (
                     "project",
                     format!("Spawn {kind} agent in project…"),
@@ -1144,57 +1071,62 @@ impl Screen {
                     format!("{kind} new tab"),
                     projects(AgentPlacement::NewTab(None)),
                 ),
+                (
+                    "new-tab-group",
+                    format!("Spawn {kind} agent in new tab group…"),
+                    format!("{kind} new tab group"),
+                    projects(AgentPlacement::NewTabGroup),
+                ),
             ] {
+                if place == "new-tab-group" && !self.tab_groups_enabled() {
+                    continue;
+                }
                 command(
-                    &format!("agent:{kind}:{suffix}"),
-                    &escape_literal(&label),
-                    &[&aliases],
+                    command_entry(
+                        &agent_entry(kind.as_ref(), place),
+                        &escape_literal(&label),
+                        &[&aliases],
+                    ),
                     Builtin::Agent(action),
                 );
             }
-            if self.tab_groups_enabled() {
-                command(
-                    &format!("agent:{kind}:new-tab-group"),
-                    &escape_literal(&format!("Spawn {kind} agent in new tab group…")),
-                    &[&format!("{kind} new tab group")],
-                    Builtin::Agent(projects(AgentPlacement::NewTabGroup)),
-                );
-            }
+        }
+        for (id, spec, action) in [
+            (
+                "agent:duplicate",
+                "duplicate-agent",
+                AgentAction::Duplicate { kind: None },
+            ),
+            ("agent:fork", "fork-agent", AgentAction::Fork),
+        ] {
+            let entry = Entry {
+                id: id.into(),
+                ..native_entry(spec)
+            };
+            command(entry, Builtin::Agent(action));
         }
         command(
-            "agent:duplicate",
-            "Duplicate focused agent",
-            &["duplicate agent"],
-            Builtin::Agent(AgentAction::Duplicate { kind: None }),
-        );
-        command(
-            "agent:fork",
-            "Fork focused agent…",
-            &["fork agent"],
-            Builtin::Agent(AgentAction::Fork),
-        );
-        command(
-            "change-theme",
-            "Change theme…",
-            &["colors appearance"],
+            native_entry("change-theme"),
             Builtin::Picker(EntryKind::Theme),
         );
-        for (id, label, kind) in [
-            ("warp-tab", "Warp tab…", EntryKind::WarpTabSession),
-            ("warp-pane", "Warp pane…", EntryKind::WarpPaneSession),
+        for (id, kind) in [
+            ("warp-tab", EntryKind::WarpTabSession),
+            ("warp-pane", EntryKind::WarpPaneSession),
         ] {
-            entries.push((
-                Entry {
-                    id: id.into(),
-                    label: label.into(),
-                    description: "Bring from another session into this session".into(),
-                    shortcut: String::new(),
-                    aliases: vec![],
-                    kind: EntryKind::Command,
-                },
-                Builtin::Picker(kind),
-            ));
+            let entry = Entry {
+                description: "Bring from another session into this session".into(),
+                ..native_entry(id)
+            };
+            command(entry, Builtin::Picker(kind));
         }
+        command(native_entry("create-macro"), Builtin::EditMacro(None));
+        if !self.core.macros.is_empty() {
+            command(
+                native_entry("edit-macro"),
+                Builtin::Picker(EntryKind::Macro),
+            );
+        }
+        entries.extend(macros::entries(&self.core.macros));
         for id in self
             .core
             .tab_groups
@@ -1246,15 +1178,12 @@ impl Screen {
                 Builtin::Project(name.clone()),
             ));
         }
-        for (id, label, alias, action) in project_actions {
+        for (id, action) in project_actions {
             entries.push((
                 Entry {
                     id: format!("picker:{id}"),
-                    label: label.into(),
-                    description: String::new(),
-                    shortcut: String::new(),
-                    aliases: vec![alias.into()],
                     kind: EntryKind::Project,
+                    ..native_entry(id)
                 },
                 Builtin::Agent(action),
             ));
@@ -1419,6 +1348,10 @@ impl Screen {
                 }),
                 Builtin::Form(FormKind::RenameTab) => Some(SwitchToMode {
                     input_mode: InputMode::RenameTab,
+                }),
+                Builtin::Macro(name) => Some(RunMacro {
+                    name: name.clone(),
+                    args: Default::default(),
                 }),
                 _ => None,
             };
@@ -1744,6 +1677,9 @@ impl Screen {
         if self.agent_palette_outcome(client, &outcome) {
             return;
         }
+        if self.macro_palette_outcome(client, &outcome) {
+            return;
+        }
         if self
             .palette
             .plugin_palette_outcome(&self.core, client, &outcome)
@@ -1839,21 +1775,27 @@ impl Screen {
                 self.run_palette_warp(client, source, target);
                 return;
             },
+            Builtin::Macro(name) => {
+                self.run_palette_macro(client, name, values);
+                return;
+            },
+            Builtin::EditMacro(name) => {
+                match values {
+                    Some(values) => self.save_macro(client, name, &values),
+                    None => self.open_macro_editor(client, id, name.as_deref()),
+                }
+                return;
+            },
             Builtin::Project(name) => {
-                if self.core.projects.contains(&name) {
-                    notify(&self.core.bus.senders, format!("Current project: {name}"));
-                    self.core.last_project.remember(&name);
-                    self.palette
-                        .client_projects
-                        .entry(client)
-                        .or_default()
-                        .current = Some(name);
-                    if let Some(state) = self.palette.command_palettes.get_mut(&client) {
-                        state.widget.back();
-                        state.widget.clear_searches();
+                let switched = self.switch_project(client, name);
+                if let Some(state) = self.palette.command_palettes.get_mut(&client) {
+                    match switched {
+                        Ok(()) => {
+                            state.widget.back();
+                            state.widget.clear_searches();
+                        },
+                        Err(error) => state.widget.set_error(error),
                     }
-                } else if let Some(state) = self.palette.command_palettes.get_mut(&client) {
-                    state.widget.set_error("Project no longer exists".into());
                 }
                 self.palette
                     .refresh_plugin_palette(&self.core, client, false);
@@ -1920,6 +1862,24 @@ impl Screen {
                 }
             },
         }
+    }
+
+    fn switch_project(
+        &mut self,
+        client: ClientId,
+        name: String,
+    ) -> std::result::Result<(), String> {
+        if !self.core.projects.contains(&name) {
+            return Err("Project no longer exists".into());
+        }
+        notify(&self.core.bus.senders, format!("Current project: {name}"));
+        self.core.last_project.remember(&name);
+        self.palette
+            .client_projects
+            .entry(client)
+            .or_default()
+            .current = Some(name);
+        Ok(())
     }
 
     fn palette_form(
@@ -2069,7 +2029,10 @@ impl Screen {
             pane,
             vec![action],
             client,
-            Some((tab, "Open terminal".into())),
+            Origin::Palette {
+                tab,
+                label: "Open terminal".into(),
+            },
             Some(TerminalAction::RunCommand(command)),
         );
     }
@@ -2084,52 +2047,39 @@ impl Screen {
         if !self.core.tabs.contains_key(&tab) || self.tab_containing_pane(pane).is_none() {
             return Err("Target no longer exists".into());
         }
-        let name = values.first().cloned().unwrap_or_default();
-        let cwd = values
-            .get(1)
-            .filter(|value| !value.is_empty())
-            .map(|value| yinz_runtime::shared::expand_path(value))
-            .transpose()?;
-        if cwd.as_ref().is_some_and(|directory| !directory.is_dir()) {
-            return Err("Directory does not exist or is not accessible".into());
-        }
-        Ok(match kind {
-            FormKind::RenameTabGroup(id) => {
-                if !self.core.tab_groups.contains_key(&id) {
-                    return Err("Group no longer exists".into());
-                }
-                Action::RenameTabGroup { id, name }
+        let mut values = values.into_iter();
+        let name = values.next().unwrap_or_default();
+        let cwd = values.next().filter(|value| !value.is_empty());
+        let command = match kind {
+            // These keep the group that the form was opened for, wherever its tab is now.
+            FormKind::RenameTabGroup(id) | FormKind::CloseTabGroup(id)
+                if !self.core.tab_groups.contains_key(&id) =>
+            {
+                return Err("Group no longer exists".into());
             },
-            FormKind::CloseTabGroup(id) => {
-                if !self.core.tab_groups.contains_key(&id) {
-                    return Err("Group no longer exists".into());
-                }
-                Action::CloseTabGroup { id }
+            FormKind::RenameTabGroup(id) => return Ok(Action::RenameTabGroup { id, name }),
+            FormKind::CloseTabGroup(id) => return Ok(Action::CloseTabGroup { id }),
+            FormKind::NewPane => PaletteCommand::NewPane {
+                placement: match values.next().as_deref() {
+                    Some("Right") => Placement::Right,
+                    Some("Down") => Placement::Down,
+                    Some("Floating") => Placement::Floating,
+                    _ => Placement::Tiled,
+                },
+                name: optional_name(name),
+                cwd,
+                program: vec![],
             },
-            FormKind::NewPane => {
-                let command = cwd.map(|cwd| self.shell_command_in(cwd));
-                let placement = values.get(2).map(String::as_str).unwrap_or_default();
-                let direction = match placement {
-                    "Right" => Some(Direction::Right),
-                    "Down" => Some(Direction::Down),
-                    _ => None,
-                };
-                new_pane(
-                    direction,
-                    optional_name(name),
-                    command,
-                    placement == "Floating",
-                )
+            FormKind::NewTab => PaletteCommand::NewTab {
+                name: optional_name(name),
+                cwd,
             },
-            FormKind::NewTab => new_tab(optional_name(name), cwd),
-            FormKind::RenamePane => Action::RenamePaneByPaneId {
-                pane_id: Some(pane),
-                name: name.into_bytes(),
-            },
-            FormKind::RenameTab => Action::RenameTabById { id: tab, name },
-            FormKind::ClosePane => Action::CloseFocusByPaneId { pane_id: pane },
-            FormKind::CloseTab => Action::CloseTabById { id: tab },
-        })
+            FormKind::RenamePane => PaletteCommand::RenamePane(name),
+            FormKind::RenameTab => PaletteCommand::RenameTab(name),
+            FormKind::ClosePane => PaletteCommand::ClosePane,
+            FormKind::CloseTab => PaletteCommand::CloseTab,
+        };
+        self.palette_action(&command, pane, tab)
     }
 
     pub(crate) fn dispatch_command_palette_action(
@@ -2170,7 +2120,7 @@ impl Screen {
             pane,
             vec![action],
             client,
-            Some((tab, label)),
+            Origin::Palette { tab, label },
             self.core.default_shell_action.clone(),
         );
     }
@@ -2250,6 +2200,25 @@ pub(super) fn notify(senders: &yinz_bus::thread_bus::ThreadSenders, message: Str
         .send_to_screen(ScreenInstruction::Notify(message, None, None, None))
         .context("notifying palette result")
         .non_fatal();
+}
+
+fn command_entry(id: &str, label: &str, aliases: &[&str]) -> Entry {
+    Entry {
+        id: id.into(),
+        label: label.into(),
+        shortcut: String::new(),
+        description: String::new(),
+        aliases: aliases.iter().map(|s| (*s).into()).collect(),
+        kind: EntryKind::Command,
+    }
+}
+
+/// The row of a command that macros can name too.
+fn native_entry(id: &str) -> Entry {
+    let spec = spec_of(id);
+    debug_assert!(spec.is_some(), "{id} is not a palette command");
+    let (label, aliases) = spec.map_or((id, &[][..]), |spec| (spec.label, spec.aliases));
+    command_entry(id, label, aliases)
 }
 
 fn optional_name(name: String) -> Option<String> {
@@ -2383,6 +2352,8 @@ impl CommandPaletteController {
             .disconnect(&core.bus.senders, client_id);
         self.command_palette_mouse_captures.remove(&client_id);
         self.client_projects.remove(&client_id);
+        self.macro_themes
+            .retain(|_, run| run.client_id != client_id);
         self.pending_agents.remove(&client_id);
     }
 

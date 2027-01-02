@@ -190,18 +190,25 @@ pub struct PluginProcess {
 }
 
 pub(crate) fn withheld_actions(env: &PluginEnv) -> Vec<ActionKind> {
+    let hidden = env.workers.as_ref().map_or(&[][..], |w| w.hidden_actions);
     let Some(ready) = &env.runner else {
-        return vec![];
+        return hidden.to_vec();
     };
     if env.builtin_sdk || ready.runner.name != yinz_plugin_protocol::SDK_RUNNER {
-        return vec![];
+        return hidden.to_vec();
     }
     // An unreadable SDK version counts as the oldest.
     let sdk = semver::Version::parse(&ready.runner.version).ok();
-    yinz_plugin_protocol::withheld_action_kinds(|added| {
+    let mut withheld = yinz_plugin_protocol::withheld_action_kinds(|added| {
         sdk.as_ref()
             .is_some_and(|sdk| semver::Version::parse(added).is_ok_and(|added| *sdk >= added))
-    })
+    });
+    for kind in hidden {
+        if !withheld.contains(kind) {
+            withheld.push(*kind);
+        }
+    }
+    withheld
 }
 
 fn encode_for(withheld: &[ActionKind], event: &Event, typed: bool, worker: bool) -> Result<Op> {

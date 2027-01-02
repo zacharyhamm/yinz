@@ -136,6 +136,8 @@ pub struct ScreenConfig {
     /// The items a right-click offers. Held by `Screen` rather than re-read per click, so a
     /// reload has to hand the new list over or the session keeps the one it started with.
     pub context_menu: ContextMenu,
+    /// What the command palette offers besides its own actions.
+    pub macros: crate::macros::Macros,
     pub osc133_command_selection: bool,
     pub word_separators: String,
     // the clipboard
@@ -250,6 +252,7 @@ impl ScreenConfig {
                 .context_menu_override_agent_mouse
                 .unwrap_or(true),
             context_menu: config.context_menu.clone(),
+            macros: config.macros.clone(),
             osc133_command_selection: options.osc133_command_selection.unwrap_or(true),
             word_separators: options
                 .word_separators

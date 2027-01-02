@@ -63,7 +63,7 @@ releases may send a family offer (`PostcardOffer`) and wait for a reply.
 Allow up to 1,536 revisions and 262,144 bytes per control payload. The opening object
 key must fit in the first 65,536 bytes, including whitespace. Check it
 before allocating the remaining body. Use `Handshake::limit()` when
-reading a selection. The current offer has 1,078 revisions for 1,066 IDs.
+reading a selection. The current offer has 1,091 revisions for 1,066 IDs.
 The host recomputes the exact sorted selection from both sets of identities.
 Both sides require all mandatory IDs. An unmatched optional ID becomes
 unavailable. Never retry a missing message using an unselected revision or JSON.
@@ -98,7 +98,8 @@ have two revisions. Revision 1 carries ManifestV1 immediately after Call.
 Reject a present display title anywhere in the manifest, even an empty
 string. Revision 2 carries EventV6 with Previous and PaneUpdate tags
 followed by ManifestV2. AgentProvidersChanged IDs 160 and 360 also have
-two revisions, [described below](#agent-provider-fields). All other
+two revisions, [described below](#agent-provider-fields), as do the
+events that [carry actions](#actions-and-bindings). All other
 events currently use revision 1 and the corresponding EventV6 branch. Check every tag against the envelope ID.
 For example, ID 109 carries Previous, Report, Timer and the finite f64
 bits. Its revision is independent of both pane IDs.
@@ -309,7 +310,18 @@ InitialKeybinds, UserAction and ActionComplete respectively. A mode carries
 the receiving client's own fields. Initial bindings remain a separate
 event. Modes, keys, actions and layer sequences preserve order and repeats.
 
-Events and commands pin [ActionV1](../yinz-plugin-protocol/src/postcard/wire/events/actions.rs).
+Revision 1 of each message below pins [ActionV1](../yinz-plugin-protocol/src/postcard/wire/events/actions.rs),
+with tags 1 through 190. Revision 2 pins ActionV2, which adds tag 191
+`RunMacro` (a name, then an ordered string map) and changes nothing else.
+
+| Message IDs | Messages |
+|---|---|
+| 103, 142, 144, 152 | ModeUpdate, UserAction, ActionComplete and InitialKeybinds updates |
+| 303, 342, 344, 352 | The same events for workers |
+| 1166, 1167, 1168, 1208, 1244 | The commands that carry actions |
+
+When a peer selects revision 1 the host sends NoOp in place of a later
+action. A command that carries one fails before it is written.
 Use the [frozen tag bytes](../yinz-plugin-protocol/src/unit/postcard/actions.hex)
 followed by the listed fields in order. SkipConfirm prefixes another action.
 Allow at most eight wrappers per action. Each uses one level of the

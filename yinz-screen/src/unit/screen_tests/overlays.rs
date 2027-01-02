@@ -3658,7 +3658,12 @@ fn a_modal_broken_out_to_its_own_new_tab_arrives_as_a_modal() {
 
     let tabs_before: HashSet<TabId> = screen.core.tabs.keys().copied().collect();
     screen
-        .break_pane(None, Box::new(Layout::default()), crate::ClientId::new(1))
+        .break_pane(
+            None,
+            Box::new(Layout::default()),
+            crate::ClientId::new(1),
+            None,
+        )
         .expect("TEST");
     let new_tab_id = *screen
         .core
@@ -3712,7 +3717,12 @@ fn an_overlay_can_be_broken_out_over_a_single_tiled_pane() {
 
     let tabs_before: HashSet<TabId> = screen.core.tabs.keys().copied().collect();
     screen
-        .break_pane(None, Box::new(Layout::default()), crate::ClientId::new(1))
+        .break_pane(
+            None,
+            Box::new(Layout::default()),
+            crate::ClientId::new(1),
+            None,
+        )
         .expect("TEST");
     let new_tab_id = *screen
         .core
@@ -3743,7 +3753,12 @@ fn breaking_an_overlay_out_still_spawns_the_new_tabs_own_pane() {
         PaneId::Terminal(crate::TerminalId::new(2)),
     );
     screen
-        .break_pane(None, Box::new(Layout::default()), crate::ClientId::new(1))
+        .break_pane(
+            None,
+            Box::new(Layout::default()),
+            crate::ClientId::new(1),
+            None,
+        )
         .expect("TEST");
 
     let ignored = plugin_rx

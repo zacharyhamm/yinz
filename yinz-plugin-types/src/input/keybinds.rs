@@ -48,7 +48,10 @@ fn has_attached_exit(actions: &[Action], session_name: Option<&SessionName>) -> 
     let mut may_hold_palette_input = false;
     for action in actions {
         match action {
-            Action::ToggleCommandPalette | Action::OpenAgents | Action::OpenSessions => {
+            Action::ToggleCommandPalette
+            | Action::OpenAgents
+            | Action::OpenSessions
+            | Action::RunMacro { .. } => {
                 // Dismissal can restore the mode in effect when the palette opened.
                 if mode == Locked {
                     return false;

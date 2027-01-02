@@ -396,6 +396,29 @@ fn open_sessions_takes_no_arguments() {
 }
 
 #[test]
+fn run_macro_takes_a_name_and_named_values() {
+    assert_eq!(
+        local_action(parse_action(&[
+            "run-macro",
+            "Review branch",
+            "--arg",
+            "branch=a=b",
+            "--arg",
+            "side=",
+        ])),
+        Action::RunMacro {
+            name: "Review branch".into(),
+            args: [
+                ("branch".to_owned(), "a=b".to_owned()),
+                ("side".to_owned(), String::new()),
+            ]
+            .into(),
+        }
+    );
+    assert!(parse_cli(["yinz", "action", "run-macro", "Review", "--arg", "branch"]).is_err());
+}
+
+#[test]
 fn test_rename_tab_with_tab_id() {
     let cli_action = CliAction::RenameTab {
         name: "my-tab".to_string(),

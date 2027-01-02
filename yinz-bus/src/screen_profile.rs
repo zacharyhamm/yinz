@@ -551,6 +551,8 @@ impl ScreenInstruction {
             | I::ToggleCommandPalette(..)
             | I::OpenAgents(..)
             | I::OpenSessions(..)
+            | I::RunMacro { .. }
+            | I::ContinueMacro(..)
             | I::CommandPalette(..)
             | I::SetPaneFrameStyle(..)
             | I::UpdatePaneName(..)

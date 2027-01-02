@@ -1456,7 +1456,7 @@ pub(crate) fn route_thread_main(
                                 // such as move focus, switch mode or quit act for one interactive client.
                                 let target = {
                                     let state = session_state.read().to_anyhow().context("access routed session state")?;
-                                    if maybe_client_id.is_none() && matches!(action, Action::SwitchSession { .. } | Action::OpenSessions) {
+                                    if maybe_client_id.is_none() && matches!(action, Action::SwitchSession { .. } | Action::OpenSessions | Action::RunMacro { .. }) {
                                         state.cli_switch_target()
                                     } else {
                                         Some(state.cli_action_target(client_id, maybe_client_id))

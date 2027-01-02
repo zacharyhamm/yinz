@@ -13,6 +13,8 @@ const DO: &[u8] = b"\x1b[112;7u"; // Ctrl+Alt+p, encoded with CSI u.
 
 #[path = "unit/command_palette/last_project.rs"]
 mod last_project;
+#[path = "unit/command_palette/macros.rs"]
+mod macros;
 
 /// The prompt, then an echo of every line. Plugin servers own real PTYs.
 const SHELL: &str = "printf '$ '; exec cat";

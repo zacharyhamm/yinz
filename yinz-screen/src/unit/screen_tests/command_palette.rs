@@ -6,6 +6,7 @@ use std::time::Duration;
 use yinz_types::internal_ids::{PluginId, SessionName};
 use yinz_types::keys::{BareKey, KeyWithModifier};
 
+mod macros;
 mod replies;
 
 const CLIENT: ClientId = ClientId::new(1);

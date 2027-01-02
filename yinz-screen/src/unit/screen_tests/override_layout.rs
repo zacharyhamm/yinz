@@ -657,7 +657,7 @@ fn rejected_layout_preserves_panes_moved_into_a_pending_tab() {
                     .unwrap();
                 let tab_id = screen.get_new_tab_id();
                 screen
-                    .break_pane(None, screen.core.default_layout.clone(), client)
+                    .break_pane(None, screen.core.default_layout.clone(), client, None)
                     .unwrap();
                 tab_id
             }

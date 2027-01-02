@@ -83,6 +83,8 @@ pub enum ActionCaller {
     Cli,
     /// A plugin, which reads the result itself.
     Plugin,
+    /// A step of a macro. Nothing but the next step waits for it, so it can take its time.
+    Macro,
 }
 
 impl ActionCaller {
@@ -90,7 +92,9 @@ impl ActionCaller {
     /// wait for a plugin pane to handle it, and only an interactive client's is done once queued.
     fn input_completion(self, sender: oneshot::Sender<ActionCompletionResult>) -> NotificationEnd {
         match self {
-            ActionCaller::Interactive => NotificationEnd::new_client_input(sender),
+            ActionCaller::Interactive | ActionCaller::Macro => {
+                NotificationEnd::new_client_input(sender)
+            },
             ActionCaller::Cli => NotificationEnd::new_cli_input(sender),
             ActionCaller::Plugin => NotificationEnd::new(sender),
         }
@@ -201,6 +205,8 @@ pub fn route_action_with_key_origin(
     let must_name_pane = creates_pane || (action.waits_for_command() && !is_blocking_pane);
     let limit = match caller {
         ActionCaller::Cli => completion::cli_completion_timeout(&action),
+        // A step that is only slow must not end its macro.
+        ActionCaller::Macro => completion::CLI_QUERY_TIMEOUT,
         ActionCaller::Interactive | ActionCaller::Plugin => completion::ACTION_COMPLETION_TIMEOUT,
     };
     // Wait for the operation's completion however long startup takes. A plugin launch
@@ -211,9 +217,12 @@ pub fn route_action_with_key_origin(
         || action.waits_for_command()
         // Disk flushes and plugin startup can outlast the ordinary action timeout.
         || matches!(action, Action::Reconfigure { .. })
-        // The CLI needs the plugin ID or a committed session name. A key
-        // binding must stay responsive while the plugin or checkpoint loads.
-        || (cli_client_id.is_some() && matches!(
+        // Steps can start panes. Only the CLI waits for them; see `dispatch_action`.
+        || (caller == ActionCaller::Cli && matches!(action, Action::RunMacro { .. }))
+        // The CLI needs the plugin ID or a committed session name, and the next step of a macro
+        // the plugin itself. A key binding must stay responsive while the plugin or checkpoint
+        // loads.
+        || ((cli_client_id.is_some() || caller == ActionCaller::Macro) && matches!(
             action,
             Action::LaunchPlugin { .. } | Action::LaunchOrFocusPlugin { .. } | Action::RenameSession { .. }
         ));
@@ -363,7 +372,7 @@ fn dispatch_action(
                 .with_context(err_context)?;
             let bytes = chars.into_bytes();
             let mut completion = NotificationEnd::new(completion_tx);
-            if caller == ActionCaller::Interactive {
+            if matches!(caller, ActionCaller::Interactive | ActionCaller::Macro) {
                 completion.complete_when_queued();
             }
             senders
@@ -868,6 +877,19 @@ fn dispatch_action(
                     client_id,
                     Some(NotificationEnd::new(completion_tx)),
                 ))
+                .with_context(err_context)?;
+        },
+        Action::RunMacro { name, args } => {
+            // A key must not wait for every step. Failures also show as notifications.
+            let completion =
+                (caller == ActionCaller::Cli).then(|| NotificationEnd::new(completion_tx));
+            senders
+                .send_to_screen(ScreenInstruction::RunMacro {
+                    client_id,
+                    name,
+                    args,
+                    completion,
+                })
                 .with_context(err_context)?;
         },
         Action::OpenSessions => {

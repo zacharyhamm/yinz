@@ -17,8 +17,8 @@ pub(super) const ACTION_COMPLETION_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long the CLI waits for a save. A save syncs several files and directories in turn, after
 /// any background checkpoint, and one sync can take seconds on a busy disk.
 pub(super) const CLI_SAVE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long the CLI waits for an answer that can take more than a moment: see
-/// [`cli_completion_timeout`].
+/// How long the CLI waits for an answer that can take more than a moment, and a macro for any
+/// step: see [`cli_completion_timeout`].
 pub(super) const CLI_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Plugins wait for less, to report the outcome before their own thirty-second call deadline.
 pub const PLUGIN_SAVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -98,7 +98,8 @@ pub fn wait_for_action_completion(
 }
 
 /// Wait for a routed action. The CLI takes an answer without a result for success, so it is told
-/// when the outcome is unknown. Other callers read `confirmed`.
+/// when the outcome is unknown, and so is a macro, whose next step builds on this one. Other
+/// callers read `confirmed`.
 pub(super) fn wait_for_routed_action(
     receiver: oneshot::Receiver<ActionCompletionResult>,
     action_name: &str,
@@ -107,7 +108,9 @@ pub(super) fn wait_for_routed_action(
 ) -> ActionCompletionResult {
     wait_for_completion(receiver, action_name, timeout).unwrap_or_else(|unanswered| {
         let mut result = unconfirmed();
-        if unanswered == Unanswered::TimedOut && caller == ActionCaller::Cli {
+        if unanswered == Unanswered::TimedOut
+            && matches!(caller, ActionCaller::Cli | ActionCaller::Macro)
+        {
             result.error_message = Some(format!("Action {action_name} {UNCONFIRMED_ACTION}"));
         }
         result

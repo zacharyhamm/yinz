@@ -208,6 +208,7 @@ fn redirects_navigation(action: &Action) -> bool {
         | LaunchOrFocusPlugin { .. }
         | LaunchPlugin { .. }
         | OpenSessions
+        | RunMacro { .. }
         | OpenAgents
         | NewTiledPluginPane { .. }
         | NewFloatingPluginPane { .. }

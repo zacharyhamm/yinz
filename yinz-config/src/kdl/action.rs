@@ -600,6 +600,14 @@ fn spell(value: &Action) -> Result<KdlNode, NotWritable> {
         Action::ToggleCommandPalette => Ok(KdlNode::new("ToggleCommandPalette")),
         Action::OpenAgents => Ok(KdlNode::new("OpenAgents")),
         Action::OpenSessions => Ok(KdlNode::new("OpenSessions")),
+        Action::RunMacro { name, args } => {
+            let mut node = KdlNode::new("RunMacro");
+            node.push(name.clone());
+            for (name, value) in args {
+                node.push((name.as_str(), value.clone()));
+            }
+            Ok(node)
+        },
         Action::SetPaneFrameStyle(style) => {
             let style = match style {
                 PaneFrameStyle::Full => "full",
@@ -1407,6 +1415,39 @@ pub(crate) fn from_kdl_with(
                     )
                 })?;
             Ok(Action::HideFloatingPanes { tab_id })
+        },
+        "RunMacro" => {
+            let usage = |message: &str| {
+                ConfigError::new_kdl_error(
+                    message.to_owned(),
+                    kdl_action.span().offset(),
+                    kdl_action.span().len(),
+                )
+            };
+            let node = crate::editor::from_kdl(kdl_action);
+            let [serde_json::Value::String(name)] = node.arguments.as_slice() else {
+                return Err(usage(
+                    "RunMacro takes the name of one macro, such as RunMacro \"Review\"",
+                ));
+            };
+            if !node.children.is_empty() {
+                return Err(usage(
+                    "Put the arguments of RunMacro on its line, such as branch=\"main\"",
+                ));
+            }
+            let args = node
+                .properties
+                .into_iter()
+                .map(|(name, value)| match value {
+                    serde_json::Value::String(value) => Ok((name, value)),
+                    serde_json::Value::Number(value) => Ok((name, value.to_string())),
+                    _ => Err(usage("The arguments of RunMacro must be text or numbers")),
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(Action::RunMacro {
+                name: name.clone(),
+                args,
+            })
         },
         "SwitchSession" => {
             let name = kdl_get_string_property_or_child_value!(kdl_action, "name")

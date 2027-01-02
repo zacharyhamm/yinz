@@ -123,6 +123,8 @@ impl ScreenInstruction {
             | Self::ToggleCommandPalette(..)
             | Self::OpenAgents(..)
             | Self::OpenSessions(..)
+            | Self::RunMacro { .. }
+            | Self::ContinueMacro(..)
             | Self::CommandPalette(..)
             | Self::SetPaneFrameStyle(..)
             | Self::SetSelectable(..)

@@ -145,13 +145,48 @@ struct Pending {
     held: Option<String>,
 }
 
-/// The palette is opening at the session list. One loading page shows until the provider's page
+/// The action of a provider that the palette opens at.
+#[derive(Clone)]
+struct LaunchTarget {
+    provider: String,
+    action: String,
+    title: String,
+}
+
+impl LaunchTarget {
+    fn sessions() -> Self {
+        Self {
+            provider: SESSION_PROVIDER.into(),
+            action: SWITCH_SESSION.into(),
+            title: SESSIONS_TITLE.into(),
+        }
+    }
+
+    fn not_started(&self) -> String {
+        if self.provider == SESSION_PROVIDER {
+            return SESSIONS_NOT_STARTED.into();
+        }
+        format!(
+            "No plugin provides {} actions. Has it started?",
+            self.provider
+        )
+    }
+
+    fn no_action(&self) -> String {
+        if self.provider == SESSION_PROVIDER && self.action == SWITCH_SESSION {
+            return NO_SWITCH_SESSION.into();
+        }
+        format!("{} has no action {} now.", self.provider, self.action)
+    }
+}
+
+/// The palette is opening at an action of a plugin. One loading page shows until the provider's page
 /// replaces it. Every pending request belongs to the launch.
-#[derive(Default)]
 struct Launch {
+    target: LaunchTarget,
     /// The provider that was asked, or `None` while none is registered.
     provider: Option<ProviderKey>,
-    /// Why the list did not open.
+    /// Why the action's page did not open.
     failure: Option<String>,
 }
 
@@ -319,7 +354,7 @@ impl CommandPaletteState {
         if let Some(launch) = &self.plugins.launch {
             let status = launch.failure.clone();
             self.widget.set_sections(vec![PluginSection {
-                title: SESSIONS_TITLE.into(),
+                title: launch.target.title.clone(),
                 entries: vec![],
                 semantic: false,
                 status: Some(status.unwrap_or_else(|| "Loading…".into())),
@@ -562,7 +597,7 @@ impl CommandPaletteState {
         self.widget.set_pending(loading);
     }
 
-    /// Show why the session list did not open.
+    /// Show why the action's page did not open.
     fn fail_launch(&mut self, failure: String) {
         if let Some(launch) = &mut self.plugins.launch {
             launch.failure = Some(failure);
@@ -602,6 +637,27 @@ impl CommandPaletteController {
 
     /// Show a loading page, and replace it with the session plugin's list.
     pub(super) fn launch_sessions(&mut self, host: &impl ProviderHost, client: ClientId) {
+        self.launch(host, client, LaunchTarget::sessions());
+    }
+
+    /// Show a loading page, and run an action by the ID that its provider gave it.
+    pub(super) fn launch_plugin_action(
+        &mut self,
+        host: &impl ProviderHost,
+        client: ClientId,
+        provider: String,
+        action: String,
+    ) {
+        let title = format!("{provider} · {action}");
+        let target = LaunchTarget {
+            provider,
+            action,
+            title,
+        };
+        self.launch(host, client, target);
+    }
+
+    fn launch(&mut self, host: &impl ProviderHost, client: ClientId, target: LaunchTarget) {
         let Some(state) = self.command_palettes.get_mut(&client) else {
             return;
         };
@@ -610,19 +666,23 @@ impl CommandPaletteController {
         state.plugins.next_view += 1;
         state
             .widget
-            .open_first_page(state.plugins.next_view, SESSIONS_TITLE.into());
-        state.plugins.launch = Some(Launch::default());
+            .open_first_page(state.plugins.next_view, target.title.clone());
+        state.plugins.launch = Some(Launch {
+            target,
+            provider: None,
+            failure: None,
+        });
         self.request_launch(host, client);
     }
 
-    /// Ask the session plugin for its actions, or wait for it to register.
+    /// Ask the provider for its actions, or wait for it to register.
     fn request_launch(&mut self, host: &impl ProviderHost, client: ClientId) {
         let Some(state) = self.command_palettes.get_mut(&client) else {
             return;
         };
-        if state.plugins.launch.is_none() {
+        let Some(target) = state.plugins.launch.as_ref().map(|it| it.target.clone()) else {
             return;
-        }
+        };
         // Replies and timers of an earlier attempt carry an earlier revision.
         state.cancel_requests(host.senders(), client);
         let provider = self
@@ -630,12 +690,13 @@ impl CommandPaletteController {
             .providers
             .iter()
             .find(|(key, provider)| {
-                provider.id == SESSION_PROVIDER
+                provider.id == target.provider
                     && key.0.client_id.is_none_or(|owner| owner == client)
                     && !provider.unavailable.load(Ordering::Acquire)
             })
             .map(|(key, _)| key.clone());
         state.plugins.launch = Some(Launch {
+            target,
             provider: provider.clone(),
             failure: None,
         });
@@ -665,14 +726,14 @@ impl CommandPaletteController {
                             revision,
                         },
                     ))
-                    .context("timing out the session list")
+                    .context("timing out a palette launch")
                     .non_fatal();
             });
         }
         state.sections(&self.palette_providers);
     }
 
-    /// Run the session plugin's action from the actions it just sent.
+    /// Run the action that the palette opens at, from the actions that its provider just sent.
     fn execute_launch(
         &mut self,
         host: &impl ProviderHost,
@@ -682,11 +743,14 @@ impl CommandPaletteController {
         let Some(state) = self.command_palettes.get_mut(&client) else {
             return;
         };
+        let Some(target) = state.plugins.launch.as_ref().map(|it| it.target.clone()) else {
+            return;
+        };
         let action = state.plugins.results.get(&provider).and_then(|results| {
             results
                 .actions
                 .iter()
-                .find(|action| action.id == SWITCH_SESSION)
+                .find(|action| action.id == target.action)
                 .map(|action| (action.handle.clone(), plain_text(&action.label)))
         });
         if let Some((handle, label)) = action {
@@ -703,7 +767,7 @@ impl CommandPaletteController {
                 None,
             );
         } else {
-            state.fail_launch(NO_SWITCH_SESSION.into());
+            state.fail_launch(target.no_action());
         }
         state.sections(&self.palette_providers);
     }
@@ -991,7 +1055,10 @@ impl CommandPaletteController {
         }) else {
             return false;
         };
-        state.fail_launch(SESSIONS_NOT_STARTED.into());
+        if let Some(launch) = &state.plugins.launch {
+            let failure = launch.target.not_started();
+            state.fail_launch(failure);
+        }
         state.sections(&self.palette_providers);
         true
     }
@@ -1063,7 +1130,7 @@ impl CommandPaletteController {
                     return ProviderEffect::Unchanged;
                 }
                 let owning_client = owner.client_id;
-                let opens_sessions = id == SESSION_PROVIDER;
+                let registered = id.clone();
                 self.palette_providers.providers.insert(
                     (owner, registration),
                     Provider {
@@ -1088,9 +1155,12 @@ impl CommandPaletteController {
                     .command_palettes
                     .iter()
                     .filter(|(client, state)| {
-                        opens_sessions
-                            && owning_client.is_none_or(|owner| owner == **client)
-                            && state.plugins.launch.is_some()
+                        owning_client.is_none_or(|owner| owner == **client)
+                            && state
+                                .plugins
+                                .launch
+                                .as_ref()
+                                .is_some_and(|launch| launch.target.provider == registered)
                             && state.plugins.pending.is_empty()
                     })
                     .map(|(client, _)| *client)

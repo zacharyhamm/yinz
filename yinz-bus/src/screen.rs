@@ -383,6 +383,15 @@ pub enum ScreenInstruction {
     ToggleCommandPalette(ClientId, Option<NotificationEnd>),
     OpenAgents(ClientId, Option<NotificationEnd>),
     OpenSessions(ClientId, Option<NotificationEnd>),
+    /// Run a configured macro. The palette asks for arguments that `args` leaves out.
+    RunMacro {
+        client_id: ClientId,
+        name: String,
+        args: std::collections::BTreeMap<String, String>,
+        completion: Option<NotificationEnd>,
+    },
+    /// Perform the next step of a macro, now that the one before it is done.
+    ContinueMacro(Box<crate::macros::MacroRun>),
     CommandPalette(crate::command_palette::Instruction),
     SetPaneFrameStyle(PaneFrameStyle, Option<NotificationEnd>),
     SetSelectable(PaneId, bool),

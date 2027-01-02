@@ -21,7 +21,7 @@ Inspect `list-panes` or `list-tabs` before retrying. A startup timeout
 | --- | --- |
 | 1 second | Most actions, including each key in `send-keys` |
 | 30 seconds | `dump-layout`, `list-clients`, nonblocking `new-tab`, `notify`, `override-layout`, `save-session`, `start-or-reload-plugin`, `go-to-tab-name NAME --create` |
-| No general deadline | Pane and tab group creation, plugin launches, `reconfigure`, `rename-session` and command waits |
+| No general deadline | Pane and tab group creation, plugin launches, `reconfigure`, `rename-session`, `run-macro` and command waits |
 
 Input confirmation means the terminal accepted the input. It can stay
 queued after a timeout. `send-keys` continues after an unconfirmed key

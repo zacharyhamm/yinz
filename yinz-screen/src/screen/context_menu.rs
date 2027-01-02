@@ -56,6 +56,21 @@ use crate::ui::context_menu::{
 use crate::ui::damage::CellRect;
 use crate::ClientId;
 
+/// Who asked for the actions that [`Screen::run_overlay_actions`] runs.
+pub(super) enum Origin {
+    /// A context menu. Each action runs on the pane that the menu was opened over.
+    Menu,
+    /// The command palette, with the tab that it was opened in and the chosen row.
+    Palette {
+        tab: yinz_types::internal_ids::TabId,
+        label: String,
+    },
+    /// A change of the configuration that the palette made, with its name.
+    Edit { label: String },
+    /// One step of a macro, and the macro to continue after it.
+    Macro(Box<yinz_bus::macros::MacroRun>),
+}
+
 /// How long a menu waits for its hook plugin before falling back to the configured items.
 ///
 /// Short enough that a wedged plugin is not a visible stall, long enough that a plugin doing
@@ -491,7 +506,7 @@ impl Screen {
             pane_id,
             actions,
             client_id,
-            None,
+            Origin::Menu,
             self.core.default_shell_action.clone(),
         );
     }
@@ -519,7 +534,7 @@ impl Screen {
         pane_id: PaneId,
         actions: Vec<Action>,
         client_id: ClientId,
-        palette_tab: Option<(yinz_types::internal_ids::TabId, String)>,
+        origin: Origin,
         default_shell: Option<TerminalAction>,
     ) {
         let senders = self.core.bus.senders.clone();
@@ -534,20 +549,25 @@ impl Screen {
         let spawned = thread::Builder::new()
             .name("context_menu_actions".to_string())
             .spawn(move || {
+                let caller = match &origin {
+                    Origin::Macro(_) => ActionCaller::Macro,
+                    _ => ActionCaller::Interactive,
+                };
+                let mut failure = None;
                 // A menu item's actions are a batch like a key's, and "Copy" is a stock item: the
                 // action that copies must not also tell the plugins it was input, or the status
                 // bar drops the message the copy just put up. See
                 // `route::actions_leave_clipboard_message`.
                 let leaves_clipboard_message = actions_leave_clipboard_message(&actions);
                 for action in actions {
-                    let name = palette_tab
-                        .as_ref()
-                        .map(|(_, label)| label.clone())
-                        .unwrap_or_else(|| action.to_string());
+                    let name = match &origin {
+                        Origin::Palette { label, .. } | Origin::Edit { label } => label.clone(),
+                        Origin::Menu | Origin::Macro(_) => action.to_string(),
+                    };
                     let departure = matches!(action, Action::Detach | Action::SwitchSession { .. });
                     // A no-op when the pane is already focused, which is the ordinary case - see
                     // the `already_focused` arm of `ScreenInstruction::FocusPaneWithId`.
-                    if palette_tab.is_none() {
+                    if matches!(origin, Origin::Menu) {
                         senders
                             .send_to_screen(ScreenInstruction::FocusPaneWithId(
                                 pane_id, false, false, client_id, None,
@@ -566,7 +586,7 @@ impl Screen {
                             cli_client_id: None,
                         })
                         .non_fatal();
-                    if let Some((tab_id, _)) = &palette_tab {
+                    if let Origin::Palette { tab: tab_id, .. } = &origin {
                         let direction = match action {
                             Action::BreakPane => Some(None),
                             Action::BreakPaneLeft => {
@@ -601,12 +621,12 @@ impl Screen {
                     // relative to whatever the client is focused on rather than to the pane the
                     // menu was opened over. Everything else routes by client, which the
                     // `FocusPaneWithId` above has just pointed at the same pane.
-                    let focus_created_pane = palette_tab.is_some()
+                    let focus_created_pane = !matches!(origin, Origin::Menu)
                         && matches!(
                             action,
                             Action::NewTiledPane { .. } | Action::NewFloatingPane { .. }
                         );
-                    let focus_toggled_pane = palette_tab.is_some()
+                    let focus_toggled_pane = !matches!(origin, Origin::Menu)
                         && matches!(action, Action::TogglePaneEmbedOrFloatingByPaneId { .. });
                     let unresolved = action.unresolved_layout().map(|layout| {
                         (
@@ -624,7 +644,7 @@ impl Screen {
                         None,
                         None,
                         leaves_clipboard_message,
-                        ActionCaller::Interactive,
+                        caller,
                     );
                     let confirmed =
                         matches!(&result, Ok((_, Some(completion))) if completion.confirmed);
@@ -659,7 +679,7 @@ impl Screen {
                                     None,
                                     None,
                                     false,
-                                    ActionCaller::Interactive,
+                                    caller,
                                 )
                                 .non_fatal();
                             }
@@ -679,13 +699,17 @@ impl Screen {
                     };
                     if let Some(error) = error {
                         log::error!("overlay action '{name}' failed: {error}");
+                        if matches!(origin, Origin::Macro(_)) {
+                            failure = Some(format!("{name}: {error}"));
+                            break;
+                        }
                         senders
                             .send_to_screen(ScreenInstruction::Notify(
                                 if matches!(&default_shell, Some(TerminalAction::RunCommand(cmd))
                                     if cmd.project_directory.is_some())
                                 {
                                     "Could not open terminal. Select the project again.".into()
-                                } else if palette_tab.is_some() {
+                                } else if matches!(origin, Origin::Palette { .. }) {
                                     format!("{name}: action failed (see logs)")
                                 } else {
                                     format!("{name}: {error}")
@@ -697,7 +721,8 @@ impl Screen {
                             .non_fatal();
                         break;
                     }
-                    if palette_tab.is_some() && !departure {
+                    if matches!(origin, Origin::Palette { .. } | Origin::Edit { .. }) && !departure
+                    {
                         let message = if confirmed {
                             format!("Completed: {name}")
                         } else {
@@ -705,6 +730,14 @@ impl Screen {
                         };
                         super::command_palette::notify(&senders, message);
                     }
+                }
+                if let Origin::Macro(mut run) = origin {
+                    run.error = failure;
+                    run.confirm_if_done();
+                    senders
+                        .send_to_screen(ScreenInstruction::ContinueMacro(run))
+                        .context("continuing a macro")
+                        .non_fatal();
                 }
             });
         // A thread that will not spawn means the item silently did nothing - worth a log line, not

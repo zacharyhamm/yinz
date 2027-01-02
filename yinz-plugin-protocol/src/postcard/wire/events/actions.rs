@@ -1,10 +1,11 @@
-//! Action revision 1. The numbers here are the contract, independent of
+//! Action revisions 1 and 2. The numbers here are the contract, independent of
 //! both Action's discriminants and the order of the declarations below.
+//! ActionV2 is ActionV1 with the tags after `LAST_V1_TAG`.
 use super::*;
 use yinz_types::{
     geometry,
     input::{
-        actions::{self, Action},
+        actions::{self, Action, ActionKind},
         command, git_plugin, layout,
     },
     mouse,
@@ -100,6 +101,21 @@ pub use layouts::*;
 // downgrades use the recursive Action Serde implementation on small stacks.
 pub const MAX_ACTION_WRAPPERS: usize = 8;
 
+/// The last tag in ActionV1. Later tags need a message revision that declares ActionV2.
+const LAST_V1_TAG: u32 = 190;
+
+/// The actions that ActionV2 added. Hide them from a peer that selected an earlier revision.
+pub const LATER_ACTIONS: [ActionKind; 1] = [ActionKind::RunMacro];
+
+/// Rewrite a message layout that embeds ActionV1 to embed ActionV2, which has every tag.
+pub fn later_layout(out: &mut String) {
+    let mut first = String::new();
+    ActionV1::write_layout(&mut first);
+    let mut later = String::new();
+    ActionV1::write_tags(&mut later, u32::MAX);
+    *out = out.replace(&first, &later).replace("ActionV1", "ActionV2");
+}
+
 // Flatten a chain of SkipConfirm tags in memory. Neither a malicious
 // prefix nor a legal deeply wrapped action consumes a recursive stack frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -168,7 +184,9 @@ macro_rules! actions {
                 let payload = loop {
                     let d = depth + wrappers;
                     ensure!(d < MAX_DEPTH && wrappers <= MAX_ACTION_WRAPPERS, "action nesting limit");
-                    break match r.take::<u32>()? {
+                    let tag = r.take::<u32>()?;
+                    ensure!(tag <= LAST_V1_TAG || r.budget.later_actions, "unknown ActionV1 tag {tag}");
+                    break match tag {
                         $skip => { r.budget.sequence::<Action>(1,d)?; wrappers += 1; continue; },
                         $($unit_tag => P::$unit,)+
                         $($one_tag => P::$one(<$ty>::read(r,d)?),)+
@@ -183,6 +201,8 @@ macro_rules! actions {
                 let d = depth + self.wrappers;
                 ensure!(d < MAX_DEPTH && self.wrappers <= MAX_ACTION_WRAPPERS, "action nesting limit");
                 b.sequence::<Action>(self.wrappers,depth)?;
+                let tag = self.tag();
+                ensure!(tag <= LAST_V1_TAG || b.later_actions, "the peer cannot read action tag {tag}");
                 match &self.payload {
                     $(P::$unit => (),)+
                     $(P::$one(v) => v.check(b,d)?,)+
@@ -191,7 +211,20 @@ macro_rules! actions {
                 Ok(())
             }
             fn write_layout(out: &mut String) {
-                variant_layout(out, "ActionV1", &mut [
+                Self::write_tags(out, LAST_V1_TAG);
+            }
+        }
+        impl<'a> ActionV1<'a> {
+            fn tag(&self) -> u32 {
+                use ActionPayload as P;
+                match &self.payload {
+                    $(P::$unit => $unit_tag,)+
+                    $(P::$one(_) => $one_tag,)+
+                    $(P::$name { .. } => $tag,)+
+                }
+            }
+            fn write_tags(out: &mut String, last: u32) {
+                let mut tags: Vec<VariantLayout> = vec![
                     ($skip, |out| write!(out, "SkipConfirm:@ActionV1(max={MAX_ACTION_WRAPPERS})")
                         .expect("write to string")),
                     $(($unit_tag, |out| out.push_str(stringify!($unit))),)+
@@ -200,7 +233,9 @@ macro_rules! actions {
                         <$ty>::write_layout(out);
                     }),)+
                     $(($tag, |out| record_layout!(out, $name { $($field: $ft),+ })),)+
-                ]);
+                ];
+                tags.retain(|(tag, _)| *tag <= last);
+                variant_layout(out, "ActionV1", &mut tags);
             }
         }
     };
@@ -357,6 +392,7 @@ actions! {
         55 HalfPageScrollDownByPaneId { pane_id: Pane },
         57 HalfPageScrollUpByPaneId { pane_id: Pane },
         58 HideFloatingPanes { tab_id: Option<u64> },
+        191 RunMacro { name: &'a str, args: Strings<'a> },
         59 KeybindPipe {
             name: Option<&'a str>,
             payload: Option<&'a str>,

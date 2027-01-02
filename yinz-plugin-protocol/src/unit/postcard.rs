@@ -598,7 +598,28 @@ fn postcard_inventory_messages_transcript() -> Result<()> {
     assert_eq!(frames.lines().count(), MESSAGES.len());
     let mut archive = Sha256::new();
     // Append later revisions without changing this historical set.
-    let added = [(160, 2), (360, 2), (1170, 2), (2170, 2), (2171, 2)];
+    let added = [
+        // Agent provider fields.
+        (160, 2),
+        (360, 2),
+        (1170, 2),
+        (2170, 2),
+        (2171, 2),
+        // ActionV2.
+        (103, 2),
+        (142, 2),
+        (144, 2),
+        (152, 2),
+        (303, 2),
+        (342, 2),
+        (344, 2),
+        (352, 2),
+        (1166, 2),
+        (1167, 2),
+        (1168, 2),
+        (1208, 2),
+        (1244, 2),
+    ];
     for (e, hex) in MESSAGES.iter().zip(frames.lines()) {
         if added.contains(&(e.id, e.revision)) {
             continue;

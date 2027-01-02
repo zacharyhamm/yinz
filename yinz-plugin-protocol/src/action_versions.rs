@@ -17,10 +17,11 @@ pub const DOCUMENTED_SDK: (&str, &str) = ("7aa908c1fa5fc98b49c4f8ace2b27bfba0640
 
 /// Every action added since 0.1.2-alpha.40, with the first release that has it. A build between
 /// two releases reports the earlier one, and gets `NoOp` although it may know the action.
-const ADDED: [(ActionKind, &str); 3] = [
+const ADDED: [(ActionKind, &str); 4] = [
     (ActionKind::PanPane, "0.1.2"),
     (ActionKind::FollowPaneCursor, "0.1.2"),
     (ActionKind::OpenSessions, "0.1.3"),
+    (ActionKind::RunMacro, "0.1.9"),
 ];
 
 /// The SDK version that `action` needs, or `None` if every SDK knows it. An action that wraps a

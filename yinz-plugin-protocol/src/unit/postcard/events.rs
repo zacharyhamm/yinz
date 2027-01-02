@@ -360,7 +360,12 @@ fn postcard_inventory_events_for_both_roles() -> Result<()> {
             let id = messages::event_id(kind, worker);
             let revised = matches!(
                 kind,
-                EventType::PaneUpdate | EventType::AgentProvidersChanged
+                EventType::PaneUpdate
+                    | EventType::AgentProvidersChanged
+                    | EventType::ModeUpdate
+                    | EventType::InitialKeybinds
+                    | EventType::UserAction
+                    | EventType::ActionComplete
             )
             .then_some(&older);
             for codec in std::iter::once(&individual).chain(revised) {
@@ -855,5 +860,54 @@ fn session_usage_uses_the_v1_raw_field() -> Result<()> {
         };
         assert_eq!(agent.session_usage().as_ref(), hook.session_usage());
     }
+    Ok(())
+}
+
+/// A peer that selected the first revision cannot read an action that ActionV2 added.
+#[test]
+fn later_actions_reach_only_revisions_that_declare_them() -> Result<()> {
+    let run = Action::RunMacro {
+        name: "Release".into(),
+        args: [("branch".into(), "main".into())].into(),
+    };
+    let current = messages(|_, _| true)?;
+    let first = messages(|_, revision| revision == 1)?;
+    let bindings = |action: Action| {
+        Event::InitialKeybinds(vec![(
+            yinz_types::data::InputMode::Normal,
+            vec![("Alt x".parse().unwrap(), vec![Action::Copy, action])],
+        )])
+    };
+    let completed = |action| Event::ActionComplete(action, None, Default::default());
+    for worker in [false, true] {
+        for (sent, hidden) in [
+            (bindings(wrapped(run.clone())), bindings(Action::NoOp)),
+            (completed(run.clone()), completed(Action::NoOp)),
+        ] {
+            let frame = current.encode_host(&delivery(sent.clone(), worker))?;
+            assert_eq!(
+                current.decode_host(&frame[HEADER_LEN..])?,
+                delivery(sent.clone(), worker)
+            );
+            let older = first.encode_host(&delivery(sent, worker))?;
+            assert_eq!(
+                first.decode_host(&older[HEADER_LEN..])?,
+                delivery(hidden, worker)
+            );
+            // Claiming the first revision does not get the later tag past its reader.
+            let mut claimed = frame;
+            claimed[9] = 1;
+            let error = first.decode_host(&claimed[HEADER_LEN..]).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("unknown ActionV1 tag 191"),
+                "{error:#}"
+            );
+        }
+    }
+    assert!(current.hidden_actions().is_empty());
+    assert_eq!(
+        first.hidden_actions(),
+        [yinz_types::input::actions::ActionKind::RunMacro]
+    );
     Ok(())
 }

@@ -33,6 +33,9 @@ fn every_field_changed() -> ScreenConfig {
         terminal_themes: Default::default(),
         theme: styling(1),
         themes: std::collections::BTreeMap::from([("custom".into(), styling(1))]),
+        macros: Config::from_kdl("macros { \"Leave\" { detach; }; }", None)
+            .unwrap()
+            .macros,
         theme_name: Some("custom".into()),
         theme_dark_name: Some("night".into()),
         theme_light_name: Some("day".into()),
@@ -377,6 +380,7 @@ fn a_reload_applies_every_field_of_the_screen_config() {
         terminal_themes,
         theme,
         themes,
+        macros,
         theme_name,
         theme_dark_name,
         theme_light_name,
@@ -440,6 +444,7 @@ fn a_reload_applies_every_field_of_the_screen_config() {
     assert_eq!(Some(screen.core.style.colors), host_theme_light);
     assert_ne!(Some(theme), host_theme_light);
     assert_eq!(screen.core.themes, themes);
+    assert_eq!(screen.core.macros, macros);
     assert_eq!(screen.core.theme_name, theme_name);
     assert_eq!(screen.core.theme_dark_name, theme_dark_name);
     assert_eq!(screen.core.theme_light_name, theme_light_name);

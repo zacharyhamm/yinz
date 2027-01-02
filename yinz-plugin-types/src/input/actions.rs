@@ -321,6 +321,13 @@ pub enum Action {
     OpenAgents,
     /// Open the command palette at the session list.
     OpenSessions,
+    /// Run a macro of the configuration. The command palette asks for arguments that `args`
+    /// leaves out.
+    RunMacro {
+        name: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        args: BTreeMap<String, String>,
+    },
     SetPaneFrameStyle(PaneFrameStyle),
     /// Toggle between sending text commands to all panes on the current tab and normal mode.
     ToggleActiveSyncTab,

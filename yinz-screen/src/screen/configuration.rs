@@ -105,6 +105,7 @@ impl Screen {
             terminal_themes,
             theme,
             themes,
+            macros,
             theme_name,
             theme_dark_name,
             theme_light_name,
@@ -165,6 +166,7 @@ impl Screen {
         if let Some(client) = self.palette.theme_preview_client() {
             self.close_command_palette(client);
         }
+        self.core.macros = macros;
         self.core.themes = themes;
         self.core.terminal_themes = terminal_themes;
         self.core.style.agent_theme_mapping = agent_theme_mapping;
