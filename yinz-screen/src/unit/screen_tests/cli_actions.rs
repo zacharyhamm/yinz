@@ -144,6 +144,10 @@ pub fn write_only_requests_a_clear_scroll_render_when_scrolled() {
     }
 
     let scrolled_start = render_count_barrier(crate::ClientId::new(102));
+    // The write asks for a render only while the pane is still dirty from leaving the scrollback.
+    // The mock background thread records a request before it answers with a pass, so holding the
+    // record keeps that pass behind both of the action's instructions.
+    let held_background_jobs = received_background_jobs.lock();
     send_cli_action_to_server(
         &session_metadata,
         CliAction::WriteChars {
@@ -152,6 +156,7 @@ pub fn write_only_requests_a_clear_scroll_render_when_scrolled() {
         },
         client_id,
     );
+    drop(held_background_jobs);
     let scrolled_end = render_count_barrier(crate::ClientId::new(103));
     let scrolled_render_requests = received_background_jobs.lock()
         [scrolled_start + 1..scrolled_end]
@@ -162,8 +167,8 @@ pub fn write_only_requests_a_clear_scroll_render_when_scrolled() {
     mock_screen.teardown(vec![pty_writer_thread, screen_thread]);
 
     // These count synchronous render requests from fixed instruction paths, not asynchronous
-    // frames, so scheduler-side render coalescing cannot change the totals. A write that only
-    // reaches the program requests none: its output does.
+    // frames. No pass can run between the scrolled write's two instructions, so scheduling cannot
+    // change the totals. A write that only reaches the program requests none: its output does.
     assert_eq!(unscrolled_render_requests, 0);
     assert_eq!(scrolled_render_requests, 2);
 }
